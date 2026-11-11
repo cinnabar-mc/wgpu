@@ -361,22 +361,6 @@ fn library_outside(
     Ok((library.0 != compiler.0).then_some(library))
 }
 
-/// Copies compiler output into the disk cache. Empty output is ignored.
-///
-/// # Safety
-///
-/// `ptr` must be null or valid for reads of `len` bytes.
-unsafe fn store_shader(
-    cache: &DiskCache,
-    key: disk_cache::Key,
-    ptr: *const core::ffi::c_void,
-    len: usize,
-) {
-    if !ptr.is_null() && len != 0 {
-        cache.put(key, unsafe { core::slice::from_raw_parts(ptr.cast(), len) });
-    }
-}
-
 type D3DCompileFn = unsafe extern "system" fn(
     psrcdata: *const core::ffi::c_void,
     srcdatasize: usize,
@@ -488,7 +472,7 @@ fn compile_fxc(
         (cache, cache.key(&arguments, source))
     });
     if let Some(shader) = cache_slot.and_then(|(cache, key)| cache.get(key)) {
-        return Ok(super::CompiledShader::Precompiled(shader));
+        return Ok(shader.as_slice().into());
     }
 
     let mut shader_data = None;
@@ -505,18 +489,12 @@ fn compile_fxc(
 
     match hr {
         Ok(()) => {
-            let shader_data = shader_data.unwrap();
+            let shader_data = super::D3DBlob(shader_data.unwrap());
+            let bytecode = unsafe { shader_data.as_slice() };
             if let Some((cache, key)) = cache_slot {
-                unsafe {
-                    store_shader(
-                        cache,
-                        key,
-                        shader_data.GetBufferPointer(),
-                        shader_data.GetBufferSize(),
-                    )
-                };
+                cache.put(key, bytecode);
             }
-            Ok(super::CompiledShader::Fxc(shader_data))
+            Ok(bytecode.into())
         }
         Err(e) => {
             let mut full_msg = format!("FXC D3DCompile error ({e})");
@@ -708,7 +686,7 @@ fn compile_dxc(
         (cache, cache.key(&arguments, source))
     });
     if let Some(shader) = cache_slot.and_then(|(cache, key)| cache.get(key)) {
-        return Ok(crate::dx12::CompiledShader::Precompiled(shader));
+        return Ok(shader.as_slice().into());
     }
 
     let buffer = Dxc::DxcBuffer {
@@ -739,11 +717,14 @@ fn compile_dxc(
 
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
 
+    let bytecode = unsafe {
+        core::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
     if let Some((cache, key)) = cache_slot {
-        unsafe { store_shader(cache, key, blob.GetBufferPointer(), blob.GetBufferSize()) };
+        cache.put(key, bytecode);
     }
 
-    Ok(crate::dx12::CompiledShader::Dxc(blob))
+    Ok(bytecode.into())
 }
 
 #[cfg(test)]

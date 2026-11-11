@@ -61,6 +61,7 @@ Bottom level categories:
 #### DX12
 
 - Only offer `PresentMode::Immediate` when DXGI reports tearing support, instead of whenever the support query succeeds.
+- Fix a use-after-free when several threads create pipelines from the same shader with FXC. The shader cache now holds copies of the bytecode, not FXC's blobs, whose reference count is not thread-safe. By @xorza in [#10805](https://github.com/gfx-rs/wgpu/pull/10805).
 
 #### Metal
 
