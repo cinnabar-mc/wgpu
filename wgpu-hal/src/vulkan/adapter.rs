@@ -2300,13 +2300,19 @@ impl super::Instance {
             transient_saves_memory: Some(supports_lazily_allocated),
             ..wgt::AdapterInfo::new(device_type, wgt::Backend::Vulkan)
         };
-        let workarounds = vendor_workarounds(
+        let mut workarounds = vendor_workarounds(
             info.vendor,
             &info.name,
             phd_capabilities
                 .driver
                 .as_ref()
                 .map(|driver| driver.driver_id),
+        );
+        // PanVK shares Arm's vendor ID but is unaffected.
+        workarounds.set(
+            super::Workarounds::DISABLE_TIMELINE_SEMAPHORES,
+            phd_capabilities.is_driver(vk::DriverId::ARM_PROPRIETARY)
+                && arm_driver_leaks_timeline_semaphores(&info.driver_info),
         );
 
         if let Some(driver) = phd_capabilities.driver {
@@ -2395,12 +2401,14 @@ impl super::Instance {
         let private_caps = super::PrivateCapabilities {
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
-            timeline_semaphores: match phd_features.timeline_semaphore {
-                Some(features) => features.timeline_semaphore == vk::TRUE,
-                None => phd_features
-                    .timeline_semaphore
-                    .is_some_and(|ext| ext.timeline_semaphore != 0),
-            },
+            timeline_semaphores: !workarounds
+                .contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
+                && match phd_features.timeline_semaphore {
+                    Some(features) => features.timeline_semaphore == vk::TRUE,
+                    None => phd_features
+                        .timeline_semaphore
+                        .is_some_and(|ext| ext.timeline_semaphore != 0),
+                },
             texture_d24: supports_format(
                 &self.shared.raw,
                 phd,
@@ -3492,6 +3500,27 @@ fn is_intel_igpu_outdated_for_robustness2(capabilities: &PhysicalDevicePropertie
     is_outdated
 }
 
+/// Returns `true` if Arm's proprietary driver can leak memory on timeline semaphore signals.
+///
+/// Arm fixed this in `r46`. Rockchip's `g`-numbered drivers have the fix from `g24` at the latest.
+/// If `driver_info` does not start with `v1.r<N>p` or `v1.g<N>p`, this returns `true`.
+fn arm_driver_leaks_timeline_semaphores(driver_info: &str) -> bool {
+    let Some(release) = driver_info.strip_prefix("v1.") else {
+        return true;
+    };
+    let (fixed_in, rest) = if let Some(rest) = release.strip_prefix('r') {
+        (46, rest)
+    } else if let Some(rest) = release.strip_prefix('g') {
+        (24, rest)
+    } else {
+        return true;
+    };
+    match rest.split_once('p') {
+        Some((number, _)) => number.parse::<u32>().map_or(true, |n| n < fixed_in),
+        None => true,
+    }
+}
+
 /// Convert Vulkan component type to wgt::CooperativeScalarType.
 fn map_vk_component_type(ty: vk::ComponentTypeKHR) -> Option<wgt::CooperativeScalarType> {
     match ty {
@@ -3618,6 +3647,7 @@ fn query_cooperative_matrix_properties(
 
 #[cfg(test)]
 mod tests {
+    use super::arm_driver_leaks_timeline_semaphores as leaks;
     use super::{super::Workarounds, spirv_lang_version, vendor_workarounds};
     use super::{vk, PhysicalDeviceFeatures};
     use crate::auxil::db;
@@ -3832,5 +3862,18 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn arm_timeline_semaphore_driver_versions() {
+        assert!(leaks("v1.g18p0-01eac0.9e534f339477793d151cc7ab4c27f2c0"));
+        assert!(!leaks("v1.g24p0-00eac0.3c7aec95bbe4cb46ae6709632084ff89"));
+        assert!(leaks(
+            "v1.r44p0-wayland-drm-g310-dmaheap-aarch64-d877e132c-18"
+        ));
+        assert!(!leaks("v1.r46p0-01eac0"));
+        assert!(leaks("?"));
+        assert!(leaks("v1.x50p0"));
+        assert!(leaks("v1.r50"));
     }
 }

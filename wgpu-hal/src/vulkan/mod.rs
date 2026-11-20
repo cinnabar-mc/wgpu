@@ -487,6 +487,9 @@ bitflags::bitflags!(
         /// instruction. Dawn also turns it off on Arm's proprietary Mali driver on Android
         /// for an unresolved driver bug.
         const AVOID_SPIRV_COPY_LOGICAL = 0x10;
+        /// Mali drivers before r46 (Rockchip g24) retain memory for every timeline signal
+        /// until the semaphore is destroyed. Use binary fences on these and unknown releases.
+        const DISABLE_TIMELINE_SEMAPHORES = 0x20;
     }
 );
 

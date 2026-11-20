@@ -84,6 +84,7 @@ Bottom level categories:
 - On drivers that serialize shader compilation, also destroy shader modules and create, read and destroy pipeline caches under the same lock, and destroy a pipeline's temporary shader modules when its creation fails.
 - Fix crash on older Vulkan drivers when `poolSizeCount == 0`. By @lucasmerlin in [#10124](https://github.com/gfx-rs/wgpu/pull/10124).
 - Fall back to image robustness when robustness2 reports no robust image access. By @raphlinus in [#10291](https://github.com/gfx-rs/wgpu/pull/10291).
+- Don't use timeline semaphores on Arm's proprietary Mali driver, which keeps memory for every value a timeline semaphore is signaled with until the semaphore is destroyed. Because wgpu signals one timeline semaphore per submission, long-running applications eventually lose the device (after ~4.2 million submissions on a Mali-G610 with driver `g18p0`). wgpu falls back to binary fences on Arm drivers older than `r46` and Rockchip drivers older than `g24`. By @tadeohepperle in [#10840](https://github.com/gfx-rs/wgpu/pull/10840).
 
 #### naga
 
