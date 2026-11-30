@@ -2401,8 +2401,10 @@ impl super::Instance {
         let private_caps = super::PrivateCapabilities {
             image_view_usage: phd_capabilities.device_api_version >= vk::API_VERSION_1_1
                 || phd_capabilities.supports_extension(khr::maintenance2::NAME),
-            timeline_semaphores: !workarounds
-                .contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
+            // Imagination's proprietary driver can return from `vkWaitSemaphores`
+            // while `vkGetSemaphoreCounterValue` still reports a lower value.
+            timeline_semaphores: !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
+                && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
                 && match phd_features.timeline_semaphore {
                     Some(features) => features.timeline_semaphore == vk::TRUE,
                     None => phd_features
