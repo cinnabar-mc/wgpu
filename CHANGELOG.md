@@ -90,6 +90,7 @@ Bottom level categories:
 - Fix a fence data race between submitting and polling on devices without timeline semaphores. By @JasperDeSutter in [#10960](https://github.com/gfx-rs/wgpu/pull/10960).
 - Fix a crash in `vkQueueSubmit` on Imagination's proprietary driver and on the Android 16 emulator by passing a timeline value for every semaphore whenever a submission uses timeline semaphore values. By @laurenz-canva in [#10677](https://github.com/gfx-rs/wgpu/pull/10677).
 - Don't use timeline semaphores on Imagination's proprietary driver, as on TI's AM62P, where `Device::poll` with `PollType::Wait` and no timeout sometimes failed with `PollError::Timeout`. wgpu falls back to binary fences there. By @tronical in [#10992](https://github.com/gfx-rs/wgpu/pull/10992).
+- Work around a crash in the shader compiler of Qualcomm's proprietary driver for Adreno 5xx GPUs when a function passes one of its matrix parameters on to another function. By @matthargett in [#11298](https://github.com/gfx-rs/wgpu/pull/11298).
 
 #### naga
 
