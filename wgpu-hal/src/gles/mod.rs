@@ -592,7 +592,6 @@ impl Texture {
 
 #[derive(Clone, Debug)]
 pub struct TextureView {
-    #[cfg(native)]
     owns_texture: bool,
     inner: TextureInner,
     aspects: crate::FormatAspects,
