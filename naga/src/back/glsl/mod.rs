@@ -176,6 +176,8 @@ bitflags::bitflags! {
         const FORCE_POINT_SIZE = 0x20;
         /// Provide mip or sample counts for global textures through per-view uniforms.
         const TEXTURE_QUERY_UNIFORMS = 0x40;
+        /// Reflect additional combined uniforms for direct global texture and sampler pairs.
+        const SAMPLER_ALIASES = 0x80;
     }
 }
 

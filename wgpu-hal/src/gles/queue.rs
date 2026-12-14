@@ -1573,6 +1573,10 @@ impl super::Queue {
             C::BindSampler(texture_index, sampler) => {
                 unsafe { gl.bind_sampler(texture_index, sampler) };
             }
+            C::BindTextureAlias(slot, target, raw) => unsafe {
+                gl.active_texture(glow::TEXTURE0 + slot);
+                gl.bind_texture(target, Some(raw));
+            },
             C::BindTexture {
                 slot,
                 texture,
