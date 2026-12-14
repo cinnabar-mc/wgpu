@@ -384,11 +384,26 @@ impl super::Adapter {
         let supports_cube_array = supported((3, 2), (4, 0))
             || (supported((3, 1), (4, 0)) && extensions.contains("GL_EXT_texture_cube_map_array"));
 
+        #[cfg(native)]
+        let texture_view = full_ver.filter(|&version| version >= (4, 3)).and_then(|_| {
+            #[cfg(windows)]
+            let ptr = super::wgl::load_gl_func("glTextureView", None);
+            #[cfg(not(windows))]
+            let ptr = context.egl_instance()?.get_proc_address("glTextureView")?
+                as *const core::ffi::c_void;
+            // SAFETY: The current desktop GL 4.3 context defines this core entry point.
+            (!matches!(ptr as usize, 0..=3 | usize::MAX)).then(|| unsafe {
+                core::mem::transmute::<*const core::ffi::c_void, super::GlTextureView>(ptr)
+            })
+        });
+
         let mut downlevel_flags = wgt::DownlevelFlags::empty()
             | wgt::DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
             | wgt::DownlevelFlags::COMPARISON_SAMPLERS
             | wgt::DownlevelFlags::SHADER_F16_IN_F32
             | wgt::DownlevelFlags::MSL2_1;
+        #[cfg(native)]
+        downlevel_flags.set(wgt::DownlevelFlags::VIEW_FORMATS, texture_view.is_some());
         downlevel_flags.set(
             wgt::DownlevelFlags::CUBE_ARRAY_TEXTURES,
             supports_cube_array,
@@ -948,6 +963,8 @@ impl super::Adapter {
             adapter: super::Adapter {
                 shared: Arc::new(super::AdapterShared {
                     context,
+                    #[cfg(native)]
+                    texture_view,
                     private_caps,
                     workarounds,
                     features,

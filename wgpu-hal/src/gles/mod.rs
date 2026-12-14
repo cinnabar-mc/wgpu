@@ -5,9 +5,9 @@ Designed to work on Linux and Android, with context provided by EGL.
 
 ## Texture views
 
-GLES3 doesn't really have separate texture view objects. We have to remember the
-original texture and the sub-range into it. Problem is, however, that there is
-no way to expose a subset of array layers or mip levels of a sampled texture.
+Desktop GL 4.3 uses a separate texture name for linear/sRGB reinterpretation.
+Views keep the original subresource coordinates, including on GLES where views
+share the original texture name. Sampled layer subsets remain unsupported.
 
 ## Binding model
 
@@ -285,7 +285,12 @@ pub struct TextureFormatDesc {
     pub data_type: u32,
 }
 
+#[cfg(native)]
+type GlTextureView = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
+
 struct AdapterShared {
+    #[cfg(native)]
+    texture_view: Option<GlTextureView>,
     context: AdapterContext,
     private_caps: PrivateCapabilities,
     features: wgt::Features,
@@ -306,6 +311,8 @@ struct AdapterShared {
 impl fmt::Debug for AdapterShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            #[cfg(native)]
+                texture_view: _,
             context: _, // may or may not implement Debug depending on platform
             private_caps,
             features,
@@ -516,6 +523,7 @@ impl Texture {
             // WebGL (1 and 2) as well as some GLES versions do not have 1D textures, so we are
             // doing `TEXTURE_2D` instead
             wgt::TextureDimension::D1 => glow::TEXTURE_2D,
+            wgt::TextureDimension::D2 if desc.sample_count > 1 => glow::TEXTURE_2D_MULTISAMPLE,
             wgt::TextureDimension::D2 => {
                 // HACK: detect a cube map; forces cube compatible textures to be cube textures
                 match (desc.is_cube_compatible(), desc.size.depth_or_array_layers) {
@@ -540,7 +548,9 @@ impl Texture {
             wgt::TextureViewDimension::D3 => glow::TEXTURE_3D,
         };
 
-        if expected_target == target {
+        if expected_target == target
+            || (expected_target == glow::TEXTURE_2D && target == glow::TEXTURE_2D_MULTISAMPLE)
+        {
             return;
         }
 
@@ -582,6 +592,8 @@ impl Texture {
 
 #[derive(Clone, Debug)]
 pub struct TextureView {
+    #[cfg(native)]
+    owns_texture: bool,
     inner: TextureInner,
     aspects: crate::FormatAspects,
     mip_levels: Range<u32>,

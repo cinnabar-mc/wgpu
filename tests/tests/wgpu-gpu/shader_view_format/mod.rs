@@ -26,50 +26,52 @@ static REINTERPRET_SRGB: GpuTestConfiguration = GpuTestConfiguration::new()
             [12, 116, 23, 90],
         ];
 
-        let size = wgpu::Extent3d {
-            width: 2,
-            height: 2,
-            depth_or_array_layers: 1,
-        };
-
         let shader = ctx
             .device
             .create_shader_module(wgpu::include_wgsl!("view_format.wgsl"));
 
-        // Reinterpret Rgba8Unorm as Rgba8UnormSrgb
-        reinterpret(
-            &ctx,
-            &shader,
-            size,
-            TextureFormat::Rgba8Unorm,
-            TextureFormat::Rgba8UnormSrgb,
-            &unorm_data,
-            &srgb_data,
-        )
-        .await;
+        for sample_count in [1, 4] {
+            // Reinterpret Rgba8Unorm as Rgba8UnormSrgb
+            reinterpret(
+                &ctx,
+                &shader,
+                sample_count,
+                TextureFormat::Rgba8Unorm,
+                TextureFormat::Rgba8UnormSrgb,
+                &unorm_data,
+                &srgb_data,
+            )
+            .await;
 
-        // Reinterpret Rgba8UnormSrgb back to Rgba8Unorm
-        reinterpret(
-            &ctx,
-            &shader,
-            size,
-            TextureFormat::Rgba8UnormSrgb,
-            TextureFormat::Rgba8Unorm,
-            &srgb_data,
-            &unorm_data,
-        )
-        .await;
+            // Reinterpret Rgba8UnormSrgb back to Rgba8Unorm
+            reinterpret(
+                &ctx,
+                &shader,
+                sample_count,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureFormat::Rgba8Unorm,
+                &srgb_data,
+                &unorm_data,
+            )
+            .await;
+        }
     });
 
 async fn reinterpret(
     ctx: &TestingContext,
     shader: &wgpu::ShaderModule,
-    size: wgpu::Extent3d,
+    sample_count: u32,
     src_format: wgpu::TextureFormat,
     reinterpret_to: wgpu::TextureFormat,
     src_data: &[[u8; 4]],
     expect_data: &[[u8; 4]],
 ) {
+    let size = wgpu::Extent3d {
+        width: 2,
+        height: 2,
+        depth_or_array_layers: 1,
+    };
+
     let tex = ctx.device.create_texture_with_data(
         &ctx.queue,
         &wgpu::TextureDescriptor {
@@ -112,7 +114,10 @@ async fn reinterpret(
                 ..Default::default()
             },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -137,6 +142,23 @@ async fn reinterpret(
     });
     let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+    let msaa_view = (sample_count > 1).then(|| {
+        ctx.device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: reinterpret_to,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[src_format],
+            })
+            .create_view(&wgpu::TextureViewDescriptor {
+                format: Some(src_format),
+                ..Default::default()
+            })
+    });
     let mut encoder = ctx
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -144,8 +166,8 @@ async fn reinterpret(
         label: None,
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             ops: wgpu::Operations::default(),
-            resolve_target: None,
-            view: &target_view,
+            resolve_target: msaa_view.as_ref().map(|_| &target_view),
+            view: msaa_view.as_ref().unwrap_or(&target_view),
             depth_slice: None,
         })],
         depth_stencil_attachment: None,

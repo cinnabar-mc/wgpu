@@ -44,6 +44,10 @@ Bottom level categories:
 
 ### Added/New Features
 
+#### OpenGL
+
+- Support linear and sRGB views of the same texture on desktop OpenGL 4.3 and newer.
+
 #### naga
 
 - Add GLSL frontend configuration for typed opaque aliases and independent builtin overload families, and support stores through storage-image function parameters.
