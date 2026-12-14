@@ -1,5 +1,3 @@
-// Cases from bounds-check-image-restrict that GLSL does not yet support.
-
 @group(0) @binding(0)
 var image_depth_2d: texture_depth_2d;
 

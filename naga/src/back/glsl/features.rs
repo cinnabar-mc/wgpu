@@ -527,6 +527,9 @@ impl<W> Writer<'_, W> {
                             features.request(Features::IMAGE_SIZE)
                         }
                     },
+                    crate::ImageQuery::NumLevels | crate::ImageQuery::NumSamples
+                        if self.options.writer_flags.contains(WriterFlags::TEXTURE_QUERY_UNIFORMS)
+                        && matches!(expressions[image], Expression::GlobalVariable(_)) => {},
                     crate::ImageQuery::NumLevels => features.request(Features::TEXTURE_LEVELS),
                     crate::ImageQuery::NumSamples => features.request(Features::TEXTURE_SAMPLES),
                 }

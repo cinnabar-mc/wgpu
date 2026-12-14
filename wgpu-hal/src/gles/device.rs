@@ -142,6 +142,7 @@ impl super::Device {
                 target: super::Texture::get_info_from_desc(desc),
             },
             drop_guard: crate::DropGuard::from_option(drop_callback),
+            sample_count: desc.sample_count,
             mip_level_count: desc.mip_level_count,
             array_layer_count: desc.array_layer_count(),
             format: desc.format,
@@ -168,6 +169,7 @@ impl super::Device {
                 raw: glow::NativeRenderbuffer(name),
             },
             drop_guard: crate::DropGuard::from_option(drop_callback),
+            sample_count: desc.sample_count,
             mip_level_count: desc.mip_level_count,
             array_layer_count: desc.array_layer_count(),
             format: desc.format,
@@ -541,6 +543,22 @@ impl super::Device {
             log::debug!("\tLink message: {msg}");
         }
 
+        let mut texture_queries = Vec::new();
+        if layout
+            .naga_options
+            .writer_flags
+            .contains(naga::back::glsl::WriterFlags::TEXTURE_QUERY_UNIFORMS)
+        {
+            for (name, (register, slot)) in &name_binding_map {
+                if matches!(register, super::BindingRegister::Textures) {
+                    let uniform = naga::back::glsl::texture_query_name(name);
+                    if let Some(location) = unsafe { gl.get_uniform_location(program, &uniform) } {
+                        texture_queries.push((*slot, location));
+                    }
+                }
+            }
+        }
+
         if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
             // This remapping is only needed if we aren't able to put the binding layout
             // in the shader. We can't remap storage buffers this way.
@@ -602,6 +620,7 @@ impl super::Device {
         Ok(Arc::new(super::PipelineInner {
             program,
             sampler_map,
+            texture_queries,
             first_instance_location,
             immediates_descs: uniforms,
             clip_distance_count,
@@ -1096,6 +1115,7 @@ impl crate::Device for super::Device {
         Ok(super::Texture {
             inner,
             drop_guard: None,
+            sample_count: desc.sample_count,
             mip_level_count: desc.mip_level_count,
             array_layer_count: desc.array_layer_count(),
             format: desc.format,
@@ -1177,6 +1197,7 @@ impl crate::Device for super::Device {
 
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
+            sample_count: texture.sample_count,
             #[cfg(native)]
             owns_texture,
             inner,
@@ -1360,6 +1381,10 @@ impl crate::Device for super::Device {
         // We always force point size to be written and it will be ignored by the driver if it's not a point list primitive.
         // https://github.com/gfx-rs/wgpu/pull/3440/files#r1095726950
         writer_flags.set(glsl::WriterFlags::FORCE_POINT_SIZE, true);
+        writer_flags.set(
+            glsl::WriterFlags::TEXTURE_QUERY_UNIFORMS,
+            self.shared.es && cfg!(native),
+        );
         let mut binding_map = glsl::BindingMap::default();
 
         for (group_index, bg_layout) in desc.bind_group_layouts.iter().enumerate() {
@@ -1482,6 +1507,7 @@ impl crate::Device for super::Device {
                         target,
                         aspects: view.aspects,
                         mip_levels: view.mip_levels.clone(),
+                        query_count: view.sample_count.max(view.mip_levels.len() as u32),
                     }
                 }
                 wgt::BindingType::StorageTexture {

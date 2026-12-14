@@ -1453,6 +1453,9 @@ impl super::Queue {
                     unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
                 }
             }
+            C::SetTextureCount(ref location, count) => unsafe {
+                gl.uniform_1_u32(Some(location), count);
+            },
             C::SetProgram(program) => {
                 unsafe { gl.use_program(Some(program)) };
             }

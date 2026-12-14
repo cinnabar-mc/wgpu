@@ -144,6 +144,11 @@ impl crate::AddressSpace {
     }
 }
 
+/// Name of the count uniform associated with a reflected texture.
+pub fn texture_query_name(texture: &str) -> String {
+    format!("{texture}_count")
+}
+
 bitflags::bitflags! {
     /// Configuration flags for the [`Writer`].
     #[cfg_attr(feature = "serialize", derive(serde::Serialize))]
@@ -169,6 +174,8 @@ bitflags::bitflags! {
         /// The variable gl_PointSize is intended for a shader to write the size of the point to be rasterized. It is measured in pixels.
         /// If gl_PointSize is not written to, its value is undefined in subsequent pipe stages.
         const FORCE_POINT_SIZE = 0x20;
+        /// Provide mip or sample counts for global textures through per-view uniforms.
+        const TEXTURE_QUERY_UNIFORMS = 0x40;
     }
 }
 

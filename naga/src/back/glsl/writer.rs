@@ -384,6 +384,17 @@ impl<'a, W: Write> Writer<'a, W> {
                     //
                     // This is way we need the leading space because `write_image_type` doesn't add
                     // any spaces at the beginning or end
+                    let class = match class {
+                        crate::ImageClass::Depth { multi: false }
+                            if !ep_info.sampling_set.iter().any(|pair| pair.image == handle) =>
+                        {
+                            crate::ImageClass::Sampled {
+                                kind: crate::ScalarKind::Float,
+                                multi: false,
+                            }
+                        }
+                        other => other,
+                    };
                     self.write_image_type(dim, arrayed, class)?;
 
                     // Finally write the name and end the global with a `;`
@@ -392,6 +403,21 @@ impl<'a, W: Write> Writer<'a, W> {
                     writeln!(self.out, " {global_name};")?;
                     writeln!(self.out)?;
 
+                    if self
+                        .options
+                        .writer_flags
+                        .contains(WriterFlags::TEXTURE_QUERY_UNIFORMS)
+                        && matches!(
+                            class,
+                            crate::ImageClass::Sampled { .. } | crate::ImageClass::Depth { .. }
+                        )
+                    {
+                        writeln!(
+                            self.out,
+                            "uniform highp uint {};",
+                            texture_query_name(&global_name)
+                        )?;
+                    }
                     self.reflection_names_globals.insert(handle, global_name);
                 }
                 // glsl has no concept of samplers so we just ignore it
@@ -1623,7 +1649,8 @@ impl<'a, W: Write> Writer<'a, W> {
                     } = ctx.expressions[handle]
                     {
                         if let TypeInner::Image {
-                            class: crate::ImageClass::Sampled { .. },
+                            class:
+                                crate::ImageClass::Sampled { .. } | crate::ImageClass::Depth { .. },
                             ..
                         } = *ctx.resolve_type(image, &self.module.types)
                         {
@@ -2797,6 +2824,21 @@ impl<'a, W: Write> Writer<'a, W> {
                         if components != 1 || self.options.version.is_es() {
                             write!(self.out, ".{}", &"xyz"[..components])?;
                         }
+                    }
+                    crate::ImageQuery::NumLevels | crate::ImageQuery::NumSamples
+                        if self
+                            .options
+                            .writer_flags
+                            .contains(WriterFlags::TEXTURE_QUERY_UNIFORMS) =>
+                    {
+                        let Expression::GlobalVariable(global) = ctx.expressions[image] else {
+                            return Err(Error::Custom(
+                                "Texture query uniforms require global textures".to_string(),
+                            ));
+                        };
+                        let name =
+                            self.get_global_name(global, &self.module.global_variables[global]);
+                        write!(self.out, "{}", texture_query_name(&name))?;
                     }
                     crate::ImageQuery::NumLevels => {
                         write!(self.out, "textureQueryLevels(",)?;
@@ -4110,11 +4152,19 @@ impl<'a, W: Write> Writer<'a, W> {
                 };
                 ("imageLoad", policy)
             }
-            // TODO: Is there even a function for this?
-            crate::ImageClass::Depth { multi: _ } => {
-                return Err(Error::Custom(
-                    "WGSL `textureLoad` from depth textures is not supported in GLSL".to_string(),
-                ))
+            crate::ImageClass::Depth { multi } => {
+                if !multi {
+                    let ep = self.info.get_entry_point(self.entry_point_idx as usize);
+                    if !matches!(ctx.expressions[image], crate::Expression::GlobalVariable(global)
+                        if !ep.sampling_set.iter().any(|pair| pair.image == global))
+                    {
+                        return Err(Error::Custom(
+                            "GLSL depth loads require a global texture without a sampler"
+                                .to_string(),
+                        ));
+                    }
+                }
+                ("texelFetch", self.policies.image_load)
             }
             crate::ImageClass::External => unimplemented!(),
         };
@@ -4308,9 +4358,8 @@ impl<'a, W: Write> Writer<'a, W> {
         if let proc::BoundsCheckPolicy::ReadZeroSkipWrite = policy {
             // Get the kind of the output value.
             let kind = match class {
-                // Only sampled images can reach here since storage images
-                // don't need bounds checks and depth images aren't implemented
                 crate::ImageClass::Sampled { kind, .. } => kind,
+                crate::ImageClass::Depth { .. } => crate::ScalarKind::Float,
                 _ => unreachable!(),
             };
 
@@ -4327,6 +4376,10 @@ impl<'a, W: Write> Writer<'a, W> {
             write!(self.out, ")")?;
             // Close the parentheses surrounding our ternary
             write!(self.out, ")")?;
+        }
+
+        if matches!(class, crate::ImageClass::Depth { .. }) {
+            write!(self.out, ".x")?;
         }
 
         Ok(())

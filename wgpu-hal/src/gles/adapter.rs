@@ -1462,7 +1462,7 @@ fn load_texture_view<T>(
     desktop: Option<(u8, u8)>,
     es: Option<(u8, u8)>,
     supports: impl Fn(&str) -> bool,
-    load: impl Fn(&str) -> Option<T>,
+    load: impl Fn(&'static str) -> Option<T>,
 ) -> Option<T> {
     if desktop >= Some((4, 3)) {
         return load("glTextureView");
@@ -1487,17 +1487,9 @@ mod tests {
     #[test]
     fn texture_view_entry_points_match_the_current_context() {
         let lookup = |desktop, es, extension: &str| {
-            super::load_texture_view(
-                desktop,
-                es,
-                |name| name == extension,
-                |name| Some(name.to_owned()),
-            )
+            super::load_texture_view(desktop, es, |name| name == extension, Some)
         };
-        assert_eq!(
-            lookup(Some((4, 3)), None, "").as_deref(),
-            Some("glTextureView")
-        );
+        assert_eq!(lookup(Some((4, 3)), None, ""), Some("glTextureView"));
         assert_eq!(lookup(Some((4, 2)), None, ""), None);
         assert_eq!(lookup(None, Some((3, 2)), ""), None);
         assert_eq!(lookup(None, Some((3, 1)), "GL_OES_texture_view"), None);
@@ -1505,10 +1497,7 @@ mod tests {
             ("GL_OES_texture_view", "glTextureViewOES"),
             ("GL_EXT_texture_view", "glTextureViewEXT"),
         ] {
-            assert_eq!(
-                lookup(None, Some((3, 2)), extension).as_deref(),
-                Some(entry)
-            );
+            assert_eq!(lookup(None, Some((3, 2)), extension), Some(entry));
         }
         assert_eq!(
             super::load_texture_view(

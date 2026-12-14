@@ -9,9 +9,7 @@ OpMemoryModel Logical GLSL450
 OpEntryPoint Fragment %102 "fragment_shader" %100
 OpExecutionMode %102 OriginUpperLeft
 %3 = OpString "bounds-check-image-rzsw-depth.wgsl"
-OpSource Unknown 0 %3 "// Cases from bounds-check-image-restrict that GLSL does not yet support.
-
-@group(0) @binding(0)
+OpSource Unknown 0 %3 "@group(0) @binding(0)
 var image_depth_2d: texture_depth_2d;
 
 fn test_textureLoad_depth_2d(coords: vec2<i32>, level: i32) -> f32 {
@@ -109,7 +107,7 @@ OpDecorate %100 Location 0
 %23 = OpLoad  %4  %12
 OpBranch %24
 %24 = OpLabel
-OpLine %3 7 11
+OpLine %3 5 11
 %27 = OpImageQueryLevels  %6  %23
 %28 = OpULessThan  %25  %20 %27
 OpSelectionMerge %29 None
@@ -135,7 +133,7 @@ OpFunctionEnd
 %45 = OpLoad  %8  %14
 OpBranch %46
 %46 = OpLabel
-OpLine %3 14 11
+OpLine %3 12 11
 %47 = OpBitcast  %6  %41
 %49 = OpCompositeConstruct  %48  %40 %47
 %50 = OpImageQueryLevels  %6  %45
@@ -163,7 +161,7 @@ OpFunctionEnd
 %68 = OpLoad  %8  %14
 OpBranch %69
 %69 = OpLabel
-OpLine %3 18 11
+OpLine %3 16 11
 %70 = OpCompositeConstruct  %48  %63 %64
 %71 = OpImageQueryLevels  %6  %68
 %72 = OpULessThan  %25  %65 %71
@@ -189,7 +187,7 @@ OpFunctionEnd
 %86 = OpLoad  %10  %16
 OpBranch %87
 %87 = OpLabel
-OpLine %3 25 11
+OpLine %3 23 11
 %88 = OpImageQuerySamples  %6  %86
 %89 = OpULessThan  %25  %84 %88
 OpSelectionMerge %90 None
@@ -214,15 +212,15 @@ OpFunctionEnd
 %106 = OpLoad  %10  %16
 OpBranch %112
 %112 = OpLabel
-OpLine %3 30 5
+OpLine %3 28 5
 %113 = OpFunctionCall  %5  %21 %107 %108
-OpLine %3 31 5
+OpLine %3 29 5
 %114 = OpFunctionCall  %5  %43 %107 %109 %108
-OpLine %3 32 5
+OpLine %3 30 5
 %115 = OpFunctionCall  %5  %66 %107 %108 %108
-OpLine %3 33 5
+OpLine %3 31 5
 %116 = OpFunctionCall  %5  %85 %107 %108
-OpLine %3 35 12
+OpLine %3 33 12
 OpStore %100 %111
 OpReturn
 OpFunctionEnd
