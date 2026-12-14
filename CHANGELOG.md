@@ -46,7 +46,7 @@ Bottom level categories:
 
 #### OpenGL
 
-- Support linear and sRGB views of the same texture on desktop OpenGL 4.3 and newer.
+- Support linear and sRGB views of the same texture on desktop OpenGL 4.3 and newer. ETC2 and ASTC textures require same-format views.
 
 #### naga
 

@@ -1202,8 +1202,10 @@ impl crate::Adapter for super::Adapter {
         };
 
         let bcn_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_BC, filterable);
-        let etc2_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ETC2, filterable);
-        let astc_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ASTC, filterable);
+        let mut mobile_compression = filterable;
+        mobile_compression.set(Tfc::NO_SRGB_VIEW, !self.shared.es);
+        let etc2_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ETC2, mobile_compression);
+        let astc_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ASTC, mobile_compression);
         let astc_hdr_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ASTC_HDR, filterable);
 
         let private_caps_fn = |f, caps| {

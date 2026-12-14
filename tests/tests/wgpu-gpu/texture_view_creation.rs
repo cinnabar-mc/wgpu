@@ -6,6 +6,8 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         STENCIL_ONLY_VIEW_CREATION,
         DEPTH_ONLY_VIEW_CREATION,
         SHARED_USAGE_VIEW_CREATION,
+        ETC2_VIEW_FORMATS,
+        ASTC_VIEW_FORMATS,
     ]);
 }
 
@@ -114,3 +116,77 @@ static SHARED_USAGE_VIEW_CREATION: GpuTestConfiguration = GpuTestConfiguration::
             });
         }
     });
+
+#[gpu_test]
+static ETC2_VIEW_FORMATS: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .features(Features::TEXTURE_COMPRESSION_ETC2)
+            .downlevel_flags(DownlevelFlags::VIEW_FORMATS),
+    )
+    .run_sync(|ctx| {
+        for format in [
+            TextureFormat::Etc2Rgb8Unorm,
+            TextureFormat::Etc2Rgb8A1Unorm,
+            TextureFormat::Etc2Rgba8Unorm,
+        ] {
+            compressed_view_formats(&ctx, format);
+        }
+    });
+
+#[gpu_test]
+static ASTC_VIEW_FORMATS: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .features(Features::TEXTURE_COMPRESSION_ASTC)
+            .downlevel_flags(DownlevelFlags::VIEW_FORMATS),
+    )
+    .run_sync(|ctx| {
+        compressed_view_formats(
+            &ctx,
+            TextureFormat::Astc {
+                block: AstcBlock::B5x4,
+                channel: AstcChannel::Unorm,
+            },
+        );
+    });
+
+fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureFormat) {
+    let desktop_gl = unsafe { ctx.adapter.as_hal::<wgpu::hal::gles::Api>() }
+        .is_some_and(|gl| matches!(gl.get_glsl_version(), naga::back::glsl::Version::Desktop(_)));
+    let (width, height) = linear.block_dimensions();
+    let srgb = linear.add_srgb_suffix();
+    for (format, alternate) in [(linear, srgb), (srgb, linear)] {
+        let desc = TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[alternate],
+        };
+        let texture = wgpu_test::fail_if(
+            &ctx.device,
+            desktop_gl,
+            || ctx.device.create_texture(&desc),
+            Some("does not support alternate view formats"),
+        );
+        if !desktop_gl {
+            texture.create_view(&TextureViewDescriptor {
+                format: Some(alternate),
+                ..Default::default()
+            });
+        }
+        let same = ctx.device.create_texture(&TextureDescriptor {
+            view_formats: &[format],
+            ..desc
+        });
+        same.create_view(&TextureViewDescriptor::default());
+    }
+}
