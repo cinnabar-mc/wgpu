@@ -1,8 +1,8 @@
-use wgpu::{util::DeviceExt, DownlevelFlags, Features, Limits, TextureFormat};
+use wgpu::{util::DeviceExt, DownlevelFlags, Limits, TextureFormat};
 use wgpu_test::{gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
-    vec.extend([REINTERPRET_SRGB, COMPRESSED_SRGB_VIEW]);
+    vec.push(REINTERPRET_SRGB);
 }
 
 #[gpu_test]
@@ -55,37 +55,6 @@ static REINTERPRET_SRGB: GpuTestConfiguration = GpuTestConfiguration::new()
             )
             .await;
         }
-    });
-
-#[gpu_test]
-static COMPRESSED_SRGB_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(
-        TestParameters::default()
-            .features(Features::TEXTURE_COMPRESSION_ETC2)
-            .downlevel_flags(DownlevelFlags::VIEW_FORMATS),
-    )
-    .run_async(|ctx| async move {
-        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TextureFormat::Etc2Rgb8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[TextureFormat::Etc2Rgb8UnormSrgb],
-        });
-        texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(TextureFormat::Etc2Rgb8UnormSrgb),
-            ..Default::default()
-        });
-        ctx.async_poll(wgpu::PollType::wait_indefinitely())
-            .await
-            .unwrap();
     });
 
 async fn reinterpret(

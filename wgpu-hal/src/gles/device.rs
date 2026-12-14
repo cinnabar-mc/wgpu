@@ -1138,9 +1138,8 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
-        // Desktop GL has no view classes for ETC2 or ASTC, so those views keep the source encoding.
-        let owns_texture = texture.format.is_srgb() != desc.format.is_srgb()
-            && (desc.format.is_bcn() || !desc.format.is_compressed());
+        #[cfg(native)]
+        let owns_texture = texture.format.is_srgb() != desc.format.is_srgb();
         #[cfg(native)]
         let inner = if owns_texture {
             let view = self
@@ -1163,8 +1162,12 @@ impl crate::Device for super::Device {
                     texture.mip_level_count,
                     0,
                     texture.array_layer_count,
-                )
-            };
+                );
+                if !gl.is_texture(raw) {
+                    gl.delete_texture(raw);
+                    return Err(crate::DeviceError::Unexpected);
+                }
+            }
             super::TextureInner::Texture { raw, target }
         } else {
             texture.inner.clone()
@@ -1174,6 +1177,7 @@ impl crate::Device for super::Device {
 
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
+            #[cfg(native)]
             owns_texture,
             inner,
             aspects: crate::FormatAspects::new(texture.format, desc.range.aspect),
@@ -1183,13 +1187,14 @@ impl crate::Device for super::Device {
         })
     }
 
-    unsafe fn destroy_texture_view(&self, view: super::TextureView) {
-        if view.owns_texture {
+    unsafe fn destroy_texture_view(&self, _view: super::TextureView) {
+        #[cfg(native)]
+        if _view.owns_texture {
             unsafe {
                 self.shared
                     .context
                     .lock()
-                    .delete_texture(view.inner.as_native().0)
+                    .delete_texture(_view.inner.as_native().0)
             };
         }
         self.counters.texture_views.sub(1);
