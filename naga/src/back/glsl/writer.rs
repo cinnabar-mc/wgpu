@@ -2095,6 +2095,15 @@ impl<'a, W: Write> Writer<'a, W> {
                 ref arguments,
                 result,
             } => {
+                if self.info[function]
+                    .sampling_through_arguments(arguments, ctx.expressions)
+                    .any(|pair| {
+                        self.sampler_aliases
+                            .contains_key(&(pair.image, pair.sampler))
+                    })
+                {
+                    return Err(Error::ImageMultipleSamplers);
+                }
                 write!(self.out, "{level}")?;
                 if let Some(expr) = result {
                     let name = Baked(expr).to_string();
@@ -2666,8 +2675,7 @@ impl<'a, W: Write> Writer<'a, W> {
                     (&Expression::GlobalVariable(i), &Expression::GlobalVariable(s)) => {
                         self.sampler_aliases.get(&(i, s))
                     }
-                    _ if self.sampler_aliases.is_empty() => None,
-                    _ => return Err(Error::ImageMultipleSamplers),
+                    _ => None,
                 };
                 if let Some(name) = alias {
                     write!(self.out, "{name}")?;

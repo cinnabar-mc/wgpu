@@ -330,6 +330,31 @@ impl FunctionInfo {
         }
         true
     }
+
+    /// The pairs of globals that calling this function with `arguments` samples
+    /// together, where the call passes the texture, the sampler, or both.
+    #[cfg(glsl_out)]
+    pub(crate) fn sampling_through_arguments<'a>(
+        &'a self,
+        arguments: &'a [Handle<crate::Expression>],
+        expressions: &'a Arena<crate::Expression>,
+    ) -> impl Iterator<Item = SamplingKey> + 'a {
+        let global = move |place| match place {
+            GlobalOrArgument::Global(global) => Some(global),
+            GlobalOrArgument::Argument(index) => {
+                match GlobalOrArgument::from_expression(expressions, arguments[index as usize]) {
+                    Ok(GlobalOrArgument::Global(global)) => Some(global),
+                    _ => None,
+                }
+            }
+        };
+        self.sampling.iter().filter_map(move |pair| {
+            Some(SamplingKey {
+                image: global(pair.image)?,
+                sampler: global(pair.sampler)?,
+            })
+        })
+    }
 }
 
 impl ops::Index<Handle<crate::GlobalVariable>> for FunctionInfo {
