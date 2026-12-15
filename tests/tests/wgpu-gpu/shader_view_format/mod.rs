@@ -72,19 +72,22 @@ async fn reinterpret(
         depth_or_array_layers: 1,
     };
 
-    let layers: Vec<[u8; 4]> = [[0; 4]; 4].iter().chain(src_data).copied().collect();
+    let layers: Vec<[u8; 4]> = core::iter::repeat_n([0; 4], 16 + 4 + 16)
+        .chain(src_data.iter().copied())
+        .collect();
     let tex = ctx.device.create_texture_with_data(
         &ctx.queue,
         &wgpu::TextureDescriptor {
             label: None,
             dimension: wgpu::TextureDimension::D2,
             size: wgpu::Extent3d {
+                width: size.width * 2,
+                height: size.height * 2,
                 depth_or_array_layers: 2,
-                ..size
             },
             format: src_format,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            mip_level_count: 1,
+            mip_level_count: 2,
             sample_count: 1,
             view_formats: &[reinterpret_to],
         },
@@ -94,6 +97,8 @@ async fn reinterpret(
     let tv = tex.create_view(&wgpu::TextureViewDescriptor {
         format: Some(reinterpret_to),
         dimension: Some(wgpu::TextureViewDimension::D2),
+        base_mip_level: 1,
+        mip_level_count: Some(1),
         base_array_layer: 1,
         array_layer_count: Some(1),
         ..Default::default()

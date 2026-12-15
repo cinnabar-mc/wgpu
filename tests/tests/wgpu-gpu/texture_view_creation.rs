@@ -171,22 +171,66 @@ fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureForma
             usage: TextureUsages::TEXTURE_BINDING,
             view_formats: &[alternate],
         };
-        let texture = wgpu_test::fail_if(
-            &ctx.device,
-            desktop_gl,
-            || ctx.device.create_texture(&desc),
-            Some("does not support alternate view formats"),
-        );
-        if !desktop_gl {
-            texture.create_view(&TextureViewDescriptor {
-                format: Some(alternate),
-                ..Default::default()
-            });
+        let texture = ctx.device.create_texture(&desc);
+        #[cfg(not(target_arch = "wasm32"))]
+        let imported = desktop_gl.then(|| import_gl_texture(ctx, &texture, &desc));
+        #[cfg(target_arch = "wasm32")]
+        let imported: Option<Texture> = None;
+        for texture in core::iter::once(&texture).chain(imported.as_ref()) {
+            wgpu_test::fail_if(
+                &ctx.device,
+                desktop_gl,
+                || {
+                    texture.create_view(&TextureViewDescriptor {
+                        format: Some(alternate),
+                        ..Default::default()
+                    })
+                },
+                Some("does not support alternate view formats"),
+            );
         }
         let same = ctx.device.create_texture(&TextureDescriptor {
             view_formats: &[format],
             ..desc
         });
         same.create_view(&TextureViewDescriptor::default());
+    }
+}
+
+/// Wraps the GL texture behind `texture` in a second wgpu texture described by `desc`,
+/// leaving ownership of the GL name with `texture`.
+#[cfg(not(target_arch = "wasm32"))]
+fn import_gl_texture(
+    ctx: &wgpu_test::TestingContext,
+    texture: &Texture,
+    desc: &TextureDescriptor,
+) -> Texture {
+    use wgpu::hal::gles;
+    let name = match unsafe { texture.as_hal::<gles::Api>() }.unwrap().inner {
+        gles::TextureInner::Texture { raw, .. } => raw.0,
+        _ => unreachable!("sampled compressed textures use GL texture storage"),
+    };
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: None,
+        size: desc.size,
+        mip_level_count: desc.mip_level_count,
+        sample_count: desc.sample_count,
+        dimension: desc.dimension,
+        format: desc.format,
+        usage: TextureUses::RESOURCE,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: desc.view_formats.to_vec(),
+    };
+    unsafe {
+        let hal_texture = ctx.device.as_hal::<gles::Api>().unwrap().texture_from_raw(
+            name,
+            &hal_desc,
+            Some(Box::new(|| {})),
+        );
+        ctx.device.create_texture_from_hal::<gles::Api>(
+            hal_texture,
+            desc,
+            TextureUses::UNINITIALIZED,
+        )
     }
 }
