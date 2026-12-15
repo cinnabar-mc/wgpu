@@ -202,37 +202,6 @@ impl super::Device {
         }
     }
 
-    /// Gives the texture bound to `target` nearest filtering if its format can't be filtered.
-    ///
-    /// GLES treats such a texture fetched without a sampler as incomplete otherwise. Fetches
-    /// above the base level need a mipmap filter.
-    unsafe fn set_unfilterable_defaults(
-        &self,
-        gl: &glow::Context,
-        target: u32,
-        format: wgt::TextureFormat,
-    ) {
-        let nearest = format.has_depth_aspect()
-            || matches!(
-                format.sample_type(None, Some(self.shared.features)),
-                Some(
-                    wgt::TextureSampleType::Float { filterable: false }
-                        | wgt::TextureSampleType::Uint
-                        | wgt::TextureSampleType::Sint
-                )
-            );
-        if nearest {
-            unsafe {
-                gl.tex_parameter_i32(
-                    target,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::NEAREST_MIPMAP_NEAREST as i32,
-                );
-                gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            }
-        }
-    }
-
     /// Whether sampling `texture` through this view needs a GL texture view of another target.
     ///
     /// The target chosen at creation follows the texture's shape, so a one-layer array or a square
@@ -1100,8 +1069,29 @@ impl crate::Device for super::Device {
 
             unsafe { gl.bind_texture(target, Some(raw)) };
             //Note: this has to be done before defining the storage!
-            if desc.sample_count == 1 {
-                unsafe { self.set_unfilterable_defaults(gl, target, desc.format) };
+            // GLES also treats a depth texture fetched without a sampler as incomplete unless
+            // it uses nearest filtering. Fetches above the base level need a mipmap filter.
+            let nearest = desc.format.has_depth_aspect()
+                || matches!(
+                    desc.format.sample_type(None, Some(self.shared.features)),
+                    Some(
+                        wgt::TextureSampleType::Float { filterable: false }
+                            | wgt::TextureSampleType::Uint
+                            | wgt::TextureSampleType::Sint
+                    )
+                );
+            if nearest && desc.sample_count == 1 {
+                // reset default filtering mode
+                unsafe {
+                    gl.tex_parameter_i32(
+                        target,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::NEAREST_MIPMAP_NEAREST as i32,
+                    )
+                };
+                unsafe {
+                    gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32)
+                };
             }
 
             if conv::is_layered_target(target) {
@@ -1299,12 +1289,10 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
+        let reinterprets = cfg!(native) && texture.format.is_srgb() != desc.format.is_srgb();
+        let owns_texture = reinterprets;
         #[cfg(native)]
-        let reinterprets = texture.format.is_srgb() != desc.format.is_srgb();
-        #[cfg(native)]
-        let owns_texture = reinterprets || self.needs_target_view(texture, desc);
-        #[cfg(not(native))]
-        let owns_texture = false;
+        let owns_texture = owns_texture || self.needs_target_view(texture, desc);
         let mip_levels = desc.range.mip_range(texture.mip_level_count);
         let array_layers = desc.range.layer_range(texture.array_layer_count);
         #[cfg(native)]
@@ -1319,11 +1307,12 @@ impl crate::Device for super::Device {
                 _ => conv::map_view_dimension(desc.dimension),
             };
             // An aspect view keeps the combined format, which is the only one its storage allows.
-            let internal = if reinterprets {
-                self.shared.describe_texture_format(desc.format).internal
+            let format = if reinterprets {
+                desc.format
             } else {
-                texture.format_desc.internal
+                texture.format
             };
+            let format = self.shared.describe_texture_format(format);
             let gl = self.shared.context.lock();
             let raw =
                 unsafe { gl.create_texture() }.map_err(|_| crate::DeviceError::OutOfMemory)?;
@@ -1332,7 +1321,7 @@ impl crate::Device for super::Device {
                     raw.0.get(),
                     target,
                     source.0.get(),
-                    internal,
+                    format.internal,
                     mip_levels.start,
                     mip_levels.end - mip_levels.start,
                     array_layers.start,
@@ -1342,9 +1331,16 @@ impl crate::Device for super::Device {
                     gl.delete_texture(raw);
                     return Err(crate::DeviceError::Unexpected);
                 }
+                // Fetches without a sampler need nearest filtering for unfilterable formats, and
+                // sampler objects override it for everything else.
                 if texture.sample_count == 1 {
                     gl.bind_texture(target, Some(raw));
-                    self.set_unfilterable_defaults(&gl, target, texture.format);
+                    gl.tex_parameter_i32(
+                        target,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::NEAREST_MIPMAP_NEAREST as i32,
+                    );
+                    gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
                     gl.bind_texture(target, None);
                 }
             }
