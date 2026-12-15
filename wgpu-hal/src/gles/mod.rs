@@ -5,9 +5,10 @@ Designed to work on Linux and Android, with context provided by EGL.
 
 ## Texture views
 
-Desktop GL 4.3 uses a separate texture name for linear/sRGB reinterpretation.
-Views keep the original subresource coordinates, including on GLES where views
-share the original texture name. Sampled layer subsets remain unsupported.
+Desktop GL 4.3 gives each linear/sRGB reinterpretation its own texture view
+covering only the view's subresources. Other views share the original texture
+name and keep its subresource coordinates, so their sampled layer subsets remain
+unsupported.
 
 ## Binding model
 
@@ -541,14 +542,7 @@ impl Texture {
 
     /// More information can be found in issues #1614 and #1574
     fn log_failing_target_heuristics(view_dimension: wgt::TextureViewDimension, target: u32) {
-        let expected_target = match view_dimension {
-            wgt::TextureViewDimension::D1 => glow::TEXTURE_2D,
-            wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
-            wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
-            wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
-            wgt::TextureViewDimension::CubeArray => glow::TEXTURE_CUBE_MAP_ARRAY,
-            wgt::TextureViewDimension::D3 => glow::TEXTURE_3D,
-        };
+        let expected_target = conv::map_view_dimension(view_dimension);
 
         if expected_target == target
             || (expected_target == glow::TEXTURE_2D && target == glow::TEXTURE_2D_MULTISAMPLE)
@@ -595,7 +589,6 @@ impl Texture {
 #[derive(Clone, Debug)]
 pub struct TextureView {
     sample_count: u32,
-    #[cfg(native)]
     owns_texture: bool,
     inner: TextureInner,
     aspects: crate::FormatAspects,

@@ -1582,9 +1582,6 @@ impl super::Queue {
             } => {
                 unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
                 unsafe { gl.bind_texture(target, Some(texture)) };
-                if target == glow::TEXTURE_2D_MULTISAMPLE {
-                    return;
-                }
 
                 unsafe {
                     gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32)

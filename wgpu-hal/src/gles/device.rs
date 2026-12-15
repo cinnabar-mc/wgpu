@@ -1158,39 +1158,47 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
+        let owns_texture = cfg!(native) && texture.format.is_srgb() != desc.format.is_srgb();
+        let mip_levels = desc.range.mip_range(texture.mip_level_count);
+        let array_layers = desc.range.layer_range(texture.array_layer_count);
         #[cfg(native)]
-        let owns_texture = texture.format.is_srgb() != desc.format.is_srgb();
-        #[cfg(native)]
-        let inner = if owns_texture {
+        let (inner, mip_levels, array_layers) = if owns_texture {
             let view = self
                 .shared
                 .texture_view
                 .ok_or(crate::DeviceError::Unexpected)?;
-            let (source, target) = texture.inner.as_native();
+            let (source, source_target) = texture.inner.as_native();
+            let target = match source_target {
+                glow::TEXTURE_2D_MULTISAMPLE => source_target,
+                _ => conv::map_view_dimension(desc.dimension),
+            };
             let format = self.shared.describe_texture_format(desc.format);
             let gl = self.shared.context.lock();
             let raw =
                 unsafe { gl.create_texture() }.map_err(|_| crate::DeviceError::OutOfMemory)?;
-            // Alias the entire immutable store so existing mip and layer indices stay valid.
             unsafe {
                 view(
                     raw.0.get(),
                     target,
                     source.0.get(),
                     format.internal,
-                    0,
-                    texture.mip_level_count,
-                    0,
-                    texture.array_layer_count,
+                    mip_levels.start,
+                    mip_levels.end - mip_levels.start,
+                    array_layers.start,
+                    array_layers.end - array_layers.start,
                 );
                 if !gl.is_texture(raw) {
                     gl.delete_texture(raw);
                     return Err(crate::DeviceError::Unexpected);
                 }
             }
-            super::TextureInner::Texture { raw, target }
+            (
+                super::TextureInner::Texture { raw, target },
+                0..mip_levels.end - mip_levels.start,
+                0..array_layers.end - array_layers.start,
+            )
         } else {
-            texture.inner.clone()
+            (texture.inner.clone(), mip_levels, array_layers)
         };
         #[cfg(not(native))]
         let inner = texture.inner.clone();
@@ -1198,24 +1206,22 @@ impl crate::Device for super::Device {
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
             sample_count: texture.sample_count,
-            #[cfg(native)]
             owns_texture,
             inner,
             aspects: crate::FormatAspects::new(texture.format, desc.range.aspect),
-            mip_levels: desc.range.mip_range(texture.mip_level_count),
-            array_layers: desc.range.layer_range(texture.array_layer_count),
+            mip_levels,
+            array_layers,
             format: desc.format,
         })
     }
 
-    unsafe fn destroy_texture_view(&self, _view: super::TextureView) {
-        #[cfg(native)]
-        if _view.owns_texture {
+    unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+        if view.owns_texture {
             unsafe {
                 self.shared
                     .context
                     .lock()
-                    .delete_texture(_view.inner.as_native().0)
+                    .delete_texture(view.inner.as_native().0)
             };
         }
         self.counters.texture_views.sub(1);
