@@ -206,7 +206,8 @@ impl super::Device {
     ///
     /// The target chosen at creation follows the texture's shape, so a one-layer array or a square
     /// array with a multiple of six layers differs from its `D2Array` views. Drivers without
-    /// texture views and imported mutable storage can only use the original target.
+    /// texture views can only use the original target, and so can imported storage that is mutable
+    /// or has another internal format, such as `GL_BGRA8_EXT`, which GL refuses to view.
     #[cfg(native)]
     fn needs_target_view(
         &self,
@@ -223,12 +224,18 @@ impl super::Device {
         {
             return false;
         }
+        let level_target = match target {
+            glow::TEXTURE_CUBE_MAP => glow::TEXTURE_CUBE_MAP_POSITIVE_X,
+            _ => target,
+        };
         let gl = self.shared.context.lock();
         unsafe {
             gl.bind_texture(target, Some(raw));
             let immutable = gl.get_tex_parameter_i32(target, glow::TEXTURE_IMMUTABLE_FORMAT);
+            let internal =
+                gl.get_tex_level_parameter_i32(level_target, 0, glow::TEXTURE_INTERNAL_FORMAT);
             gl.bind_texture(target, None);
-            immutable != 0
+            immutable != 0 && internal as u32 == texture.format_desc.internal
         }
     }
 

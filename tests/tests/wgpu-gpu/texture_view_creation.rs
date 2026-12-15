@@ -8,6 +8,8 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         SHARED_USAGE_VIEW_CREATION,
         ETC2_VIEW_FORMATS,
         ASTC_VIEW_FORMATS,
+        #[cfg(not(target_arch = "wasm32"))]
+        IMPORTED_FORMAT_LAYER_VIEW,
     ]);
 }
 
@@ -151,6 +153,104 @@ static ASTC_VIEW_FORMATS: GpuTestConfiguration = GpuTestConfiguration::new()
         );
     });
 
+/// A layer of an imported array renders even if GL refuses to view its storage in the internal
+/// format wgpu uses for the described format.
+#[cfg(not(target_arch = "wasm32"))]
+#[gpu_test]
+static IMPORTED_FORMAT_LAYER_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default().skip(FailureCase::backend(!Backends::GL)))
+    .run_sync(|ctx| {
+        use glow::HasContext as _;
+        use wgpu::hal::gles;
+
+        const GL_BGRA8_EXT: u32 = 0x93A1;
+        let desc = TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        };
+        let raw = {
+            let device = unsafe { ctx.device.as_hal::<gles::Api>() }.unwrap();
+            let gl = device.context().lock();
+            // Desktop GL has no BGRA8 storage, so another format it cannot view as RGBA8 stands in.
+            let storage = if gl
+                .supported_extensions()
+                .contains("GL_EXT_texture_format_BGRA8888")
+                && gl.version().is_embedded
+            {
+                GL_BGRA8_EXT
+            } else {
+                glow::RGBA16F
+            };
+            unsafe {
+                let raw = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(raw));
+                gl.tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, storage, 4, 4, 2);
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+                gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+                raw
+            }
+        };
+        let texture = import_gl_texture(&ctx, raw.0, &desc, None);
+        let view = texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2),
+            base_array_layer: 1,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::RED),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        ctx.queue.submit([encoder.finish()]);
+
+        let device = unsafe { ctx.device.as_hal::<gles::Api>() }.unwrap();
+        let gl = device.context().lock();
+        let mut texel = [0; 4];
+        unsafe {
+            let framebuffer = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_layer(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                Some(raw),
+                0,
+                1,
+            );
+            gl.read_pixels(
+                0,
+                0,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut texel)),
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.delete_framebuffer(framebuffer);
+        }
+        assert_eq!(texel, [255, 0, 0, 255]);
+    });
+
 fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureFormat) {
     let desktop_gl = unsafe { ctx.adapter.as_hal::<wgpu::hal::gles::Api>() }
         .is_some_and(|gl| matches!(gl.get_glsl_version(), naga::back::glsl::Version::Desktop(_)));
@@ -190,7 +290,14 @@ fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureForma
                 view_formats: &[],
                 ..desc
             });
-            check_view(&import_gl_texture(ctx, &source, &desc));
+            let name = match unsafe { source.as_hal::<wgpu::hal::gles::Api>() }
+                .unwrap()
+                .inner
+            {
+                wgpu::hal::gles::TextureInner::Texture { raw, .. } => raw.0,
+                _ => unreachable!("sampled compressed textures use GL texture storage"),
+            };
+            check_view(&import_gl_texture(ctx, name, &desc, Some(Box::new(|| {}))));
         }
         check_view(&ctx.device.create_texture(&desc));
         let same = ctx.device.create_texture(&TextureDescriptor {
@@ -201,19 +308,16 @@ fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureForma
     }
 }
 
-/// Wraps the GL texture behind `texture` in a second wgpu texture described by `desc`,
-/// leaving ownership of the GL name with `texture`.
+/// Wraps the GL texture `name` in a wgpu texture described by `desc`, which owns the name unless
+/// there is a `drop_callback`.
 #[cfg(not(target_arch = "wasm32"))]
 fn import_gl_texture(
     ctx: &wgpu_test::TestingContext,
-    texture: &Texture,
+    name: std::num::NonZeroU32,
     desc: &TextureDescriptor,
+    drop_callback: Option<wgpu::hal::DropCallback>,
 ) -> Texture {
     use wgpu::hal::gles;
-    let name = match unsafe { texture.as_hal::<gles::Api>() }.unwrap().inner {
-        gles::TextureInner::Texture { raw, .. } => raw.0,
-        _ => unreachable!("sampled compressed textures use GL texture storage"),
-    };
     let hal_desc = wgpu::hal::TextureDescriptor {
         label: None,
         size: desc.size,
@@ -229,7 +333,7 @@ fn import_gl_texture(
         let hal_texture = ctx.device.as_hal::<gles::Api>().unwrap().texture_from_raw(
             name,
             &hal_desc,
-            Some(Box::new(|| {})),
+            drop_callback,
         );
         ctx.device.create_texture_from_hal::<gles::Api>(
             hal_texture,
