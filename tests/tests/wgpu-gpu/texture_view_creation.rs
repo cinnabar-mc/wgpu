@@ -153,13 +153,18 @@ static ASTC_VIEW_FORMATS: GpuTestConfiguration = GpuTestConfiguration::new()
         );
     });
 
-/// A layer of an imported array renders even if GL refuses to view its storage in the internal
-/// format wgpu uses for the described format.
+/// Layers of an imported array whose GL internal format differs from the one wgpu uses for the
+/// described format can be rendered and sampled.
 #[cfg(not(target_arch = "wasm32"))]
 #[gpu_test]
 static IMPORTED_FORMAT_LAYER_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(TestParameters::default().skip(FailureCase::backend(!Backends::GL)))
-    .run_sync(|ctx| {
+    .parameters(
+        TestParameters::default()
+            .skip(FailureCase::backend(!Backends::GL))
+            .downlevel_flags(DownlevelFlags::VIEW_FORMATS | DownlevelFlags::COMPUTE_SHADERS)
+            .limits(Limits::downlevel_defaults()),
+    )
+    .run_async(|ctx| async move {
         use glow::HasContext as _;
         use wgpu::hal::gles;
 
@@ -181,74 +186,117 @@ static IMPORTED_FORMAT_LAYER_VIEW: GpuTestConfiguration = GpuTestConfiguration::
         let raw = {
             let device = unsafe { ctx.device.as_hal::<gles::Api>() }.unwrap();
             let gl = device.context().lock();
-            // Desktop GL has no BGRA8 storage, so another format it cannot view as RGBA8 stands in.
-            let storage = if gl
-                .supported_extensions()
-                .contains("GL_EXT_texture_format_BGRA8888")
-                && gl.version().is_embedded
+            if !gl.version().is_embedded
+                || !["GL_EXT_texture_format_BGRA8888", "GL_EXT_texture_storage"]
+                    .iter()
+                    .all(|&extension| gl.supported_extensions().contains(extension))
             {
-                GL_BGRA8_EXT
-            } else {
-                glow::RGBA16F
-            };
+                log::warn!("skipping: the GL driver has no GL_BGRA8_EXT texture storage");
+                return;
+            }
             unsafe {
                 let raw = gl.create_texture().unwrap();
                 gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(raw));
-                gl.tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, storage, 4, 4, 2);
+                gl.tex_storage_3d(glow::TEXTURE_2D_ARRAY, 1, GL_BGRA8_EXT, 4, 4, 2);
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
                 gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
                 raw
             }
         };
         let texture = import_gl_texture(&ctx, raw.0, &desc, None);
-        let view = texture.create_view(&TextureViewDescriptor {
-            dimension: Some(TextureViewDimension::D2),
-            base_array_layer: 1,
-            array_layer_count: Some(1),
-            ..Default::default()
+        let views = [0, 1].map(|layer| {
+            texture.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+
+        let module = ctx.device.create_shader_module(ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(
+                "@group(0) @binding(0) var first: texture_2d<f32>;
+                @group(0) @binding(1) var second: texture_2d<f32>;
+                @group(0) @binding(2) var<storage, read_write> texels: array<vec4f, 2>;
+                @compute @workgroup_size(1) fn main() {
+                    texels[0] = textureLoad(first, vec2u(0), 0);
+                    texels[1] = textureLoad(second, vec2u(0), 0);
+                }"
+                .into(),
+            ),
+        });
+        let pipeline = ctx
+            .device
+            .create_compute_pipeline(&ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let output = ctx.device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 32,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = ctx.device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: output.size(),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = ctx.device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&views[0]),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&views[1]),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+            ],
         });
 
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        encoder.begin_render_pass(&RenderPassDescriptor {
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(Color::RED),
-                    store: StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        ctx.queue.submit([encoder.finish()]);
-
-        let device = unsafe { ctx.device.as_hal::<gles::Api>() }.unwrap();
-        let gl = device.context().lock();
-        let mut texel = [0; 4];
-        unsafe {
-            let framebuffer = gl.create_framebuffer().unwrap();
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
-            gl.framebuffer_texture_layer(
-                glow::READ_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                Some(raw),
-                0,
-                1,
-            );
-            gl.read_pixels(
-                0,
-                0,
-                1,
-                1,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut texel)),
-            );
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            gl.delete_framebuffer(framebuffer);
+        for (view, color) in views.iter().zip([Color::RED, Color::BLUE]) {
+            encoder.begin_render_pass(&RenderPassDescriptor {
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(color),
+                        store: StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
         }
-        assert_eq!(texel, [255, 0, 0, 255]);
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, output.size());
+        ctx.queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(MapMode::Read, |_| {});
+        ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+        let mapped = readback.slice(..).get_mapped_range().unwrap();
+        assert_eq!(
+            bytemuck::cast_slice::<u8, [f32; 4]>(&mapped),
+            [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]
+        );
     });
 
 fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureFormat) {
