@@ -47,6 +47,8 @@ pub struct Writer<'a, W> {
     varying: crate::FastHashMap<String, VaryingLocation>,
     /// Number of user-defined clip planes. Only non-zero for vertex shaders.
     clip_distance_count: u32,
+    /// Bindings of the depth textures declared with a non-shadow type so they can be fetched.
+    depth_loads: BTreeSet<crate::ResourceBinding>,
 }
 
 impl<'a, W: Write> Writer<'a, W> {
@@ -78,6 +80,16 @@ impl<'a, W: Write> Writer<'a, W> {
                 pipeline_options.shader_stage == ep.stage && pipeline_options.entry_point == ep.name
             })
             .ok_or(Error::EntryPointNotFound)?;
+
+        let (mut depth_loads, shadow_uses) = depth_texture_uses(module, info, ep_idx);
+        depth_loads.extend(&pipeline_options.depth_loads);
+        if !depth_loads.is_disjoint(&shadow_uses) {
+            return Err(Error::Custom(
+                "GLSL pipelines cannot load from a depth texture that they also sample or pass \
+                 to a function"
+                    .to_string(),
+            ));
+        }
 
         // Generate a map with names required to write the module
         let mut names = crate::FastHashMap::default();
@@ -117,6 +129,7 @@ impl<'a, W: Write> Writer<'a, W> {
             continue_ctx: back::continue_forward::ContinueCtx::default(),
             varying: Default::default(),
             clip_distance_count: 0,
+            depth_loads,
         };
 
         // Find all features required to print this module
@@ -389,7 +402,9 @@ impl<'a, W: Write> Writer<'a, W> {
                     // any spaces at the beginning or end
                     let class = match class {
                         crate::ImageClass::Depth { multi: false }
-                            if !ep_info.sampling_set.iter().any(|pair| pair.image == handle) =>
+                            if global
+                                .binding
+                                .is_some_and(|binding| self.depth_loads.contains(&binding)) =>
                         {
                             crate::ImageClass::Sampled {
                                 kind: crate::ScalarKind::Float,
@@ -3909,6 +3924,30 @@ impl<'a, W: Write> Writer<'a, W> {
         Ok(())
     }
 
+    /// Writes an integer scalar expression as `int`, converting it when it is unsigned,
+    /// since GLSL lod and sample arguments only accept signed values.
+    fn write_int_expr(
+        &mut self,
+        expr: Handle<crate::Expression>,
+        ctx: &back::FunctionCtx,
+    ) -> BackendResult {
+        let unsigned = matches!(
+            *ctx.resolve_type(expr, &self.module.types),
+            TypeInner::Scalar(crate::Scalar {
+                kind: crate::ScalarKind::Uint,
+                ..
+            })
+        );
+        if unsigned {
+            write!(self.out, "int(")?;
+        }
+        self.write_expr(expr, ctx)?;
+        if unsigned {
+            write!(self.out, ")")?;
+        }
+        Ok(())
+    }
+
     /// Helper function to write the local holding the clamped lod
     fn write_clamped_lod(
         &mut self,
@@ -3925,7 +3964,7 @@ impl<'a, W: Write> Writer<'a, W> {
             CLAMPED_LOD_SUFFIX
         )?;
         // Write the lod that will be clamped
-        self.write_expr(level_expr, ctx)?;
+        self.write_int_expr(level_expr, ctx)?;
         // Set the min value to 0 and start a call to `textureQueryLevels` to get
         // the maximum value
         write!(self.out, ", 0, textureQueryLevels(")?;
@@ -4184,16 +4223,11 @@ impl<'a, W: Write> Writer<'a, W> {
                 ("imageLoad", policy)
             }
             crate::ImageClass::Depth { multi } => {
-                if !multi {
-                    let ep = self.info.get_entry_point(self.entry_point_idx as usize);
-                    if !matches!(ctx.expressions[image], crate::Expression::GlobalVariable(global)
-                        if !ep.sampling_set.iter().any(|pair| pair.image == global))
-                    {
-                        return Err(Error::Custom(
-                            "GLSL depth loads require a global texture without a sampler"
-                                .to_string(),
-                        ));
-                    }
+                if !multi && !matches!(ctx.expressions[image], crate::Expression::GlobalVariable(_))
+                {
+                    return Err(Error::Custom(
+                        "GLSL depth loads require a global texture".to_string(),
+                    ));
                 }
                 ("texelFetch", self.policies.image_load)
             }
@@ -4220,21 +4254,24 @@ impl<'a, W: Write> Writer<'a, W> {
 
             // The lod check needs to precede the size check since we need
             // to use the lod to get the size of the image at that level.
+            // Unsigned comparisons also reject negative values.
             if let Some(level_expr) = level {
+                write!(self.out, "uint(")?;
                 self.write_expr(level_expr, ctx)?;
-                write!(self.out, " < textureQueryLevels(",)?;
+                write!(self.out, ") < uint(textureQueryLevels(",)?;
                 self.write_expr(image, ctx)?;
                 // Chain the next check
-                write!(self.out, ") && ")?;
+                write!(self.out, ")) && ")?;
             }
 
             // Check that the sample arguments doesn't exceed the number of samples
             if let Some(sample_expr) = sample {
+                write!(self.out, "uint(")?;
                 self.write_expr(sample_expr, ctx)?;
-                write!(self.out, " < textureSamples(",)?;
+                write!(self.out, ") < uint(textureSamples(",)?;
                 self.write_expr(image, ctx)?;
                 // Chain the next check
-                write!(self.out, ") && ")?;
+                write!(self.out, ")) && ")?;
             }
 
             // We now need to write the size checks for the coordinates and array index
@@ -4253,12 +4290,19 @@ impl<'a, W: Write> Writer<'a, W> {
             //    for arrayed images
             // - `all(lessThan(coord, textureSize(image)))` for multi sampled images
 
+            let unsigned = if vector_size == 1 {
+                "uint".to_string()
+            } else {
+                format!("uvec{vector_size}")
+            };
             if vector_size != 1 {
                 write!(self.out, "all(lessThan(")?;
             }
 
             // Write the coordinate vector
+            write!(self.out, "{unsigned}(")?;
             self.write_texture_coord(ctx, vector_size, coordinate, array_index, tex_1d_hack)?;
+            write!(self.out, ")")?;
 
             if vector_size != 1 {
                 // If we used the `lessThan` function we need to separate the
@@ -4271,16 +4315,16 @@ impl<'a, W: Write> Writer<'a, W> {
             }
 
             // Call `textureSize` to get our image size
-            write!(self.out, "textureSize(")?;
+            write!(self.out, "{unsigned}(textureSize(")?;
             self.write_expr(image, ctx)?;
             // `textureSize` uses the lod as a second argument for mipmapped images
             if let Some(level_expr) = level {
                 // Separate the image from the lod
                 write!(self.out, ", ")?;
-                self.write_expr(level_expr, ctx)?;
+                self.write_int_expr(level_expr, ctx)?;
             }
             // Close the `textureSize` call
-            write!(self.out, ")")?;
+            write!(self.out, "))")?;
 
             if vector_size != 1 {
                 // Close the `all` and `lessThan` calls
@@ -4347,7 +4391,7 @@ impl<'a, W: Write> Writer<'a, W> {
             // the number of samples the image has.
             if let Some(sample_expr) = sample {
                 write!(self.out, ", clamp(")?;
-                self.write_expr(sample_expr, ctx)?;
+                self.write_int_expr(sample_expr, ctx)?;
                 // Set the min value to 0 and start the call to `textureSamples`
                 write!(self.out, ", 0, textureSamples(")?;
                 self.write_expr(image, ctx)?;
@@ -4356,28 +4400,10 @@ impl<'a, W: Write> Writer<'a, W> {
                 writeln!(self.out, ") - 1)")?;
             }
         } else if let Some(sample_or_level) = sample.or(level) {
-            // GLSL only support SInt on this field while WGSL support also UInt
-            let cast_to_int = matches!(
-                *ctx.resolve_type(sample_or_level, &self.module.types),
-                TypeInner::Scalar(crate::Scalar {
-                    kind: crate::ScalarKind::Uint,
-                    ..
-                })
-            );
-
             // If no bounds checking is need just add the sample or level argument
             // after the coordinates
             write!(self.out, ", ")?;
-
-            if cast_to_int {
-                write!(self.out, "int(")?;
-            }
-
-            self.write_expr(sample_or_level, ctx)?;
-
-            if cast_to_int {
-                write!(self.out, ")")?;
-            }
+            self.write_int_expr(sample_or_level, ctx)?;
         }
 
         // Close the image load function.

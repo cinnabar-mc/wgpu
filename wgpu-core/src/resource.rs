@@ -2175,6 +2175,8 @@ pub enum CreateTextureViewError {
         texture: wgt::TextureFormat,
         view: wgt::TextureFormat,
     },
+    #[error("Texture format {0:?} does not support alternate view formats on this adapter")]
+    UnsupportedViewFormats(wgt::TextureFormat),
     #[error(
         "The texture view (`{view:?}`) from transient texture (`{texture:?}`) must have the same usage"
     )]
@@ -2215,6 +2217,7 @@ impl WebGpuError for CreateTextureViewError {
             | Self::InvalidArrayLayerCount { .. }
             | Self::InvalidAspect { .. }
             | Self::FormatReinterpretation { .. }
+            | Self::UnsupportedViewFormats(_)
             | Self::DestroyedResource(_)
             | Self::TextureViewFormatNotRenderable(_)
             | Self::TextureViewFormatNotStorage(_)

@@ -1927,6 +1927,19 @@ impl Device {
                 view: resolved_format,
             });
         }
+        if resolved_format != texture.desc.format
+            && unsafe {
+                self.adapter
+                    .raw
+                    .adapter
+                    .texture_format_capabilities(texture.desc.format)
+            }
+            .contains(hal::TextureFormatCapabilities::NO_SRGB_VIEW)
+        {
+            return Err(resource::CreateTextureViewError::UnsupportedViewFormats(
+                texture.desc.format,
+            ));
+        }
 
         // check if multisampled texture is seen as anything but 2D
         if texture.desc.sample_count > 1 && resolved_dimension != TextureViewDimension::D2 {

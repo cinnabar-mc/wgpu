@@ -50,6 +50,7 @@ pub use writer::Writer;
 
 use alloc::{
     borrow::ToOwned,
+    collections::BTreeSet,
     format,
     string::{String, ToString},
     vec,
@@ -226,6 +227,11 @@ pub struct PipelineOptions {
     pub entry_point: String,
     /// How many views to render to, if doing multiview rendering.
     pub multiview: Option<core::num::NonZeroU32>,
+    /// Bindings of the depth textures that any stage of the pipeline fetches, from [`depth_loads`].
+    ///
+    /// The fetches of the entry point itself are always included.
+    #[cfg_attr(feature = "deserialize", serde(default))]
+    pub depth_loads: BTreeSet<crate::ResourceBinding>,
 }
 
 #[derive(Debug)]
@@ -480,6 +486,110 @@ fn is_value_init_supported(module: &crate::Module, ty: Handle<crate::Type>) -> b
             .iter()
             .all(|member| is_value_init_supported(module, member.ty)),
         _ => false,
+    }
+}
+
+/// Returns the bindings of the single-sample depth textures that an entry point fetches.
+///
+/// GLSL only fetches through a non-shadow sampler type, and every stage of a pipeline has to
+/// declare a texture with the same type. Pass the union over all stages to each of them in
+/// [`PipelineOptions::depth_loads`].
+pub fn depth_loads(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+    entry_point_index: usize,
+) -> BTreeSet<crate::ResourceBinding> {
+    depth_texture_uses(module, info, entry_point_index).0
+}
+
+/// Returns the bindings of the single-sample depth textures that an entry point fetches, then
+/// of those it needs a shadow sampler type for, because it samples them or passes them to a
+/// function.
+fn depth_texture_uses(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+    entry_point_index: usize,
+) -> (
+    BTreeSet<crate::ResourceBinding>,
+    BTreeSet<crate::ResourceBinding>,
+) {
+    let mut loads = BTreeSet::new();
+    let mut shadow_uses = BTreeSet::new();
+    let binding = |global: Handle<crate::GlobalVariable>| {
+        let global = &module.global_variables[global];
+        match module.types[global.ty].inner {
+            TypeInner::Image {
+                class: crate::ImageClass::Depth { multi: false },
+                ..
+            } => global.binding,
+            _ => None,
+        }
+    };
+    let ep_info = info.get_entry_point(entry_point_index);
+    let functions = module
+        .functions
+        .iter()
+        .map(|(handle, function)| (function, &info[handle]))
+        .filter(|&(_, fun_info)| {
+            ep_info.dominates_global_use(fun_info)
+                && fun_info.available_stages.contains(ep_info.available_stages)
+        })
+        .chain([(&module.entry_points[entry_point_index].function, ep_info)]);
+    for (function, fun_info) in functions {
+        let global_binding = |expr: Handle<crate::Expression>| match function.expressions[expr] {
+            crate::Expression::GlobalVariable(global) => binding(global),
+            _ => None,
+        };
+        for (_, expr) in function.expressions.iter() {
+            if let crate::Expression::ImageLoad { image, .. } = *expr {
+                loads.extend(global_binding(image));
+            }
+        }
+        let mut arguments = Vec::new();
+        collect_call_arguments(&function.body, &mut arguments);
+        shadow_uses.extend(arguments.into_iter().filter_map(global_binding));
+        shadow_uses.extend(
+            fun_info
+                .sampling_set
+                .iter()
+                .filter_map(|key| binding(key.image)),
+        );
+    }
+    (loads, shadow_uses)
+}
+
+/// Appends every function call argument in `block` and its nested blocks to `arguments`.
+fn collect_call_arguments(block: &crate::Block, arguments: &mut Vec<Handle<crate::Expression>>) {
+    for statement in block.iter() {
+        match *statement {
+            crate::Statement::Call {
+                arguments: ref call_arguments,
+                ..
+            } => arguments.extend(call_arguments),
+            crate::Statement::Block(ref block) => collect_call_arguments(block, arguments),
+            crate::Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                collect_call_arguments(accept, arguments);
+                collect_call_arguments(reject, arguments);
+            }
+            crate::Statement::Switch { ref cases, .. } => {
+                for case in cases {
+                    collect_call_arguments(&case.body, arguments);
+                }
+            }
+            crate::Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                collect_call_arguments(body, arguments);
+                collect_call_arguments(continuing, arguments);
+            }
+            _ => {}
+        }
     }
 }
 

@@ -1183,7 +1183,7 @@ bitflags::bitflags! {
 
         /// Supports specifying which view format values are allowed when create_view() is called on a texture.
         ///
-        /// The WebGL and GLES backends doesn't support this.
+        /// Desktop OpenGL excludes alternate sRGB views for ETC2 and ASTC textures.
         const VIEW_FORMATS = 1 << 19;
 
         /// With this feature not present, there are the following restrictions on `Queue::copy_external_image_to_texture`:

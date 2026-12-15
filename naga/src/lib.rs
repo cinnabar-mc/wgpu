@@ -44,6 +44,7 @@ glsl::Writer::new(
         entry_point: "main_fs".into(),
         shader_stage: naga::ShaderStage::Fragment,
         multiview: None,
+        depth_loads: Default::default(),
     },
     naga::proc::BoundsCheckPolicies::default(),
 )?.write()?;

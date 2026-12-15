@@ -78,6 +78,7 @@ fn resource_parameters_emit_with_native_access() {
                 shader_stage: crate::ShaderStage::Compute,
                 entry_point: "main".into(),
                 multiview: None,
+                depth_loads: Default::default(),
             },
             crate::proc::BoundsCheckPolicies::default(),
         )

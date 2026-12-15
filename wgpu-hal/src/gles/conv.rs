@@ -421,6 +421,16 @@ pub(super) fn map_storage_access(access: wgt::StorageTextureAccess) -> u32 {
     }
 }
 
+pub(super) fn map_view_dimension(dim: wgt::TextureViewDimension) -> u32 {
+    match dim {
+        wgt::TextureViewDimension::D1 | wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
+        wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
+        wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
+        wgt::TextureViewDimension::CubeArray => glow::TEXTURE_CUBE_MAP_ARRAY,
+        wgt::TextureViewDimension::D3 => glow::TEXTURE_3D,
+    }
+}
+
 pub(super) fn is_layered_target(target: u32) -> bool {
     match target {
         glow::TEXTURE_2D | glow::TEXTURE_2D_MULTISAMPLE | glow::TEXTURE_CUBE_MAP => false,

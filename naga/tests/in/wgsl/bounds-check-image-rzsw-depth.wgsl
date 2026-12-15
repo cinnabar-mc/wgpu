@@ -5,6 +5,10 @@ fn test_textureLoad_depth_2d(coords: vec2<i32>, level: i32) -> f32 {
    return textureLoad(image_depth_2d, coords, level);
 }
 
+fn test_textureLoad_depth_2d_u(coords: vec2<i32>, level: u32) -> f32 {
+   return textureLoad(image_depth_2d, coords, level);
+}
+
 @group(0) @binding(1)
 var image_depth_2d_array: texture_depth_2d_array;
 
@@ -23,12 +27,18 @@ fn test_textureLoad_depth_multisampled_2d(coords: vec2<i32>, _sample: i32) -> f3
    return textureLoad(image_depth_multisampled_2d, coords, _sample);
 }
 
+fn test_textureLoad_depth_multisampled_2d_u(coords: vec2<i32>, _sample: u32) -> f32 {
+   return textureLoad(image_depth_multisampled_2d, coords, _sample);
+}
+
 @fragment
 fn fragment_shader() -> @location(0) vec4<f32> {
     test_textureLoad_depth_2d(vec2<i32>(), 0);
+    test_textureLoad_depth_2d_u(vec2<i32>(), 0u);
     test_textureLoad_depth_2d_array_u(vec2<i32>(), 0u, 0);
     test_textureLoad_depth_2d_array_s(vec2<i32>(), 0, 0);
     test_textureLoad_depth_multisampled_2d(vec2<i32>(), 0);
+    test_textureLoad_depth_multisampled_2d_u(vec2<i32>(), 0u);
 
     return vec4<f32>(0.,0.,0.,0.);
 }
