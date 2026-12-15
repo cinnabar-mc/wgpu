@@ -775,20 +775,13 @@ impl Adapter {
         self.raw.capabilities.cooperative_matrix_properties.clone()
     }
 
-    pub(crate) fn texture_format_capabilities(
-        &self,
-        format: wgt::TextureFormat,
-    ) -> hal::TextureFormatCapabilities {
-        unsafe { self.raw.adapter.texture_format_capabilities(format) }
-    }
-
     pub fn get_texture_format_features(
         &self,
         format: wgt::TextureFormat,
     ) -> wgt::TextureFormatFeatures {
         use hal::TextureFormatCapabilities as Tfc;
 
-        let caps = self.texture_format_capabilities(format);
+        let caps = unsafe { self.raw.adapter.texture_format_capabilities(format) };
         let mut allowed_usages = wgt::TextureUsages::empty();
 
         allowed_usages.set(wgt::TextureUsages::COPY_SRC, caps.contains(Tfc::COPY_SRC));

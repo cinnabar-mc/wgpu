@@ -1377,23 +1377,6 @@ impl Device {
         }
     }
 
-    fn check_view_formats(
-        &self,
-        format: TextureFormat,
-    ) -> Result<(), resource::CreateTextureViewError> {
-        if format.is_compressed()
-            && self
-                .adapter
-                .texture_format_capabilities(format)
-                .contains(hal::TextureFormatCapabilities::NO_SRGB_VIEW)
-        {
-            return Err(resource::CreateTextureViewError::UnsupportedViewFormats(
-                format,
-            ));
-        }
-        Ok(())
-    }
-
     fn create_texture_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
@@ -1669,7 +1652,16 @@ impl Device {
         }
         if !hal_view_formats.is_empty() {
             self.require_downlevel_flags(wgt::DownlevelFlags::VIEW_FORMATS)?;
-            self.check_view_formats(desc.format)?;
+            if unsafe {
+                self.adapter
+                    .raw
+                    .adapter
+                    .texture_format_capabilities(desc.format)
+            }
+            .contains(hal::TextureFormatCapabilities::NO_SRGB_VIEW)
+            {
+                return Err(CreateTextureError::UnsupportedViewFormats(desc.format));
+            }
         }
 
         let hal_usage = conv::map_texture_usage_for_texture(desc, &format_features);
@@ -1944,10 +1936,6 @@ impl Device {
                 texture: texture.desc.format,
                 view: resolved_format,
             });
-        }
-
-        if resolved_format != texture.desc.format {
-            self.check_view_formats(texture.desc.format)?;
         }
 
         // check if multisampled texture is seen as anything but 2D

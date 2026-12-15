@@ -1912,6 +1912,8 @@ pub enum CreateTextureError {
     InvalidFormatUsages(wgt::TextureUsages, wgt::TextureFormat, bool),
     #[error("The view format {0:?} is not compatible with texture format {1:?}, only changing srgb-ness is allowed.")]
     InvalidViewFormat(wgt::TextureFormat, wgt::TextureFormat),
+    #[error("Texture format {0:?} does not support alternate view formats on this adapter")]
+    UnsupportedViewFormats(wgt::TextureFormat),
     #[error("Transient texture usage must be equal to `TRANSIENT_ATTACHMENT | RENDER_ATTACHMENT`, but got `{0:?}`")]
     InvalidTransientTextureUsage(wgt::TextureUsages),
     #[error("Transient texture view formats must be empty")]
@@ -1967,6 +1969,7 @@ impl WebGpuError for CreateTextureError {
             | Self::InvalidMipLevelCount { .. }
             | Self::InvalidFormatUsages(_, _, _)
             | Self::InvalidViewFormat(_, _)
+            | Self::UnsupportedViewFormats(_)
             | Self::InvalidDimensionUsages(_, _)
             | Self::InvalidMultisampledStorageBinding
             | Self::InvalidMultisampledFormat(_)
@@ -2175,8 +2178,6 @@ pub enum CreateTextureViewError {
         texture: wgt::TextureFormat,
         view: wgt::TextureFormat,
     },
-    #[error("Texture format {0:?} does not support alternate view formats on this adapter")]
-    UnsupportedViewFormats(wgt::TextureFormat),
     #[error(
         "The texture view (`{view:?}`) from transient texture (`{texture:?}`) must have the same usage"
     )]
@@ -2217,7 +2218,6 @@ impl WebGpuError for CreateTextureViewError {
             | Self::InvalidArrayLayerCount { .. }
             | Self::InvalidAspect { .. }
             | Self::FormatReinterpretation { .. }
-            | Self::UnsupportedViewFormats(_)
             | Self::DestroyedResource(_)
             | Self::TextureViewFormatNotRenderable(_)
             | Self::TextureViewFormatNotStorage(_)
