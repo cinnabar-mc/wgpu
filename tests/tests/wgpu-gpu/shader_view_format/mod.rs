@@ -1,9 +1,10 @@
 use wgpu::{util::DeviceExt, DownlevelFlags, Limits, TextureFormat};
-use wgpu_test::{gpu_test, GpuTestConfiguration, TestParameters, TestingContext};
+use wgpu_test::{gpu_test, FailureCase, GpuTestConfiguration, TestParameters, TestingContext};
 
 pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(REINTERPRET_SRGB);
     vec.push(DEPTH_QUERIES);
+    vec.push(DEPTH_FETCH_FILTERS);
 }
 
 #[gpu_test]
@@ -295,24 +296,43 @@ static DEPTH_QUERIES: GpuTestConfiguration = GpuTestConfiguration::new()
                 compilation_options: Default::default(),
                 cache: None,
             });
-        let view = |sample_count, mip_level_count| {
-            ctx.device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: 4,
-                        height: 4,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count,
-                    sample_count,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: TextureFormat::Depth32Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        let mut view = |sample_count, mip_level_count| {
+            let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let attachment = texture.create_view(&wgpu::TextureViewDescriptor {
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &attachment,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.5),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            texture.create_view(&Default::default())
         };
         let multi = view(4, 1);
         let output = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -327,16 +347,15 @@ static DEPTH_QUERIES: GpuTestConfiguration = GpuTestConfiguration::new()
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        for (offset, levels) in [(0, 3), (16, 1)] {
-            let single = view(1, levels);
+        let views = [view(1, 3), view(1, 1)];
+        for (offset, single) in [(0, &views[0]), (16, &views[1])] {
             let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&single),
+                        resource: wgpu::BindingResource::TextureView(single),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -361,8 +380,49 @@ static DEPTH_QUERIES: GpuTestConfiguration = GpuTestConfiguration::new()
         ctx.async_poll(wgpu::PollType::wait_indefinitely())
             .await
             .unwrap();
+        let half = 0.5f32.to_bits();
         assert_eq!(
             bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range().unwrap()),
-            &[3, 4, 0, 0, 1, 4, 0, 0]
+            &[3, 4, half, half, 1, 4, half, half]
         );
+    });
+
+/// GLES treats a depth texture fetched without a sampler as incomplete unless the
+/// texture's own filters are nearest, so fetches would read zero.
+#[gpu_test]
+static DEPTH_FETCH_FILTERS: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default().skip(FailureCase::backend(!wgpu::Backends::GL)))
+    .run_sync(|ctx| {
+        use glow::HasContext as _;
+        use wgpu::hal::gles;
+
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let gles::TextureInner::Texture { raw, target } =
+            unsafe { texture.as_hal::<gles::Api>() }.unwrap().inner
+        else {
+            unreachable!("sampled depth textures use GL texture storage");
+        };
+        let device = unsafe { ctx.device.as_hal::<gles::Api>() }.unwrap();
+        let gl = device.context().lock();
+        let filters = unsafe {
+            gl.bind_texture(target, Some(raw));
+            let filters = [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER]
+                .map(|parameter| gl.get_tex_parameter_i32(target, parameter) as u32);
+            gl.bind_texture(target, None);
+            filters
+        };
+        assert_eq!(filters, [glow::NEAREST; 2]);
     });

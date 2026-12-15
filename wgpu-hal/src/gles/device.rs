@@ -946,21 +946,25 @@ impl crate::Device for super::Device {
 
             unsafe { gl.bind_texture(target, Some(raw)) };
             //Note: this has to be done before defining the storage!
-            match desc.format.sample_type(None, Some(self.shared.features)) {
-                Some(
-                    wgt::TextureSampleType::Float { filterable: false }
-                    | wgt::TextureSampleType::Uint
-                    | wgt::TextureSampleType::Sint,
-                ) if desc.sample_count == 1 => {
-                    // reset default filtering mode
-                    unsafe {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)
-                    };
-                    unsafe {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32)
-                    };
-                }
-                _ => {}
+            // GLES also treats a depth texture fetched without a sampler as incomplete unless
+            // it uses nearest filtering.
+            let nearest = desc.format.has_depth_aspect()
+                || matches!(
+                    desc.format.sample_type(None, Some(self.shared.features)),
+                    Some(
+                        wgt::TextureSampleType::Float { filterable: false }
+                            | wgt::TextureSampleType::Uint
+                            | wgt::TextureSampleType::Sint
+                    )
+                );
+            if nearest && desc.sample_count == 1 {
+                // reset default filtering mode
+                unsafe {
+                    gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)
+                };
+                unsafe {
+                    gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32)
+                };
             }
 
             if conv::is_layered_target(target) {

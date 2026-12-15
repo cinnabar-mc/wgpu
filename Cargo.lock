@@ -4928,6 +4928,7 @@ dependencies = [
  "exhaust",
  "futures-lite",
  "glam",
+ "glow",
  "half",
  "image",
  "itertools 0.14.0",

@@ -481,6 +481,88 @@ fn is_value_init_supported(module: &crate::Module, ty: Handle<crate::Type>) -> b
     }
 }
 
+/// Returns the single-sample depth globals that the module fetches directly and that no
+/// entry point samples or passes to a function.
+///
+/// GLSL can only fetch these through a non-shadow sampler type. Deciding for the whole module
+/// keeps every stage and helper function on the same declared type.
+fn depth_load_globals(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+) -> crate::FastHashSet<Handle<crate::GlobalVariable>> {
+    let mut loaded = crate::FastHashSet::default();
+    let mut excluded = crate::FastHashSet::default();
+    let functions = module
+        .functions
+        .iter()
+        .map(|(_, function)| function)
+        .chain(module.entry_points.iter().map(|ep| &ep.function));
+    for function in functions {
+        let global = |expr: Handle<crate::Expression>| match function.expressions[expr] {
+            crate::Expression::GlobalVariable(global) => Some(global),
+            _ => None,
+        };
+        for (_, expr) in function.expressions.iter() {
+            if let crate::Expression::ImageLoad { image, .. } = *expr {
+                loaded.extend(global(image));
+            }
+        }
+        let mut arguments = Vec::new();
+        collect_call_arguments(&function.body, &mut arguments);
+        excluded.extend(arguments.into_iter().filter_map(global));
+    }
+    for index in 0..module.entry_points.len() {
+        let sampling_set = &info.get_entry_point(index).sampling_set;
+        excluded.extend(sampling_set.iter().map(|key| key.image));
+    }
+    loaded.retain(|global| {
+        !excluded.contains(global)
+            && matches!(
+                module.types[module.global_variables[*global].ty].inner,
+                TypeInner::Image {
+                    class: crate::ImageClass::Depth { multi: false },
+                    ..
+                }
+            )
+    });
+    loaded
+}
+
+/// Appends every function call argument in `block` and its nested blocks to `arguments`.
+fn collect_call_arguments(block: &crate::Block, arguments: &mut Vec<Handle<crate::Expression>>) {
+    for statement in block.iter() {
+        match *statement {
+            crate::Statement::Call {
+                arguments: ref call_arguments,
+                ..
+            } => arguments.extend(call_arguments),
+            crate::Statement::Block(ref block) => collect_call_arguments(block, arguments),
+            crate::Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                collect_call_arguments(accept, arguments);
+                collect_call_arguments(reject, arguments);
+            }
+            crate::Statement::Switch { ref cases, .. } => {
+                for case in cases {
+                    collect_call_arguments(&case.body, arguments);
+                }
+            }
+            crate::Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                collect_call_arguments(body, arguments);
+                collect_call_arguments(continuing, arguments);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn supported_capabilities() -> valid::Capabilities {
     use valid::Capabilities as Caps;
 
