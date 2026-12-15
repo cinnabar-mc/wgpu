@@ -54,7 +54,7 @@ impl AdapterContext {
     }
 
     pub fn raw_context(&self) -> *mut c_void {
-        match lock_context(&self.inner).context {
+        match self.inner.lock().context {
             Some(ref wgl) => wgl.context.0,
             None => ptr::null_mut(),
         }
@@ -668,6 +668,8 @@ pub struct Swapchain {
 pub struct Surface {
     window: Foundation::HWND,
     pub(super) presentable: bool,
+    /// Always locked before the adapter context, so a frame waiting for the context keeps its
+    /// swapchain.
     swapchain: RwLock<Option<Swapchain>>,
     srgb_capable: bool,
 }
@@ -681,6 +683,8 @@ impl Surface {
         _suf_texture: super::Texture,
         context: &AdapterContext,
     ) -> Result<(), crate::SurfaceError> {
+        let swapchain = self.swapchain.read();
+        let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Outdated)?;
         let dc = unsafe { Gdi::GetDC(Some(self.window)) };
         if dc.is_invalid() {
             log::error!(
@@ -701,8 +705,6 @@ impl Surface {
             crate::SurfaceError::Other("unable to make the OpenGL context current for surface")
         })?;
 
-        let swapchain = self.swapchain.read();
-        let sc = swapchain.as_ref().unwrap();
         unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer)) };
 
@@ -750,6 +752,16 @@ impl Surface {
     }
 }
 
+unsafe fn delete_swapchain(swapchain: &mut Option<Swapchain>, device: &super::Device) {
+    let gl = &device.shared.context.lock();
+    if let Some(sc) = swapchain.take() {
+        unsafe {
+            gl.delete_renderbuffer(sc.renderbuffer);
+            gl.delete_framebuffer(sc.framebuffer)
+        };
+    }
+}
+
 impl crate::Surface for Surface {
     type A = super::Api;
 
@@ -758,8 +770,8 @@ impl crate::Surface for Surface {
         device: &super::Device,
         config: &crate::SurfaceConfiguration,
     ) -> Result<(), crate::SurfaceError> {
-        // Remove the old configuration.
-        unsafe { self.unconfigure(device) };
+        let mut swapchain = self.swapchain.write();
+        unsafe { delete_swapchain(&mut swapchain, device) };
 
         let dc = unsafe { Gdi::GetDC(Some(self.window)) };
         if dc.is_invalid() {
@@ -843,7 +855,7 @@ impl crate::Surface for Surface {
             return Err(crate::SurfaceError::Other("unable to set swap interval"));
         }
 
-        self.swapchain.write().replace(Swapchain {
+        swapchain.replace(Swapchain {
             renderbuffer,
             framebuffer,
             extent: config.extent,
@@ -856,13 +868,7 @@ impl crate::Surface for Surface {
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
-        let gl = &device.shared.context.lock();
-        if let Some(sc) = self.swapchain.write().take() {
-            unsafe {
-                gl.delete_renderbuffer(sc.renderbuffer);
-                gl.delete_framebuffer(sc.framebuffer)
-            };
-        }
+        unsafe { delete_swapchain(&mut self.swapchain.write(), device) };
     }
 
     unsafe fn acquire_texture(
@@ -894,4 +900,113 @@ impl crate::Surface for Surface {
         })
     }
     unsafe fn discard_texture(&self, _texture: super::Texture) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Adapter as _, Instance as _, Surface as _};
+    use std::time::Instant;
+
+    const CONFIG: crate::SurfaceConfiguration = crate::SurfaceConfiguration {
+        maximum_frame_latency: 2,
+        present_mode: wgt::PresentMode::Immediate,
+        composite_alpha_mode: wgt::CompositeAlphaMode::Opaque,
+        format: wgt::TextureFormat::Rgba8Unorm,
+        color_space: wgt::SurfaceColorSpace::Srgb,
+        extent: wgt::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        usage: wgt::TextureUses::COLOR_TARGET,
+        view_formats: Vec::new(),
+    };
+
+    /// Runs `action` on another thread while this one holds the context, and returns whether it
+    /// locked the swapchain before it got the context.
+    fn locks_swapchain_first(
+        surface: &Surface,
+        context: &AdapterContext,
+        action: impl FnOnce() -> Result<(), crate::SurfaceError> + Send,
+    ) -> bool {
+        thread::scope(|scope| {
+            let owner = context.lock();
+            assert!(!context.raw_context().is_null());
+            let worker = scope.spawn(action);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !surface.swapchain.is_locked() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let locked = surface.swapchain.is_locked();
+            drop(owner);
+            worker.join().unwrap().unwrap();
+            locked
+        })
+    }
+
+    #[test]
+    fn swapchain_survives_waits_for_the_context() {
+        let instance = match unsafe {
+            Instance::init(&crate::InstanceDescriptor {
+                name: "wgl test",
+                flags: InstanceFlags::empty(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        } {
+            Ok(instance) => instance,
+            Err(error) => {
+                std::eprintln!("skipped: missing WGL driver: {error}");
+                return;
+            }
+        };
+        let Some(exposed) = unsafe { instance.enumerate_adapters(None) }.pop() else {
+            std::eprintln!("skipped: missing supported WGL adapter");
+            return;
+        };
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::downlevel_defaults(),
+                &wgt::MemoryHints::default(),
+            )
+        }
+        .unwrap();
+        let device = &open.device;
+        let context = device.context();
+        let window_device = create_instance_device().unwrap();
+        let surface = Surface {
+            window: unsafe { Gdi::WindowFromDC(window_device.dc) },
+            presentable: true,
+            swapchain: RwLock::new(None),
+            srgb_capable: instance.srgb_capable,
+        };
+        let fence = super::super::Fence::new(&Default::default());
+        let acquire = || {
+            unsafe { surface.acquire_texture(None, &fence) }
+                .unwrap()
+                .texture
+        };
+
+        unsafe { surface.configure(device, &CONFIG) }.unwrap();
+        let texture = acquire();
+        assert!(locks_swapchain_first(&surface, context, || unsafe {
+            surface.present(texture, context)
+        }));
+        assert!(locks_swapchain_first(&surface, context, || unsafe {
+            surface.configure(device, &CONFIG)
+        }));
+        let texture = acquire();
+        assert!(locks_swapchain_first(&surface, context, || unsafe {
+            surface.unconfigure(device);
+            Ok(())
+        }));
+        assert_eq!(
+            unsafe { surface.present(texture, context) },
+            Err(crate::SurfaceError::Outdated)
+        );
+    }
 }
