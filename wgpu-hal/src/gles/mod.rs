@@ -88,6 +88,8 @@ mod emscripten;
 mod web;
 #[cfg(windows)]
 mod wgl;
+#[cfg(any(windows, all(test, native)))]
+mod wgl_lock;
 
 mod adapter;
 mod command;

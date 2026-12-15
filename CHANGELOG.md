@@ -65,6 +65,7 @@ Bottom level categories:
 
 #### GLES / OpenGL
 
+- Avoid a panic when another thread holds the Windows OpenGL context for more than a second.
 - Sample `D2Array` views of one-layer textures and of square textures with a multiple of six layers, which used to read black, when the driver has texture views.
 
 #### Vulkan
