@@ -640,11 +640,9 @@ impl super::Device {
                 if matches!(register, super::BindingRegister::Textures) {
                     let uniform = naga::back::glsl::texture_query_name(name);
                     if let Some(location) = unsafe { gl.get_uniform_location(program, &uniform) } {
-                        let source = if (*slot as usize) < super::MAX_TEXTURE_SLOTS {
-                            *slot
-                        } else {
-                            sampler_aliases[*slot as usize - super::MAX_TEXTURE_SLOTS].0
-                        };
+                        let source = slot
+                            .checked_sub(super::MAX_TEXTURE_SLOTS as u8)
+                            .map_or(*slot, |alias| sampler_aliases[alias as usize].0);
                         texture_queries.push((source, location));
                     }
                 }

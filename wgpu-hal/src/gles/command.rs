@@ -200,14 +200,12 @@ impl super::CommandEncoder {
         for (index, &(texture, sampler)) in self.state.sampler_aliases.iter().enumerate() {
             let unit = (super::MAX_TEXTURE_SLOTS + index) as u32;
             let slot = &self.state.texture_slots[texture as usize];
-            if dirty_textures & (1 << texture) != 0 {
+            if dirty_textures & (1 << texture) != 0 || dirty_samplers & (1 << sampler) != 0 {
                 if let Some(raw) = slot.texture {
                     self.cmd_buffer
                         .commands
                         .push(C::BindTextureAlias(unit, slot.tex_target, raw));
                 }
-            }
-            if dirty_samplers & (1 << sampler) != 0 || dirty_textures & (1 << texture) != 0 {
                 self.cmd_buffer
                     .commands
                     .push(C::BindSampler(unit, self.state.samplers[sampler as usize]));
