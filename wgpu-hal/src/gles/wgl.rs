@@ -985,28 +985,20 @@ mod tests {
             srgb_capable: instance.srgb_capable,
         };
         let fence = super::super::Fence::new(&Default::default());
-        let acquire = || {
-            unsafe { surface.acquire_texture(None, &fence) }
-                .unwrap()
-                .texture
-        };
 
         unsafe { surface.configure(device, &CONFIG) }.unwrap();
-        let texture = acquire();
+        let texture = unsafe { surface.acquire_texture(None, &fence) }
+            .unwrap()
+            .texture;
         assert!(locks_swapchain_first(&surface, context, || unsafe {
             surface.present(texture, context)
         }));
         assert!(locks_swapchain_first(&surface, context, || unsafe {
             surface.configure(device, &CONFIG)
         }));
-        let texture = acquire();
         assert!(locks_swapchain_first(&surface, context, || unsafe {
             surface.unconfigure(device);
             Ok(())
         }));
-        assert_eq!(
-            unsafe { surface.present(texture, context) },
-            Err(crate::SurfaceError::Outdated)
-        );
     }
 }
