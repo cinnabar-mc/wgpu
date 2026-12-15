@@ -45,8 +45,8 @@ pub struct Writer<'a, W> {
     varying: crate::FastHashMap<String, VaryingLocation>,
     /// Number of user-defined clip planes. Only non-zero for vertex shaders.
     clip_distance_count: u32,
-    /// Single-sample depth globals declared with a non-shadow type so they can be fetched.
-    depth_load_globals: crate::FastHashSet<Handle<crate::GlobalVariable>>,
+    /// Bindings of the depth textures declared with a non-shadow type so they can be fetched.
+    depth_loads: BTreeSet<crate::ResourceBinding>,
 }
 
 impl<'a, W: Write> Writer<'a, W> {
@@ -78,6 +78,16 @@ impl<'a, W: Write> Writer<'a, W> {
                 pipeline_options.shader_stage == ep.stage && pipeline_options.entry_point == ep.name
             })
             .ok_or(Error::EntryPointNotFound)?;
+
+        let (mut depth_loads, shadow_uses) = depth_texture_uses(module, info, ep_idx);
+        depth_loads.extend(&pipeline_options.depth_loads);
+        if !depth_loads.is_disjoint(&shadow_uses) {
+            return Err(Error::Custom(
+                "GLSL pipelines cannot load from a depth texture that they also sample or pass \
+                 to a function"
+                    .to_string(),
+            ));
+        }
 
         // Generate a map with names required to write the module
         let mut names = crate::FastHashMap::default();
@@ -116,7 +126,7 @@ impl<'a, W: Write> Writer<'a, W> {
             continue_ctx: back::continue_forward::ContinueCtx::default(),
             varying: Default::default(),
             clip_distance_count: 0,
-            depth_load_globals: depth_load_globals(module, info),
+            depth_loads,
         };
 
         // Find all features required to print this module
@@ -389,7 +399,9 @@ impl<'a, W: Write> Writer<'a, W> {
                     // any spaces at the beginning or end
                     let class = match class {
                         crate::ImageClass::Depth { multi: false }
-                            if self.depth_load_globals.contains(&handle) =>
+                            if global
+                                .binding
+                                .is_some_and(|binding| self.depth_loads.contains(&binding)) =>
                         {
                             crate::ImageClass::Sampled {
                                 kind: crate::ScalarKind::Float,
@@ -4180,14 +4192,10 @@ impl<'a, W: Write> Writer<'a, W> {
                 ("imageLoad", policy)
             }
             crate::ImageClass::Depth { multi } => {
-                if !multi
-                    && !matches!(ctx.expressions[image], crate::Expression::GlobalVariable(global)
-                        if self.depth_load_globals.contains(&global))
+                if !multi && !matches!(ctx.expressions[image], crate::Expression::GlobalVariable(_))
                 {
                     return Err(Error::Custom(
-                        "GLSL depth loads require a global texture that no entry point samples \
-                         and no function takes as an argument"
-                            .to_string(),
+                        "GLSL depth loads require a global texture".to_string(),
                     ));
                 }
                 ("texelFetch", self.policies.image_load)

@@ -5,6 +5,7 @@ pub fn all_tests(vec: &mut Vec<wgpu_test::GpuTestInitializer>) {
     vec.push(REINTERPRET_SRGB);
     vec.push(DEPTH_QUERIES);
     vec.push(DEPTH_FETCH_FILTERS);
+    vec.push(DEPTH_STAGE_TYPES);
 }
 
 #[gpu_test]
@@ -388,7 +389,8 @@ static DEPTH_QUERIES: GpuTestConfiguration = GpuTestConfiguration::new()
     });
 
 /// GLES treats a depth texture fetched without a sampler as incomplete unless the
-/// texture's own filters are nearest, so fetches would read zero.
+/// texture's own filters are nearest, so fetches would read zero. Fetches above the base level
+/// are undefined unless the minification filter also selects mip levels.
 #[gpu_test]
 static DEPTH_FETCH_FILTERS: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(TestParameters::default().skip(FailureCase::backend(!wgpu::Backends::GL)))
@@ -424,5 +426,73 @@ static DEPTH_FETCH_FILTERS: GpuTestConfiguration = GpuTestConfiguration::new()
             gl.bind_texture(target, None);
             filters
         };
-        assert_eq!(filters, [glow::NEAREST; 2]);
+        assert_eq!(filters, [glow::NEAREST_MIPMAP_NEAREST, glow::NEAREST]);
+    });
+
+/// GL cannot bind one depth texture to a fetching and a comparing stage, so creating such a
+/// pipeline has to fail instead of every draw with it.
+#[gpu_test]
+static DEPTH_STAGE_TYPES: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .downlevel_flags(DownlevelFlags::COMPARISON_SAMPLERS)
+            .skip(FailureCase::backend(!wgpu::Backends::GL)),
+    )
+    .run_async(|ctx| async move {
+        let module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(
+                    "
+                @group(0) @binding(0) var depth: texture_depth_2d;
+                @group(0) @binding(1) var compare: sampler_comparison;
+                @vertex fn vs_load() -> @builtin(position) vec4f {
+                    return vec4(textureLoad(depth, vec2(0), 0));
+                }
+                @vertex fn vs_query() -> @builtin(position) vec4f {
+                    return vec4(f32(textureDimensions(depth).x));
+                }
+                @fragment fn fs_query() -> @location(0) vec4f {
+                    return vec4(f32(textureDimensions(depth).x));
+                }
+                @fragment fn fs_compare() -> @location(0) vec4f {
+                    return vec4(textureSampleCompare(depth, compare, vec2(0.0), 0.5));
+                }
+            "
+                    .into(),
+                ),
+            });
+        for (vertex, fragment, supported) in [
+            ("vs_load", "fs_query", true),
+            ("vs_query", "fs_compare", true),
+            ("vs_load", "fs_compare", false),
+        ] {
+            let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let _pipeline = ctx
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vertex),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(fragment),
+                        compilation_options: Default::default(),
+                        targets: &[Some(TextureFormat::Rgba8Unorm.into())],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            let error = scope.pop().await;
+            assert_eq!(error.is_none(), supported, "{vertex} {fragment}: {error:?}");
+        }
     });

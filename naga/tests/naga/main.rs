@@ -1,5 +1,7 @@
+extern crate alloc;
+
 mod example_wgsl;
-mod glsl_errors;
+mod glsl_depth_textures;
 mod snapshots;
 mod spirv_capabilities;
 mod spirv_roundtrip;

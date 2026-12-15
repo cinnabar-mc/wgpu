@@ -681,6 +681,7 @@ fn no_flat_first_in_glsl() {
         shader_stage: naga::ShaderStage::Fragment,
         entry_point: entry_point.to_owned(),
         multiview: None,
+        depth_loads: Default::default(),
     };
     let mut glsl_writer = naga::back::glsl::Writer::new(
         String::new(),
