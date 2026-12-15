@@ -880,6 +880,7 @@ impl crate::Device for super::Device {
         let format_desc = self.shared.describe_texture_format(desc.format);
 
         let inner = if render_usage.contains(desc.usage)
+            && desc.view_formats.is_empty()
             && desc.dimension == wgt::TextureDimension::D2
             && desc.size.depth_or_array_layers == 1
         {
@@ -931,7 +932,7 @@ impl crate::Device for super::Device {
                     wgt::TextureSampleType::Float { filterable: false }
                     | wgt::TextureSampleType::Uint
                     | wgt::TextureSampleType::Sint,
-                ) => {
+                ) if desc.sample_count == 1 => {
                     // reset default filtering mode
                     unsafe {
                         gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)
@@ -1137,18 +1138,71 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
+        let owns_texture = cfg!(native) && texture.format.is_srgb() != desc.format.is_srgb();
+        let mip_levels = desc.range.mip_range(texture.mip_level_count);
+        let array_layers = desc.range.layer_range(texture.array_layer_count);
+        #[cfg(native)]
+        let (inner, mip_levels, array_layers) = if owns_texture {
+            let view = self
+                .shared
+                .texture_view
+                .ok_or(crate::DeviceError::Unexpected)?;
+            let (source, source_target) = texture.inner.as_native();
+            let target = match source_target {
+                glow::TEXTURE_2D_MULTISAMPLE => source_target,
+                _ => conv::map_view_dimension(desc.dimension),
+            };
+            let format = self.shared.describe_texture_format(desc.format);
+            let gl = self.shared.context.lock();
+            let raw =
+                unsafe { gl.create_texture() }.map_err(|_| crate::DeviceError::OutOfMemory)?;
+            unsafe {
+                view(
+                    raw.0.get(),
+                    target,
+                    source.0.get(),
+                    format.internal,
+                    mip_levels.start,
+                    mip_levels.end - mip_levels.start,
+                    array_layers.start,
+                    array_layers.end - array_layers.start,
+                );
+                if !gl.is_texture(raw) {
+                    gl.delete_texture(raw);
+                    return Err(crate::DeviceError::Unexpected);
+                }
+            }
+            (
+                super::TextureInner::Texture { raw, target },
+                0..mip_levels.end - mip_levels.start,
+                0..array_layers.end - array_layers.start,
+            )
+        } else {
+            (texture.inner.clone(), mip_levels, array_layers)
+        };
+        #[cfg(not(native))]
+        let inner = texture.inner.clone();
+
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
-            //TODO: use `conv::map_view_dimension(desc.dimension)`?
-            inner: texture.inner.clone(),
+            owns_texture,
+            inner,
             aspects: crate::FormatAspects::new(texture.format, desc.range.aspect),
-            mip_levels: desc.range.mip_range(texture.mip_level_count),
-            array_layers: desc.range.layer_range(texture.array_layer_count),
-            format: texture.format,
+            mip_levels,
+            array_layers,
+            format: desc.format,
         })
     }
 
-    unsafe fn destroy_texture_view(&self, _view: super::TextureView) {
+    unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+        if view.owns_texture {
+            unsafe {
+                self.shared
+                    .context
+                    .lock()
+                    .delete_texture(view.inner.as_native().0)
+            };
+        }
         self.counters.texture_views.sub(1);
     }
 

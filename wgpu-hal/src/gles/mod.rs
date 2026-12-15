@@ -5,9 +5,10 @@ Designed to work on Linux and Android, with context provided by EGL.
 
 ## Texture views
 
-GLES3 doesn't really have separate texture view objects. We have to remember the
-original texture and the sub-range into it. Problem is, however, that there is
-no way to expose a subset of array layers or mip levels of a sampled texture.
+Desktop GL 4.3 gives each linear/sRGB reinterpretation its own texture view
+covering only the view's subresources. Other views share the original texture
+name and keep its subresource coordinates, so their sampled layer subsets remain
+unsupported.
 
 ## Binding model
 
@@ -285,7 +286,12 @@ pub struct TextureFormatDesc {
     pub data_type: u32,
 }
 
+#[cfg(native)]
+type GlTextureView = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
+
 struct AdapterShared {
+    #[cfg(native)]
+    texture_view: Option<GlTextureView>,
     context: AdapterContext,
     private_caps: PrivateCapabilities,
     features: wgt::Features,
@@ -306,6 +312,8 @@ struct AdapterShared {
 impl fmt::Debug for AdapterShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            #[cfg(native)]
+                texture_view: _,
             context: _, // may or may not implement Debug depending on platform
             private_caps,
             features,
@@ -516,6 +524,7 @@ impl Texture {
             // WebGL (1 and 2) as well as some GLES versions do not have 1D textures, so we are
             // doing `TEXTURE_2D` instead
             wgt::TextureDimension::D1 => glow::TEXTURE_2D,
+            wgt::TextureDimension::D2 if desc.sample_count > 1 => glow::TEXTURE_2D_MULTISAMPLE,
             wgt::TextureDimension::D2 => {
                 // HACK: detect a cube map; forces cube compatible textures to be cube textures
                 match (desc.is_cube_compatible(), desc.size.depth_or_array_layers) {
@@ -531,16 +540,11 @@ impl Texture {
 
     /// More information can be found in issues #1614 and #1574
     fn log_failing_target_heuristics(view_dimension: wgt::TextureViewDimension, target: u32) {
-        let expected_target = match view_dimension {
-            wgt::TextureViewDimension::D1 => glow::TEXTURE_2D,
-            wgt::TextureViewDimension::D2 => glow::TEXTURE_2D,
-            wgt::TextureViewDimension::D2Array => glow::TEXTURE_2D_ARRAY,
-            wgt::TextureViewDimension::Cube => glow::TEXTURE_CUBE_MAP,
-            wgt::TextureViewDimension::CubeArray => glow::TEXTURE_CUBE_MAP_ARRAY,
-            wgt::TextureViewDimension::D3 => glow::TEXTURE_3D,
-        };
+        let expected_target = conv::map_view_dimension(view_dimension);
 
-        if expected_target == target {
+        if expected_target == target
+            || (expected_target == glow::TEXTURE_2D && target == glow::TEXTURE_2D_MULTISAMPLE)
+        {
             return;
         }
 
@@ -582,6 +586,7 @@ impl Texture {
 
 #[derive(Clone, Debug)]
 pub struct TextureView {
+    owns_texture: bool,
     inner: TextureInner,
     aspects: crate::FormatAspects,
     mip_levels: Range<u32>,

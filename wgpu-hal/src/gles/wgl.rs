@@ -190,7 +190,7 @@ pub struct Instance {
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(Instance: Send, Sync);
 
-fn load_gl_func(name: &str, module: Option<Foundation::HMODULE>) -> *const c_void {
+pub(super) fn load_gl_func(name: &str, module: Option<Foundation::HMODULE>) -> *const c_void {
     let addr = CString::new(name.as_bytes()).unwrap();
     let mut ptr = unsafe { OpenGL::wglGetProcAddress(PCSTR(addr.as_ptr().cast())) };
     if ptr.is_none() {
