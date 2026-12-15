@@ -5,10 +5,10 @@ Designed to work on Linux and Android, with context provided by EGL.
 
 ## Texture views
 
-Desktop GL 4.3 and ES 3.2 with OES or EXT texture views give each linear/sRGB
-reinterpretation its own texture view covering only the view's subresources.
-Other views share the original texture name and keep its subresource coordinates,
-so their sampled layer subsets remain unsupported.
+Desktop GL 4.3 gives each linear/sRGB reinterpretation its own texture view
+covering only the view's subresources. Other views share the original texture
+name and keep its subresource coordinates, so their sampled layer subsets remain
+unsupported.
 
 ## Binding model
 
