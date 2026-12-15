@@ -24,7 +24,7 @@ use glutin_wgl_sys::wgl_extra::{
     CONTEXT_PROFILE_MASK_ARB,
 };
 use hashbrown::HashSet;
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard, RwLock};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use wgt::InstanceFlags;
 use windows::{
@@ -37,13 +37,12 @@ use windows::{
     },
 };
 
-/// The amount of time to wait while trying to obtain a lock to the adapter context
-const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 1;
+use super::wgl_lock::lock_context;
 
 /// A wrapper around a `[`glow::Context`]` and the required WGL context that uses locking to
 /// guarantee exclusive access when shared with multiple threads.
 pub struct AdapterContext {
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<ReentrantMutex<Inner>>,
 }
 
 #[cfg(send_sync)]
@@ -65,12 +64,7 @@ impl AdapterContext {
     /// do rendering.
     #[track_caller]
     pub fn lock(&self) -> AdapterContextLock<'_> {
-        let inner = self
-            .inner
-            // Don't lock forever. If it takes longer than 1 second to get the lock we've got a
-            // deadlock and should panic to show where we got stuck
-            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
-            .expect("Could not lock adapter context. This is most-likely a deadlock.");
+        let inner = lock_context(&self.inner);
 
         if let Some(wgl) = &inner.context {
             wgl.make_current(inner.device.dc).unwrap()
@@ -86,10 +80,7 @@ impl AdapterContext {
     /// when `make_current` fails.
     #[track_caller]
     fn lock_with_dc(&self, device: Gdi::HDC) -> windows::core::Result<AdapterContextLock<'_>> {
-        let inner = self
-            .inner
-            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
-            .expect("Could not lock adapter context. This is most-likely a deadlock.");
+        let inner = lock_context(&self.inner);
 
         if let Some(wgl) = &inner.context {
             wgl.make_current(device)?;
@@ -101,7 +92,7 @@ impl AdapterContext {
 
 /// A guard containing a lock to an [`AdapterContext`], while the GL context is kept current.
 pub struct AdapterContextLock<'a> {
-    inner: MutexGuard<'a, Inner>,
+    inner: ReentrantMutexGuard<'a, Inner>,
 }
 
 impl<'a> core::ops::Deref for AdapterContextLock<'a> {
@@ -184,7 +175,7 @@ unsafe impl Sync for Inner {}
 pub struct Instance {
     srgb_capable: bool,
     options: wgt::GlBackendOptions,
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<ReentrantMutex<Inner>>,
 }
 
 #[cfg(send_sync)]
@@ -558,7 +549,7 @@ impl crate::Instance for Instance {
         })?;
 
         Ok(Instance {
-            inner: Arc::new(Mutex::new(Inner {
+            inner: Arc::new(ReentrantMutex::new(Inner {
                 device,
                 gl,
                 context: Some(context),
@@ -625,7 +616,7 @@ impl super::Adapter {
         unsafe {
             Self::expose(
                 AdapterContext {
-                    inner: Arc::new(Mutex::new(Inner {
+                    inner: Arc::new(ReentrantMutex::new(Inner {
                         gl: ManuallyDrop::new(context),
                         device: create_instance_device().ok()?,
                         context: None,
@@ -677,6 +668,8 @@ pub struct Swapchain {
 pub struct Surface {
     window: Foundation::HWND,
     pub(super) presentable: bool,
+    /// Always locked before the adapter context, so a frame waiting for the context keeps its
+    /// swapchain.
     swapchain: RwLock<Option<Swapchain>>,
     srgb_capable: bool,
 }
@@ -691,7 +684,7 @@ impl Surface {
         context: &AdapterContext,
     ) -> Result<(), crate::SurfaceError> {
         let swapchain = self.swapchain.read();
-        let sc = swapchain.as_ref().unwrap();
+        let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Outdated)?;
         let dc = unsafe { Gdi::GetDC(Some(self.window)) };
         if dc.is_invalid() {
             log::error!(
@@ -759,6 +752,16 @@ impl Surface {
     }
 }
 
+unsafe fn delete_swapchain(swapchain: &mut Option<Swapchain>, device: &super::Device) {
+    let gl = &device.shared.context.lock();
+    if let Some(sc) = swapchain.take() {
+        unsafe {
+            gl.delete_renderbuffer(sc.renderbuffer);
+            gl.delete_framebuffer(sc.framebuffer)
+        };
+    }
+}
+
 impl crate::Surface for Surface {
     type A = super::Api;
 
@@ -767,8 +770,8 @@ impl crate::Surface for Surface {
         device: &super::Device,
         config: &crate::SurfaceConfiguration,
     ) -> Result<(), crate::SurfaceError> {
-        // Remove the old configuration.
-        unsafe { self.unconfigure(device) };
+        let mut swapchain = self.swapchain.write();
+        unsafe { delete_swapchain(&mut swapchain, device) };
 
         let dc = unsafe { Gdi::GetDC(Some(self.window)) };
         if dc.is_invalid() {
@@ -852,7 +855,7 @@ impl crate::Surface for Surface {
             return Err(crate::SurfaceError::Other("unable to set swap interval"));
         }
 
-        self.swapchain.write().replace(Swapchain {
+        swapchain.replace(Swapchain {
             renderbuffer,
             framebuffer,
             extent: config.extent,
@@ -865,13 +868,7 @@ impl crate::Surface for Surface {
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
-        let gl = &device.shared.context.lock();
-        if let Some(sc) = self.swapchain.write().take() {
-            unsafe {
-                gl.delete_renderbuffer(sc.renderbuffer);
-                gl.delete_framebuffer(sc.framebuffer)
-            };
-        }
+        unsafe { delete_swapchain(&mut self.swapchain.write(), device) };
     }
 
     unsafe fn acquire_texture(
@@ -903,4 +900,105 @@ impl crate::Surface for Surface {
         })
     }
     unsafe fn discard_texture(&self, _texture: super::Texture) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Adapter as _, Instance as _, Surface as _};
+    use std::time::Instant;
+
+    const CONFIG: crate::SurfaceConfiguration = crate::SurfaceConfiguration {
+        maximum_frame_latency: 2,
+        present_mode: wgt::PresentMode::Immediate,
+        composite_alpha_mode: wgt::CompositeAlphaMode::Opaque,
+        format: wgt::TextureFormat::Rgba8Unorm,
+        color_space: wgt::SurfaceColorSpace::Srgb,
+        extent: wgt::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        usage: wgt::TextureUses::COLOR_TARGET,
+        view_formats: Vec::new(),
+    };
+
+    /// Runs `action` on another thread while this one holds the context, and returns whether it
+    /// locked the swapchain before it got the context.
+    fn locks_swapchain_first(
+        surface: &Surface,
+        context: &AdapterContext,
+        action: impl FnOnce() -> Result<(), crate::SurfaceError> + Send,
+    ) -> bool {
+        thread::scope(|scope| {
+            let owner = context.lock();
+            assert!(!context.raw_context().is_null());
+            let worker = scope.spawn(action);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !surface.swapchain.is_locked() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let locked = surface.swapchain.is_locked();
+            drop(owner);
+            worker.join().unwrap().unwrap();
+            locked
+        })
+    }
+
+    #[test]
+    fn swapchain_survives_waits_for_the_context() {
+        let instance = match unsafe {
+            Instance::init(&crate::InstanceDescriptor {
+                name: "wgl test",
+                flags: InstanceFlags::empty(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        } {
+            Ok(instance) => instance,
+            Err(error) => {
+                std::eprintln!("skipped: missing WGL driver: {error}");
+                return;
+            }
+        };
+        let Some(exposed) = unsafe { instance.enumerate_adapters(None) }.pop() else {
+            std::eprintln!("skipped: missing supported WGL adapter");
+            return;
+        };
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::downlevel_defaults(),
+                &wgt::MemoryHints::default(),
+            )
+        }
+        .unwrap();
+        let device = &open.device;
+        let context = device.context();
+        let window_device = create_instance_device().unwrap();
+        let surface = Surface {
+            window: unsafe { Gdi::WindowFromDC(window_device.dc) },
+            presentable: true,
+            swapchain: RwLock::new(None),
+            srgb_capable: instance.srgb_capable,
+        };
+        let fence = super::super::Fence::new(&Default::default());
+
+        unsafe { surface.configure(device, &CONFIG) }.unwrap();
+        let texture = unsafe { surface.acquire_texture(None, &fence) }
+            .unwrap()
+            .texture;
+        assert!(locks_swapchain_first(&surface, context, || unsafe {
+            surface.present(texture, context)
+        }));
+        assert!(locks_swapchain_first(&surface, context, || unsafe {
+            surface.configure(device, &CONFIG)
+        }));
+        assert!(locks_swapchain_first(&surface, context, || unsafe {
+            surface.unconfigure(device);
+            Ok(())
+        }));
+    }
 }
