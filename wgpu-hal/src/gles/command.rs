@@ -1,4 +1,4 @@
-use alloc::string::String;
+use alloc::{borrow::ToOwned, string::String};
 use core::{mem, ops::Range};
 
 use arrayvec::ArrayVec;
@@ -7,6 +7,7 @@ use super::{conv, Command as C};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TextureSlotDesc {
+    query_count: u32,
     tex_target: super::BindTarget,
     sampler_index: Option<u8>,
 }
@@ -26,6 +27,7 @@ pub(super) struct State {
     depth_bias: wgt::DepthBiasState,
     alpha_to_coverage_enabled: bool,
     samplers: [Option<glow::Sampler>; super::MAX_SAMPLERS],
+    texture_queries: alloc::vec::Vec<(u8, glow::UniformLocation)>,
     texture_slots: [TextureSlotDesc; super::MAX_TEXTURE_SLOTS],
     render_size: wgt::Extent3d,
     resolve_attachments: ArrayVec<(u32, super::TextureView), { crate::MAX_COLOR_ATTACHMENTS }>,
@@ -56,6 +58,7 @@ impl Default for State {
             depth_bias: Default::default(),
             alpha_to_coverage_enabled: Default::default(),
             samplers: Default::default(),
+            texture_queries: Default::default(),
             texture_slots: Default::default(),
             render_size: Default::default(),
             resolve_attachments: Default::default(),
@@ -231,6 +234,15 @@ impl super::CommandEncoder {
 
     fn set_pipeline_inner(&mut self, inner: &super::PipelineInner) {
         self.cmd_buffer.commands.push(C::SetProgram(inner.program));
+        self.state
+            .texture_queries
+            .clone_from(&inner.texture_queries);
+        for (slot, location) in &inner.texture_queries {
+            let count = self.state.texture_slots[*slot as usize].query_count;
+            self.cmd_buffer
+                .commands
+                .push(C::SetTextureCount(location.to_owned(), count));
+        }
 
         self.state
             .first_instance_location
@@ -788,7 +800,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     target,
                     aspects,
                     ref mip_levels,
+                    query_count,
                 } => {
+                    self.state.texture_slots[slot as usize].query_count = query_count;
+                    for (query_slot, location) in &self.state.texture_queries {
+                        if u32::from(*query_slot) == slot {
+                            self.cmd_buffer
+                                .commands
+                                .push(C::SetTextureCount(location.to_owned(), query_count));
+                        }
+                    }
                     dirty_textures |= 1 << slot;
                     self.state.texture_slots[slot as usize].tex_target = target;
                     self.cmd_buffer.commands.push(C::BindTexture {

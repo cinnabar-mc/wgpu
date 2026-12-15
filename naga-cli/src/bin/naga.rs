@@ -943,6 +943,7 @@ fn write_output(
                 entry_point: ep_name,
                 shader_stage: ep_stage,
                 multiview: None,
+                depth_loads: Default::default(),
             };
 
             let info = info.as_ref().ok_or(CliError(

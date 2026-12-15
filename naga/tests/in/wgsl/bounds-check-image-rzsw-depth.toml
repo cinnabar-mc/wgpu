@@ -1,4 +1,4 @@
-targets = "SPIRV | METAL"
+targets = "SPIRV | METAL | GLSL"
 
 [bounds_check_policies]
 image_load = "ReadZeroSkipWrite"

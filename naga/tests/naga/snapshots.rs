@@ -438,6 +438,7 @@ fn write_output_glsl(
         shader_stage: stage,
         entry_point: ep_name.to_string(),
         multiview,
+        depth_loads: Default::default(),
     };
 
     let mut buffer = String::new();

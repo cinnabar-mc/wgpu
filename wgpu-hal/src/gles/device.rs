@@ -1,5 +1,6 @@
 use alloc::{
     borrow::{Cow, ToOwned},
+    collections::BTreeSet,
     format,
     string::String,
     string::ToString as _,
@@ -21,6 +22,15 @@ type ShaderStage<'a> = (
     naga::ShaderStage,
     &'a crate::ProgrammableStage<'a, super::ShaderModule>,
 );
+/// The shader of a pipeline stage, with the overrides of a naga module resolved.
+enum StageSource<'a> {
+    Naga {
+        module: Cow<'a, naga::Module>,
+        info: Cow<'a, naga::valid::ModuleInfo>,
+        entry_point_index: usize,
+    },
+    Passthrough(&'a str),
+}
 type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
 
 struct CompilationContext<'a> {
@@ -142,6 +152,7 @@ impl super::Device {
                 target: super::Texture::get_info_from_desc(desc),
             },
             drop_guard: crate::DropGuard::from_option(drop_callback),
+            sample_count: desc.sample_count,
             mip_level_count: desc.mip_level_count,
             array_layer_count: desc.array_layer_count(),
             format: desc.format,
@@ -168,6 +179,7 @@ impl super::Device {
                 raw: glow::NativeRenderbuffer(name),
             },
             drop_guard: crate::DropGuard::from_option(drop_callback),
+            sample_count: desc.sample_count,
             mip_level_count: desc.mip_level_count,
             array_layer_count: desc.array_layer_count(),
             format: desc.format,
@@ -289,10 +301,47 @@ impl super::Device {
         }
     }
 
+    fn resolve_stage<'a>(
+        naga_stage: naga::ShaderStage,
+        stage: &crate::ProgrammableStage<'a, super::ShaderModule>,
+    ) -> Result<StageSource<'a>, crate::PipelineError> {
+        let naga = match stage.module.source {
+            super::ShaderModuleSource::Naga(ref naga) => naga,
+            super::ShaderModuleSource::Passthrough { ref source } => {
+                return Ok(StageSource::Passthrough(source))
+            }
+        };
+
+        let (module, info) = naga::back::pipeline_constants::process_overrides(
+            &naga.module,
+            &naga.info,
+            Some((naga_stage, stage.entry_point)),
+            stage.constants,
+        )
+        .map_err(|e| {
+            let msg = format!("{e}");
+            crate::PipelineError::PipelineConstants(map_naga_stage(naga_stage), msg)
+        })?;
+
+        let entry_point_index = module
+            .entry_points
+            .iter()
+            .position(|ep| ep.name.as_str() == stage.entry_point)
+            .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
+
+        Ok(StageSource::Naga {
+            module,
+            info,
+            entry_point_index,
+        })
+    }
+
     fn create_shader(
         gl: &glow::Context,
         naga_stage: naga::ShaderStage,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
+        source: &StageSource,
+        depth_loads: &BTreeSet<naga::ResourceBinding>,
         context: CompilationContext,
         program: glow::Program,
     ) -> Result<glow::Shader, crate::PipelineError> {
@@ -304,31 +353,17 @@ impl super::Device {
                 multiview: context
                     .multiview_mask
                     .map(|a| NonZeroU32::new(a.get().count_ones()).unwrap()),
+                depth_loads: depth_loads.clone(),
             };
 
-            let naga = match stage.module.source {
-                super::ShaderModuleSource::Naga(ref naga) => naga,
-                super::ShaderModuleSource::Passthrough { ref source } => {
-                    break 'outer Cow::Borrowed(source);
-                }
+            let (module, info, entry_point_index) = match *source {
+                StageSource::Naga {
+                    ref module,
+                    ref info,
+                    entry_point_index,
+                } => (module, info, entry_point_index),
+                StageSource::Passthrough(source) => break 'outer Cow::Borrowed(source),
             };
-
-            let (module, info) = naga::back::pipeline_constants::process_overrides(
-                &naga.module,
-                &naga.info,
-                Some((naga_stage, stage.entry_point)),
-                stage.constants,
-            )
-            .map_err(|e| {
-                let msg = format!("{e}");
-                crate::PipelineError::PipelineConstants(map_naga_stage(naga_stage), msg)
-            })?;
-
-            let entry_point_index = module
-                .entry_points
-                .iter()
-                .position(|ep| ep.name.as_str() == stage.entry_point)
-                .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
 
             use naga::proc::BoundsCheckPolicy;
             // The image bounds checks require the TEXTURE_LEVELS feature available in GL core 4.3+.
@@ -363,8 +398,8 @@ impl super::Device {
             };
             let mut writer = glsl::Writer::new(
                 &mut output,
-                &module,
-                &info,
+                module,
+                info,
                 naga_options,
                 &pipeline_options,
                 policies,
@@ -383,7 +418,7 @@ impl super::Device {
 
             context.consume_reflection(
                 gl,
-                &module,
+                module,
                 info.get_entry_point(entry_point_index),
                 reflection_info,
                 naga_stage,
@@ -467,6 +502,26 @@ impl super::Device {
         glsl_version: naga::back::glsl::Version,
         private_caps: PrivateCapabilities,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        let sources = shaders
+            .iter()
+            .map(|&(naga_stage, stage)| Self::resolve_stage(naga_stage, stage))
+            .collect::<Result<ArrayVec<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>, _>>()?;
+        let mut depth_loads = BTreeSet::new();
+        for source in &sources {
+            if let StageSource::Naga {
+                ref module,
+                ref info,
+                entry_point_index,
+            } = *source
+            {
+                depth_loads.extend(naga::back::glsl::depth_loads(
+                    module,
+                    info,
+                    entry_point_index,
+                ));
+            }
+        }
+
         let glsl_version = match glsl_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
             naga::back::glsl::Version::Desktop(version) => format!("{version}"),
@@ -487,7 +542,7 @@ impl super::Device {
         let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
 
-        for &(naga_stage, stage) in &shaders {
+        for (&(naga_stage, stage), source) in shaders.iter().zip(&sources) {
             has_stages |= map_naga_stage(naga_stage);
             let pc_item = {
                 immediates_items.push(Vec::new());
@@ -502,7 +557,15 @@ impl super::Device {
                 clip_distance_count: &mut clip_distance_count,
             };
 
-            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
+            let shader = Self::create_shader(
+                gl,
+                naga_stage,
+                stage,
+                source,
+                &depth_loads,
+                context,
+                program,
+            )?;
             shaders_to_delete.push(shader);
         }
 
@@ -539,6 +602,22 @@ impl super::Device {
         }
         if !msg.is_empty() {
             log::debug!("\tLink message: {msg}");
+        }
+
+        let mut texture_queries = Vec::new();
+        if layout
+            .naga_options
+            .writer_flags
+            .contains(naga::back::glsl::WriterFlags::TEXTURE_QUERY_UNIFORMS)
+        {
+            for (name, (register, slot)) in &name_binding_map {
+                if matches!(register, super::BindingRegister::Textures) {
+                    let uniform = naga::back::glsl::texture_query_name(name);
+                    if let Some(location) = unsafe { gl.get_uniform_location(program, &uniform) } {
+                        texture_queries.push((*slot, location));
+                    }
+                }
+            }
         }
 
         if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
@@ -602,6 +681,7 @@ impl super::Device {
         Ok(Arc::new(super::PipelineInner {
             program,
             sampler_map,
+            texture_queries,
             first_instance_location,
             immediates_descs: uniforms,
             clip_distance_count,
@@ -927,21 +1007,29 @@ impl crate::Device for super::Device {
 
             unsafe { gl.bind_texture(target, Some(raw)) };
             //Note: this has to be done before defining the storage!
-            match desc.format.sample_type(None, Some(self.shared.features)) {
-                Some(
-                    wgt::TextureSampleType::Float { filterable: false }
-                    | wgt::TextureSampleType::Uint
-                    | wgt::TextureSampleType::Sint,
-                ) if desc.sample_count == 1 => {
-                    // reset default filtering mode
-                    unsafe {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32)
-                    };
-                    unsafe {
-                        gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32)
-                    };
-                }
-                _ => {}
+            // GLES also treats a depth texture fetched without a sampler as incomplete unless
+            // it uses nearest filtering. Fetches above the base level need a mipmap filter.
+            let nearest = desc.format.has_depth_aspect()
+                || matches!(
+                    desc.format.sample_type(None, Some(self.shared.features)),
+                    Some(
+                        wgt::TextureSampleType::Float { filterable: false }
+                            | wgt::TextureSampleType::Uint
+                            | wgt::TextureSampleType::Sint
+                    )
+                );
+            if nearest && desc.sample_count == 1 {
+                // reset default filtering mode
+                unsafe {
+                    gl.tex_parameter_i32(
+                        target,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::NEAREST_MIPMAP_NEAREST as i32,
+                    )
+                };
+                unsafe {
+                    gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32)
+                };
             }
 
             if conv::is_layered_target(target) {
@@ -1096,6 +1184,7 @@ impl crate::Device for super::Device {
         Ok(super::Texture {
             inner,
             drop_guard: None,
+            sample_count: desc.sample_count,
             mip_level_count: desc.mip_level_count,
             array_layer_count: desc.array_layer_count(),
             format: desc.format,
@@ -1185,6 +1274,7 @@ impl crate::Device for super::Device {
 
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
+            sample_count: texture.sample_count,
             owns_texture,
             inner,
             aspects: crate::FormatAspects::new(texture.format, desc.range.aspect),
@@ -1366,6 +1456,10 @@ impl crate::Device for super::Device {
         // We always force point size to be written and it will be ignored by the driver if it's not a point list primitive.
         // https://github.com/gfx-rs/wgpu/pull/3440/files#r1095726950
         writer_flags.set(glsl::WriterFlags::FORCE_POINT_SIZE, true);
+        writer_flags.set(
+            glsl::WriterFlags::TEXTURE_QUERY_UNIFORMS,
+            self.shared.es && cfg!(native),
+        );
         let mut binding_map = glsl::BindingMap::default();
 
         for (group_index, bg_layout) in desc.bind_group_layouts.iter().enumerate() {
@@ -1488,6 +1582,7 @@ impl crate::Device for super::Device {
                         target,
                         aspects: view.aspects,
                         mip_levels: view.mip_levels.clone(),
+                        query_count: view.sample_count.max(view.mip_levels.len() as u32),
                     }
                 }
                 wgt::BindingType::StorageTexture {

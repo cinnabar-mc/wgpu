@@ -477,6 +477,7 @@ impl TextureInner {
 #[derive(Debug)]
 pub struct Texture {
     pub inner: TextureInner,
+    pub sample_count: u32,
     pub mip_level_count: u32,
     pub array_layer_count: u32,
     pub format: wgt::TextureFormat,
@@ -502,6 +503,7 @@ impl Texture {
         Self {
             inner: TextureInner::DefaultRenderbuffer,
             drop_guard: None,
+            sample_count: 1,
             mip_level_count: 1,
             array_layer_count: 1,
             format,
@@ -586,6 +588,7 @@ impl Texture {
 
 #[derive(Clone, Debug)]
 pub struct TextureView {
+    sample_count: u32,
     owns_texture: bool,
     inner: TextureInner,
     aspects: crate::FormatAspects,
@@ -659,6 +662,7 @@ enum RawBinding {
         target: BindTarget,
         aspects: crate::FormatAspects,
         mip_levels: Range<u32>,
+        query_count: u32,
         //TODO: array layers
     },
     Image(ImageBinding),
@@ -746,6 +750,7 @@ type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 struct PipelineInner {
     program: glow::Program,
     sampler_map: SamplerBindMap,
+    texture_queries: Vec<(u8, glow::UniformLocation)>,
     first_instance_location: Option<glow::UniformLocation>,
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
     clip_distance_count: u32,
@@ -1061,6 +1066,7 @@ enum Command {
         buffer_desc: VertexBufferDesc,
     },
     SetProgram(glow::Program),
+    SetTextureCount(glow::UniformLocation, u32),
     SetPrimitive(PrimitiveState),
     SetBlendConstant([f32; 4]),
     SetColorTarget {
