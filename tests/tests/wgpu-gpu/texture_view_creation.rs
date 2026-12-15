@@ -171,12 +171,7 @@ fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureForma
             usage: TextureUsages::TEXTURE_BINDING,
             view_formats: &[alternate],
         };
-        let texture = ctx.device.create_texture(&desc);
-        #[cfg(not(target_arch = "wasm32"))]
-        let imported = desktop_gl.then(|| import_gl_texture(ctx, &texture, &desc));
-        #[cfg(target_arch = "wasm32")]
-        let imported: Option<Texture> = None;
-        for texture in core::iter::once(&texture).chain(imported.as_ref()) {
+        let check_view = |texture: &Texture| {
             wgpu_test::fail_if(
                 &ctx.device,
                 desktop_gl,
@@ -188,7 +183,16 @@ fn compressed_view_formats(ctx: &wgpu_test::TestingContext, linear: TextureForma
                 },
                 Some("does not support alternate view formats"),
             );
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if desktop_gl {
+            let source = ctx.device.create_texture(&TextureDescriptor {
+                view_formats: &[],
+                ..desc
+            });
+            check_view(&import_gl_texture(ctx, &source, &desc));
         }
+        check_view(&ctx.device.create_texture(&desc));
         let same = ctx.device.create_texture(&TextureDescriptor {
             view_formats: &[format],
             ..desc
