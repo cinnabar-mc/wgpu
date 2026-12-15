@@ -2663,8 +2663,8 @@ impl<'a, W: Write> Writer<'a, W> {
                 write!(self.out, "{fun_name}{offset_name}(")?;
 
                 let alias = match (&ctx.expressions[image], &ctx.expressions[sampler]) {
-                    (Expression::GlobalVariable(i), Expression::GlobalVariable(s)) => {
-                        self.sampler_aliases.get(&(*i, *s))
+                    (&Expression::GlobalVariable(i), &Expression::GlobalVariable(s)) => {
+                        self.sampler_aliases.get(&(i, s))
                     }
                     _ if self.sampler_aliases.is_empty() => None,
                     _ => return Err(Error::ImageMultipleSamplers),
