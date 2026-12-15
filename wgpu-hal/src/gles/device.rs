@@ -202,6 +202,46 @@ impl super::Device {
         }
     }
 
+    /// The internal format of `texture`'s storage, if sampling it through this view needs a GL
+    /// texture view of another target.
+    ///
+    /// The target chosen at creation follows the texture's shape, so a one-layer array or a square
+    /// array with a multiple of six layers differs from its `D2Array` views. Drivers without
+    /// texture views and imported mutable storage can only use the original target.
+    ///
+    /// Imported storage can have another internal format than wgpu gives `texture.format`, such as
+    /// `GL_BGRA8_EXT`, which GL only lets views keep.
+    #[cfg(native)]
+    fn target_view_format(
+        &self,
+        texture: &super::Texture,
+        desc: &crate::TextureViewDescriptor,
+    ) -> Option<u32> {
+        let super::TextureInner::Texture { raw, target } = texture.inner else {
+            return None;
+        };
+        if self.shared.texture_view.is_none()
+            || texture.sample_count != 1
+            || !desc.usage.contains(wgt::TextureUses::RESOURCE)
+            || target == conv::map_view_dimension(desc.dimension)
+        {
+            return None;
+        }
+        let level_target = match target {
+            glow::TEXTURE_CUBE_MAP => glow::TEXTURE_CUBE_MAP_POSITIVE_X,
+            _ => target,
+        };
+        let gl = self.shared.context.lock();
+        unsafe {
+            gl.bind_texture(target, Some(raw));
+            let immutable = gl.get_tex_parameter_i32(target, glow::TEXTURE_IMMUTABLE_FORMAT);
+            let internal =
+                gl.get_tex_level_parameter_i32(level_target, 0, glow::TEXTURE_INTERNAL_FORMAT);
+            gl.bind_texture(target, None);
+            (immutable != 0).then_some(internal as u32)
+        }
+    }
+
     /// # Safety
     ///
     /// - `name` must be a non-zero GL buffer name created respecting `desc`.
@@ -1259,11 +1299,20 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
-        let owns_texture = cfg!(native) && texture.format.is_srgb() != desc.format.is_srgb();
+        #[cfg(native)]
+        let view_format = if texture.format.is_srgb() != desc.format.is_srgb() {
+            Some(self.shared.describe_texture_format(desc.format).internal)
+        } else {
+            self.target_view_format(texture, desc)
+        };
+        #[cfg(native)]
+        let owns_texture = view_format.is_some();
+        #[cfg(not(native))]
+        let owns_texture = false;
         let mip_levels = desc.range.mip_range(texture.mip_level_count);
         let array_layers = desc.range.layer_range(texture.array_layer_count);
         #[cfg(native)]
-        let (inner, mip_levels, array_layers) = if owns_texture {
+        let (inner, mip_levels, array_layers) = if let Some(format) = view_format {
             let view = self
                 .shared
                 .texture_view
@@ -1273,7 +1322,6 @@ impl crate::Device for super::Device {
                 glow::TEXTURE_2D_MULTISAMPLE => source_target,
                 _ => conv::map_view_dimension(desc.dimension),
             };
-            let format = self.shared.describe_texture_format(desc.format);
             let gl = self.shared.context.lock();
             let raw =
                 unsafe { gl.create_texture() }.map_err(|_| crate::DeviceError::OutOfMemory)?;
@@ -1282,7 +1330,7 @@ impl crate::Device for super::Device {
                     raw.0.get(),
                     target,
                     source.0.get(),
-                    format.internal,
+                    format,
                     mip_levels.start,
                     mip_levels.end - mip_levels.start,
                     array_layers.start,
@@ -1291,6 +1339,18 @@ impl crate::Device for super::Device {
                 if !gl.is_texture(raw) {
                     gl.delete_texture(raw);
                     return Err(crate::DeviceError::Unexpected);
+                }
+                // Fetches without a sampler need nearest filtering for unfilterable formats, and
+                // sampler objects override it for everything else.
+                if texture.sample_count == 1 {
+                    gl.bind_texture(target, Some(raw));
+                    gl.tex_parameter_i32(
+                        target,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::NEAREST_MIPMAP_NEAREST as i32,
+                    );
+                    gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                    gl.bind_texture(target, None);
                 }
             }
             (
