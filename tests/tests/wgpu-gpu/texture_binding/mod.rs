@@ -1,10 +1,13 @@
 use std::time::Duration;
 use wgpu::wgt::BufferDescriptor;
 use wgpu::{
-    include_wgsl, BindGroupDescriptor, BindGroupEntry, BindingResource, BufferUsages,
-    ComputePassDescriptor, ComputePipelineDescriptor, DownlevelFlags, Extent3d, MapMode, Origin3d,
-    PollType, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    include_wgsl,
+    util::{DeviceExt, TextureDataOrder},
+    BindGroupDescriptor, BindGroupEntry, BindingResource, BufferUsages, ComputePassDescriptor,
+    ComputePipelineDescriptor, DownlevelFlags, Extent3d, MapMode, Origin3d, PollType,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension,
 };
 use wgpu_macros::gpu_test;
 use wgpu_test::{GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext};
@@ -14,6 +17,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         TEXTURE_BINDING,
         SINGLE_SCALAR_LOAD,
         MULTISAMPLED_STENCIL_LOAD,
+        ARRAY_VIEW_LAYER_COUNTS,
     ]);
 }
 
@@ -295,4 +299,118 @@ async fn multisampled_stencil_load(ctx: TestingContext) {
     ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
     let samples = *bytemuck::from_bytes::<[u32; 4]>(&slice.get_mapped_range().unwrap());
     assert_eq!(samples, [STENCIL; 4]);
+}
+
+/// A `D2Array` view reads every layer whatever the layer count, including the counts whose texture
+/// could also back a `D2`, `Cube` or `CubeArray` view.
+#[gpu_test]
+static ARRAY_VIEW_LAYER_COUNTS: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .test_features_limits()
+            .downlevel_flags(DownlevelFlags::COMPUTE_SHADERS | DownlevelFlags::VIEW_FORMATS),
+    )
+    .run_async(array_view_layer_counts);
+
+async fn array_view_layer_counts(ctx: TestingContext) {
+    for (format, scalar) in [
+        (TextureFormat::R32Float, "f32"),
+        (TextureFormat::R32Uint, "u32"),
+    ] {
+        let pipeline = ctx
+            .device
+            .create_compute_pipeline(&ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &ctx
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: None,
+                        source: wgpu::ShaderSource::Wgsl(
+                            include_str!("array_layers.wgsl")
+                                .replace("SCALAR", scalar)
+                                .into(),
+                        ),
+                    }),
+                entry_point: None,
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        for layers in [1, 2, 5, 6, 7, 12] {
+            let expected: Vec<u32> = (1..=layers).collect();
+            let texels: Vec<u32> = expected
+                .iter()
+                .map(|&value| match format {
+                    TextureFormat::R32Float => (value as f32).to_bits(),
+                    _ => value,
+                })
+                .collect();
+            let texture = ctx.device.create_texture_with_data(
+                &ctx.queue,
+                &TextureDescriptor {
+                    label: None,
+                    size: Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: layers,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&texels),
+            );
+            let output = ctx.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: size_of_val(&texels[..]) as wgpu::BufferAddress,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = ctx.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: output.size(),
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = ctx.device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&texture.create_view(
+                            &TextureViewDescriptor {
+                                dimension: Some(TextureViewDimension::D2Array),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: output.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(layers, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, None);
+            ctx.queue.submit([encoder.finish()]);
+
+            let slice = readback.slice(..);
+            slice.map_async(MapMode::Read, |_| ());
+            ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+            let read: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
+            assert_eq!(read, expected, "{layers} layers of {format:?}");
+        }
+    }
 }

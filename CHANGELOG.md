@@ -63,6 +63,10 @@ Bottom level categories:
 - Make texture atomics visible to later passes on drivers that otherwise read the value from before them, such as Apple's paravirtual GPU.
 - Fix crashes when configuring HDR color spaces by dereferencing dynamically resolved CoreGraphics globals. By @stuartparmenter in [#10175](https://github.com/gfx-rs/wgpu/pull/10175).
 
+#### GLES / OpenGL
+
+- Sample `D2Array` views of one-layer textures and of square textures with a multiple of six layers, which used to read black, when the driver has texture views.
+
 #### Vulkan
 
 - Serialize shader-module and pipeline creation on PowerVR Rogue and BXM-8-256 GPUs to avoid concurrent compiler crashes.
