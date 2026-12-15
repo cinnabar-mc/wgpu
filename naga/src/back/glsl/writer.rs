@@ -336,6 +336,12 @@ impl<'a, W: Write> Writer<'a, W> {
             .options
             .writer_flags
             .contains(WriterFlags::INCLUDE_UNUSED_ITEMS);
+        let argument_samplers = self
+            .options
+            .writer_flags
+            .contains(WriterFlags::SAMPLER_ALIASES)
+            .then(|| argument_samplers(self.module, self.info, self.entry_point_idx as usize))
+            .transpose()?;
         for (handle, global) in self.module.global_variables.iter() {
             let is_unused = ep_info[handle].is_empty();
             if !include_unused && is_unused {
@@ -436,22 +442,22 @@ impl<'a, W: Write> Writer<'a, W> {
                             texture_query_name(&global_name)
                         )?;
                     }
-                    if self
-                        .options
-                        .writer_flags
-                        .contains(WriterFlags::SAMPLER_ALIASES)
-                    {
-                        for pair in ep_info
+                    if let Some(ref argument_samplers) = argument_samplers {
+                        let samplers = ep_info
                             .sampling_set
                             .iter()
-                            .filter(|p| p.image == handle)
-                            .skip(1)
-                        {
-                            let name = format!("{global_name}_sampler_{}", pair.sampler.index());
+                            .filter(|pair| pair.image == handle)
+                            .map(|pair| pair.sampler);
+                        let primary = argument_samplers
+                            .get(&handle)
+                            .copied()
+                            .or_else(|| samplers.clone().next());
+                        for sampler in samplers.filter(|&sampler| Some(sampler) != primary) {
+                            let name = format!("{global_name}_sampler_{}", sampler.index());
                             write!(self.out, "uniform ")?;
                             self.write_image_type(dim, arrayed, class)?;
                             writeln!(self.out, " {name};")?;
-                            self.sampler_aliases.insert((handle, pair.sampler), name);
+                            self.sampler_aliases.insert((handle, sampler), name);
                         }
                     }
                     self.reflection_names_globals.insert(handle, global_name);
@@ -2095,15 +2101,6 @@ impl<'a, W: Write> Writer<'a, W> {
                 ref arguments,
                 result,
             } => {
-                if self.info[function]
-                    .sampling_through_arguments(arguments, ctx.expressions)
-                    .any(|pair| {
-                        self.sampler_aliases
-                            .contains_key(&(pair.image, pair.sampler))
-                    })
-                {
-                    return Err(Error::ImageMultipleSamplers);
-                }
                 write!(self.out, "{level}")?;
                 if let Some(expr) = result {
                     let name = Baked(expr).to_string();

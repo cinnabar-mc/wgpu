@@ -9,6 +9,11 @@ use naga::{
 
 /// Writes a fragment shader that samples `texture` directly with two samplers, then evaluates `color`.
 fn write(color: &str) -> Result<(String, glsl::ReflectionInfo), glsl::Error> {
+    write_with("", color)
+}
+
+/// Like [`write`], with additional `functions` in the module.
+fn write_with(functions: &str, color: &str) -> Result<(String, glsl::ReflectionInfo), glsl::Error> {
     let source = format!(
         "@group(0) @binding(0) var texture: texture_2d<f32>;
         @group(0) @binding(1) var other: texture_2d<f32>;
@@ -19,6 +24,7 @@ fn write(color: &str) -> Result<(String, glsl::ReflectionInfo), glsl::Error> {
         fn only_texture(t: texture_2d<f32>) -> vec4f {{ return textureSample(t, linear, vec2f()); }}
         fn only_sampler(s: sampler) -> vec4f {{ return textureSample(other, s, vec2f()); }}
         fn texture_with(s: sampler) -> vec4f {{ return textureSample(texture, s, vec2f()); }}
+        {functions}
         @fragment fn fs() -> @location(0) vec4f {{
             return textureSample(texture, nearest, vec2f())
                 + textureSample(texture, linear, vec2f())
@@ -77,4 +83,31 @@ fn helpers_cannot_receive_every_sampler_of_an_aliased_texture() {
             "{calls}"
         );
     }
+}
+
+#[test]
+fn helpers_can_receive_either_sampler_of_an_aliased_texture() {
+    for (sampler, index) in [("nearest", 2), ("linear", 3)] {
+        let call = format!("both(texture, {sampler})");
+        let (glsl, reflection) = write(&call).expect(&call);
+        let (name, _) = reflection
+            .texture_mapping
+            .iter()
+            .find(|(_, mapping)| {
+                mapping.texture.index() == 0 && mapping.sampler.is_some_and(|s| s.index() == index)
+            })
+            .expect("the pair should be mapped");
+        assert!(glsl.contains(&format!("both({name})")), "{call}:\n{glsl}");
+    }
+    for call in ["texture_with(nearest)", "texture_with(linear)"] {
+        write(call).expect(call);
+    }
+}
+
+#[test]
+fn functions_the_entry_point_never_calls_cannot_fail() {
+    let unused = "fn unused() -> vec4f {
+        return both(texture, nearest) + both(texture, linear);
+    }";
+    write_with(unused, "vec4f()").expect("an unused function should not fail");
 }
