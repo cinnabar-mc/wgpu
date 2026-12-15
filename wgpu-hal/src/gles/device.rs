@@ -36,6 +36,7 @@ type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
 struct CompilationContext<'a> {
     layout: &'a super::PipelineLayout,
     sampler_map: &'a mut super::SamplerBindMap,
+    sampler_aliases: &'a mut Vec<(u8, u8)>,
     name_binding_map: &'a mut NameBindingMap,
     immediates_items: &'a mut Vec<naga::back::glsl::ImmediateItem>,
     multiview_mask: Option<NonZeroU32>,
@@ -92,16 +93,29 @@ impl CompilationContext<'_> {
             let tex_br = var.binding.as_ref().unwrap();
             let texture_linear_index = self.layout.get_slot(tex_br);
 
-            self.name_binding_map
-                .insert(name, (register, texture_linear_index));
+            let mut unit = texture_linear_index;
             if let Some(sampler_handle) = mapping.sampler {
-                let sam_br = module.global_variables[sampler_handle]
+                let binding = module.global_variables[sampler_handle]
                     .binding
                     .as_ref()
                     .unwrap();
-                let sampler_linear_index = self.layout.get_slot(sam_br);
-                self.sampler_map[texture_linear_index as usize] = Some(sampler_linear_index);
+                let sampler = self.layout.get_slot(binding);
+                let primary =
+                    self.sampler_map[texture_linear_index as usize].get_or_insert(sampler);
+                if *primary != sampler {
+                    let pair = (texture_linear_index, sampler);
+                    let index = self
+                        .sampler_aliases
+                        .iter()
+                        .position(|p| *p == pair)
+                        .unwrap_or_else(|| {
+                            self.sampler_aliases.push(pair);
+                            self.sampler_aliases.len() - 1
+                        });
+                    unit = (super::MAX_TEXTURE_SLOTS + index) as u8;
+                }
             }
+            self.name_binding_map.insert(name, (register, unit));
         }
 
         for (name, location) in reflection_info.varying {
@@ -538,6 +552,7 @@ impl super::Device {
         let mut name_binding_map = NameBindingMap::default();
         let mut immediates_items = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
+        let mut sampler_aliases = Vec::new();
         let mut has_stages = wgt::ShaderStages::empty();
         let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
@@ -551,6 +566,7 @@ impl super::Device {
             let context = CompilationContext {
                 layout,
                 sampler_map: &mut sampler_map,
+                sampler_aliases: &mut sampler_aliases,
                 name_binding_map: &mut name_binding_map,
                 immediates_items: pc_item,
                 multiview_mask,
@@ -604,6 +620,16 @@ impl super::Device {
             log::debug!("\tLink message: {msg}");
         }
 
+        if !sampler_aliases.is_empty() {
+            let limit = unsafe { gl.get_parameter_i32(glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS) };
+            if super::MAX_TEXTURE_SLOTS + sampler_aliases.len() > limit as usize {
+                unsafe { gl.delete_program(program) };
+                return Err(crate::PipelineError::Linkage(
+                    has_stages,
+                    "Too many texture/sampler pairs".into(),
+                ));
+            }
+        }
         let mut texture_queries = Vec::new();
         if layout
             .naga_options
@@ -614,17 +640,22 @@ impl super::Device {
                 if matches!(register, super::BindingRegister::Textures) {
                     let uniform = naga::back::glsl::texture_query_name(name);
                     if let Some(location) = unsafe { gl.get_uniform_location(program, &uniform) } {
-                        texture_queries.push((*slot, location));
+                        let source = slot
+                            .checked_sub(super::MAX_TEXTURE_SLOTS as u8)
+                            .map_or(*slot, |alias| sampler_aliases[alias as usize].0);
+                        texture_queries.push((source, location));
                     }
                 }
             }
         }
 
-        if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
-            // This remapping is only needed if we aren't able to put the binding layout
-            // in the shader. We can't remap storage buffers this way.
+        let explicit = private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT);
+        if !explicit || !sampler_aliases.is_empty() {
             unsafe { gl.use_program(Some(program)) };
             for (ref name, (register, slot)) in name_binding_map {
+                if explicit && !matches!(register, super::BindingRegister::Textures) {
+                    continue;
+                }
                 log::trace!("Get binding {name:?} from program {program:?}");
                 match register {
                     super::BindingRegister::UniformBuffers => {
@@ -681,6 +712,7 @@ impl super::Device {
         Ok(Arc::new(super::PipelineInner {
             program,
             sampler_map,
+            sampler_aliases,
             texture_queries,
             first_instance_location,
             immediates_descs: uniforms,
@@ -1456,6 +1488,7 @@ impl crate::Device for super::Device {
         // We always force point size to be written and it will be ignored by the driver if it's not a point list primitive.
         // https://github.com/gfx-rs/wgpu/pull/3440/files#r1095726950
         writer_flags.set(glsl::WriterFlags::FORCE_POINT_SIZE, true);
+        writer_flags.set(glsl::WriterFlags::SAMPLER_ALIASES, cfg!(native));
         writer_flags.set(
             glsl::WriterFlags::TEXTURE_QUERY_UNIFORMS,
             self.shared.es && cfg!(native),

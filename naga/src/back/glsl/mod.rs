@@ -177,6 +177,8 @@ bitflags::bitflags! {
         const FORCE_POINT_SIZE = 0x20;
         /// Provide mip or sample counts for global textures through per-view uniforms.
         const TEXTURE_QUERY_UNIFORMS = 0x40;
+        /// Reflect additional combined uniforms for direct global texture and sampler pairs.
+        const SAMPLER_ALIASES = 0x80;
     }
 }
 
@@ -543,9 +545,10 @@ fn depth_texture_uses(
                 loads.extend(global_binding(image));
             }
         }
-        let mut arguments = Vec::new();
-        collect_call_arguments(&function.body, &mut arguments);
-        shadow_uses.extend(arguments.into_iter().filter_map(global_binding));
+        let mut calls = Vec::new();
+        collect_calls(&function.body, &mut calls);
+        let arguments = calls.iter().flat_map(|&(_, arguments)| arguments);
+        shadow_uses.extend(arguments.copied().filter_map(global_binding));
         shadow_uses.extend(
             fun_info
                 .sampling_set
@@ -556,26 +559,63 @@ fn depth_texture_uses(
     (loads, shadow_uses)
 }
 
-/// Appends every function call argument in `block` and its nested blocks to `arguments`.
-fn collect_call_arguments(block: &crate::Block, arguments: &mut Vec<Handle<crate::Expression>>) {
+/// Maps each global texture that an entry point samples through function arguments to the
+/// sampler it is combined with.
+///
+/// Only functions that the entry point can call count. GLSL passes a texture and its sampler as
+/// one argument, so a texture that needs several samplers this way is an error.
+fn argument_samplers(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+    entry_point_index: usize,
+) -> Result<crate::FastHashMap<Handle<crate::GlobalVariable>, Handle<crate::GlobalVariable>>, Error>
+{
+    let mut samplers = crate::FastHashMap::default();
+    let mut reached = crate::FastHashSet::default();
+    let mut pending = vec![&module.entry_points[entry_point_index].function];
+    while let Some(function) = pending.pop() {
+        let mut calls = Vec::new();
+        collect_calls(&function.body, &mut calls);
+        for (callee, arguments) in calls {
+            for pair in info[callee].sampling_through_arguments(arguments, &function.expressions) {
+                let previous = samplers.insert(pair.image, pair.sampler);
+                if previous.is_some_and(|sampler| sampler != pair.sampler) {
+                    return Err(Error::ImageMultipleSamplers);
+                }
+            }
+            if reached.insert(callee) {
+                pending.push(&module.functions[callee]);
+            }
+        }
+    }
+    Ok(samplers)
+}
+
+/// Appends the callee and arguments of every function call in `block` and its nested blocks to
+/// `calls`.
+fn collect_calls<'a>(
+    block: &'a crate::Block,
+    calls: &mut Vec<(Handle<crate::Function>, &'a [Handle<crate::Expression>])>,
+) {
     for statement in block.iter() {
         match *statement {
             crate::Statement::Call {
-                arguments: ref call_arguments,
+                function,
+                ref arguments,
                 ..
-            } => arguments.extend(call_arguments),
-            crate::Statement::Block(ref block) => collect_call_arguments(block, arguments),
+            } => calls.push((function, arguments)),
+            crate::Statement::Block(ref block) => collect_calls(block, calls),
             crate::Statement::If {
                 ref accept,
                 ref reject,
                 ..
             } => {
-                collect_call_arguments(accept, arguments);
-                collect_call_arguments(reject, arguments);
+                collect_calls(accept, calls);
+                collect_calls(reject, calls);
             }
             crate::Statement::Switch { ref cases, .. } => {
                 for case in cases {
-                    collect_call_arguments(&case.body, arguments);
+                    collect_calls(&case.body, calls);
                 }
             }
             crate::Statement::Loop {
@@ -583,8 +623,8 @@ fn collect_call_arguments(block: &crate::Block, arguments: &mut Vec<Handle<crate
                 ref continuing,
                 ..
             } => {
-                collect_call_arguments(body, arguments);
-                collect_call_arguments(continuing, arguments);
+                collect_calls(body, calls);
+                collect_calls(continuing, calls);
             }
             _ => {}
         }

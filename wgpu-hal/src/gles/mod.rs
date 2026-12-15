@@ -19,10 +19,9 @@ Each sampled texture is exposed to the shader as a combined texture-sampler bind
 When building the pipeline layout, we linearize binding entries based on the groups
 (uniform/storage buffers, uniform/storage textures), and record the mapping into
 `BindGroupLayoutInfo`.
-When a pipeline gets created, and we track all the texture-sampler associations
-from the static use in the shader.
-We only support at most one sampler used with each texture so far. The linear index
-of this sampler is stored per texture slot in `SamplerBindMap` array.
+The first sampler used with each texture is stored in `SamplerBindMap`.
+Additional global texture-sampler pairs use units above the logical texture
+slots. Each of those units shares the texture and binds its own sampler.
 
 The texture-sampler pairs get potentially invalidated in 2 places:
   - when a new pipeline is set, we update the linear indices of associated samplers
@@ -750,6 +749,7 @@ type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 struct PipelineInner {
     program: glow::Program,
     sampler_map: SamplerBindMap,
+    sampler_aliases: Vec<(u8, u8)>,
     texture_queries: Vec<(u8, glow::UniformLocation)>,
     first_instance_location: Option<glow::UniformLocation>,
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
@@ -1081,6 +1081,7 @@ enum Command {
         size: i32,
     },
     BindSampler(u32, Option<glow::Sampler>),
+    BindTextureAlias(u32, BindTarget, glow::Texture),
     BindTexture {
         slot: u32,
         texture: glow::Texture,

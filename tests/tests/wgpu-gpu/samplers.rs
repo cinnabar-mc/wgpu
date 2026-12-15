@@ -180,22 +180,12 @@ enum GroupType {
 
 #[gpu_test]
 static SAMPLER_SINGLE_BIND_GROUP: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(
-        TestParameters::default()
-            .test_features_limits()
-            // In OpenGL textures cannot be used with multiple samplers.
-            .skip(wgpu_test::FailureCase::backend(wgpu::Backends::GL)),
-    )
+    .parameters(TestParameters::default().test_features_limits())
     .run_sync(|ctx| sampler_bind_group(ctx, GroupType::Single));
 
 #[gpu_test]
 static SAMPLER_MULTI_BIND_GROUP: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(
-        TestParameters::default()
-            .test_features_limits()
-            // In OpenGL textures cannot be used with multiple samplers.
-            .skip(wgpu_test::FailureCase::backend(wgpu::Backends::GL)),
-    )
+    .parameters(TestParameters::default().test_features_limits())
     .run_sync(|ctx| sampler_bind_group(ctx, GroupType::Multi));
 
 fn sampler_bind_group(ctx: TestingContext, group_type: GroupType) {

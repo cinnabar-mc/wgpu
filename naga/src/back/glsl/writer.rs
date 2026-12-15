@@ -24,6 +24,8 @@ pub struct Writer<'a, W> {
     names: crate::FastHashMap<NameKey, String>,
     /// A map with the names of global variables needed for reflections.
     reflection_names_globals: crate::FastHashMap<Handle<crate::GlobalVariable>, String>,
+    sampler_aliases:
+        crate::FastHashMap<(Handle<crate::GlobalVariable>, Handle<crate::GlobalVariable>), String>,
     /// The selected entry point.
     pub(in crate::back::glsl) entry_point: &'a crate::EntryPoint,
     /// The index of the selected entry point.
@@ -117,6 +119,7 @@ impl<'a, W: Write> Writer<'a, W> {
             features: FeaturesManager::new(),
             names,
             reflection_names_globals: crate::FastHashMap::default(),
+            sampler_aliases: crate::FastHashMap::default(),
             entry_point: &module.entry_points[ep_idx],
             entry_point_idx: ep_idx as u16,
             multiview: pipeline_options.multiview,
@@ -333,6 +336,12 @@ impl<'a, W: Write> Writer<'a, W> {
             .options
             .writer_flags
             .contains(WriterFlags::INCLUDE_UNUSED_ITEMS);
+        let argument_samplers = self
+            .options
+            .writer_flags
+            .contains(WriterFlags::SAMPLER_ALIASES)
+            .then(|| argument_samplers(self.module, self.info, self.entry_point_idx as usize))
+            .transpose()?;
         for (handle, global) in self.module.global_variables.iter() {
             let is_unused = ep_info[handle].is_empty();
             if !include_unused && is_unused {
@@ -432,6 +441,24 @@ impl<'a, W: Write> Writer<'a, W> {
                             "uniform highp uint {};",
                             texture_query_name(&global_name)
                         )?;
+                    }
+                    if let Some(ref argument_samplers) = argument_samplers {
+                        let samplers = ep_info
+                            .sampling_set
+                            .iter()
+                            .filter(|pair| pair.image == handle)
+                            .map(|pair| pair.sampler);
+                        let primary = argument_samplers
+                            .get(&handle)
+                            .copied()
+                            .or_else(|| samplers.clone().next());
+                        for sampler in samplers.filter(|&sampler| Some(sampler) != primary) {
+                            let name = format!("{global_name}_sampler_{}", sampler.index());
+                            write!(self.out, "uniform ")?;
+                            self.write_image_type(dim, arrayed, class)?;
+                            writeln!(self.out, " {name};")?;
+                            self.sampler_aliases.insert((handle, sampler), name);
+                        }
                     }
                     self.reflection_names_globals.insert(handle, global_name);
                 }
@@ -2580,7 +2607,7 @@ impl<'a, W: Write> Writer<'a, W> {
             // Furthermore if `depth_ref` is some we need to append it to the coordinate vector
             Expression::ImageSample {
                 image,
-                sampler: _, //TODO?
+                sampler,
                 gather,
                 coordinate,
                 array_index,
@@ -2641,8 +2668,17 @@ impl<'a, W: Write> Writer<'a, W> {
 
                 write!(self.out, "{fun_name}{offset_name}(")?;
 
-                // Write the image that will be used
-                self.write_expr(image, ctx)?;
+                let alias = match (&ctx.expressions[image], &ctx.expressions[sampler]) {
+                    (&Expression::GlobalVariable(i), &Expression::GlobalVariable(s)) => {
+                        self.sampler_aliases.get(&(i, s))
+                    }
+                    _ => None,
+                };
+                if let Some(name) = alias {
+                    write!(self.out, "{name}")?;
+                } else {
+                    self.write_expr(image, ctx)?;
+                }
                 // The space here isn't required but it helps with readability
                 write!(self.out, ", ")?;
 
@@ -4571,7 +4607,11 @@ impl<'a, W: Write> Writer<'a, W> {
         let mut uniforms = crate::FastHashMap::default();
 
         for sampling in info.sampling_set.iter() {
-            let tex_name = self.reflection_names_globals[&sampling.image].clone();
+            let tex_name = self
+                .sampler_aliases
+                .get(&(sampling.image, sampling.sampler))
+                .unwrap_or(&self.reflection_names_globals[&sampling.image])
+                .clone();
 
             match texture_mapping.entry(tex_name) {
                 hash_map::Entry::Vacant(v) => {
