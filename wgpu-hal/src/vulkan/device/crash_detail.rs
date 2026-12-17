@@ -13,16 +13,19 @@ use super::CompiledStage;
 type Register = unsafe extern "C" fn(*const c_void, usize, *const c_void, usize) -> *mut c_void;
 type ReplaceData = unsafe extern "C" fn(*mut c_void, *const c_void, usize);
 
-struct Slot(NonNull<c_void>);
+struct Slot {
+    handle: NonNull<c_void>,
+    data: Option<String>,
+}
 
-// SAFETY: A slot is owned by either the pool or one active call. Android's handles have no thread affinity.
+// SAFETY: Slots are accessed under the pool lock. Android's handles have no thread affinity.
 unsafe impl Send for Slot {}
 
 struct Api {
     register: Register,
     replace_data: ReplaceData,
     name: OnceLock<&'static [u8]>,
-    idle: Mutex<Vec<Slot>>,
+    slots: Mutex<Vec<Slot>>,
 }
 
 fn api() -> Option<&'static Api> {
@@ -36,7 +39,7 @@ fn api() -> Option<&'static Api> {
                 register: *process.get(b"android_crash_detail_register\0").ok()?,
                 replace_data: *process.get(b"android_crash_detail_replace_data\0").ok()?,
                 name: OnceLock::new(),
-                idle: Mutex::new(Vec::new()),
+                slots: Mutex::new(Vec::new()),
             })
         }
     })
@@ -56,36 +59,47 @@ pub(super) fn fingerprint(words: &[u32]) -> u64 {
 
 pub(super) struct Detail<'a> {
     api: &'a Api,
-    slot: Option<Slot>,
-    _data: String,
+    index: usize,
 }
 
 impl Drop for Detail<'_> {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            // SAFETY: The slot belongs to this call. Disable it before releasing the string or slot.
-            unsafe { (self.api.replace_data)(slot.0.as_ptr(), ptr::null(), 0) };
-            self.api.idle.lock().push(slot);
-        }
+        let mut slots = self.api.slots.lock();
+        let slot = &mut slots[self.index];
+        // SAFETY: Disable the slot before releasing its data or making it available again.
+        unsafe { (self.api.replace_data)(slot.handle.as_ptr(), ptr::null(), 0) };
+        slot.data = None;
     }
 }
 
 impl Api {
     fn attach(&self, data: String) -> Option<Detail<'_>> {
-        let slot = {
-            let mut idle = self.idle.lock();
-            idle.pop().or_else(|| self.allocate_slot())?
+        let mut slots = self.slots.lock();
+        let index = if let Some(index) = slots.iter().position(|slot| slot.data.is_none()) {
+            index
+        } else {
+            let handle = self.allocate_slot()?;
+            if let Some(slot) = slots.iter().find(|slot| slot.handle == handle) {
+                // Registration already disabled the live handle. Restore its payload under the lock.
+                self.publish(slot);
+                return None;
+            }
+            slots.push(Slot { handle, data: None });
+            slots.len() - 1
         };
-        // SAFETY: The slot belongs to this call and the unmodified data lives until it is disabled.
-        unsafe { (self.replace_data)(slot.0.as_ptr(), data.as_ptr().cast(), data.len()) };
-        Some(Detail {
-            api: self,
-            slot: Some(slot),
-            _data: data,
-        })
+        let slot = &mut slots[index];
+        slot.data = Some(data);
+        self.publish(slot);
+        Some(Detail { api: self, index })
     }
 
-    fn allocate_slot(&self) -> Option<Slot> {
+    fn publish(&self, slot: &Slot) {
+        let data = slot.data.as_ref().unwrap();
+        // SAFETY: The pool retains the string until the slot is disabled.
+        unsafe { (self.replace_data)(slot.handle.as_ptr(), data.as_ptr().cast(), data.len()) };
+    }
+
+    fn allocate_slot(&self) -> Option<NonNull<c_void>> {
         // Bionic keeps the name for the life of the process, including after this library unloads.
         let name = self
             .name
@@ -93,7 +107,7 @@ impl Api {
         // SAFETY: The name is permanent and a null payload leaves the new slot disabled.
         let handle = unsafe { (self.register)(name.as_ptr().cast(), name.len(), ptr::null(), 0) };
         // Keep the slot out of Bionic's process-wide free list once acquired.
-        NonNull::new(handle).map(Slot)
+        NonNull::new(handle)
     }
 }
 
@@ -199,6 +213,39 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_registration_preserves_the_live_payload_and_single_lease() {
+        static PAYLOAD: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        unsafe extern "C" fn register_slot(
+            _: *const c_void,
+            _: usize,
+            data: *const c_void,
+            _: usize,
+        ) -> *mut c_void {
+            PAYLOAD.store(data.cast_mut(), Ordering::SeqCst);
+            ptr::from_ref(&PAYLOAD).cast_mut().cast()
+        }
+        unsafe extern "C" fn replace_data(_: *mut c_void, data: *const c_void, _: usize) {
+            PAYLOAD.store(data.cast_mut(), Ordering::SeqCst);
+        }
+        let api = Api {
+            register: register_slot,
+            replace_data,
+            name: OnceLock::new(),
+            slots: Mutex::new(Vec::new()),
+        };
+        for label in ["first", "reused"] {
+            let data = String::from(label);
+            let buffer = data.as_ptr().cast_mut().cast();
+            let active = api.attach(data).unwrap();
+            let duplicate = api.attach(String::from("duplicate"));
+            assert_eq!(PAYLOAD.load(Ordering::SeqCst), buffer);
+            assert!(duplicate.is_none());
+            drop(active);
+            assert!(PAYLOAD.load(Ordering::SeqCst).is_null());
+        }
+    }
+
+    #[test]
     fn active_calls_keep_distinct_slots_and_reuse_them_after_return() {
         static REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
         static PAYLOADS: [AtomicPtr<c_void>; 2] = [const { AtomicPtr::new(ptr::null_mut()) }; 2];
@@ -226,7 +273,7 @@ mod tests {
             register: register_slot,
             replace_data,
             name: OnceLock::new(),
-            idle: Mutex::new(Vec::new()),
+            slots: Mutex::new(Vec::new()),
         };
         let attach = |label| {
             let text = String::from(label);
