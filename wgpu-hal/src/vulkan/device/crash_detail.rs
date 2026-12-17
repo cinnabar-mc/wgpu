@@ -159,8 +159,12 @@ pub(super) fn register<'a>(
     stages: impl IntoIterator<Item = (&'static str, Option<&'a CompiledStage>)>,
 ) -> Option<Detail<'static>> {
     let api = api()?;
-    // SAFETY: gettid has no preconditions.
-    api.attach(describe(unsafe { libc::gettid() }, label, samples, stages))
+    // SAFETY: gettid takes no arguments and returns a pid_t.
+    #[cfg(target_os = "android")]
+    let tid = unsafe { libc::gettid() };
+    #[cfg(target_os = "linux")]
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t };
+    api.attach(describe(tid, label, samples, stages))
 }
 
 #[cfg(test)]
