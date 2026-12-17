@@ -1,8 +1,11 @@
-use alloc::string::String;
+use alloc::{borrow::Cow, string::String};
 use core::{ffi::c_void, fmt::Write as _, hash::Hasher as _, ptr::NonNull};
 use std::{hash::DefaultHasher, sync::OnceLock};
 
 use super::CompiledStage;
+
+// Bionic can recycle a live slot if its free-list head changes and changes back during registration.
+static CRASH_DETAIL_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 type Register = unsafe extern "C" fn(*const c_void, usize, *const c_void, usize) -> *mut c_void;
 type Unregister = unsafe extern "C" fn(*mut c_void);
@@ -48,6 +51,7 @@ pub(super) struct Detail {
 
 impl Drop for Detail {
     fn drop(&mut self) {
+        let _guard = CRASH_DETAIL_LOCK.lock();
         // SAFETY: Android stops borrowing the string before its allocation is released.
         unsafe { (self.unregister)(self.handle.as_ptr()) };
     }
@@ -56,6 +60,7 @@ impl Drop for Detail {
 impl Api {
     fn attach(&self, data: String) -> Option<Detail> {
         const NAME: &[u8] = b"vkCreateGraphicsPipelines";
+        let _guard = CRASH_DETAIL_LOCK.lock();
         // SAFETY: NAME is static and Detail owns the unmodified data until unregister.
         let handle = unsafe {
             (self.register)(
@@ -73,11 +78,23 @@ impl Api {
     }
 }
 
-/// Keep even custom shader names bounded and on one line.
-fn name(text: &str) -> &str {
-    text.char_indices()
-        .nth(80)
-        .map_or(text, |(end, _)| &text[..end])
+/// Preserve both ends of long names and fingerprint the full text.
+fn name(text: &str) -> Cow<'_, str> {
+    const HALF: usize = 40;
+    let mut chars = text.char_indices();
+    let (Some((prefix_end, _)), Some((suffix_start, _))) =
+        (chars.nth(HALF), chars.nth_back(HALF - 1))
+    else {
+        return Cow::Borrowed(text);
+    };
+    let mut hash = DefaultHasher::new();
+    hash.write(text.as_bytes());
+    Cow::Owned(format!(
+        "{}...{:016x}...{}",
+        &text[..prefix_end],
+        hash.finish(),
+        &text[suffix_start..]
+    ))
 }
 
 fn describe<'a>(
@@ -117,7 +134,7 @@ pub(super) fn register<'a>(
 mod tests {
     use super::*;
     use alloc::ffi::CString;
-    use core::sync::atomic::{AtomicPtr, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
     #[test]
     fn identifies_the_worker_and_each_active_shader_variant() {
@@ -147,21 +164,38 @@ mod tests {
         assert!(data.ends_with("vs=\"raw\""));
         assert!(!data.contains('@'));
         assert!(data.len() < 512);
+
+        let pass = |suffix: &str| {
+            describe(
+                7,
+                Some(&format!("{long}/{suffix}")),
+                1,
+                [("vs", Some(&raw))],
+            )
+        };
+        let solid = pass("solid");
+        assert_ne!(solid, pass("shadow"));
+        assert!(solid.contains("/solid"));
+        assert_ne!(solid, pass(&format!("extra/{long}/solid")));
     }
 
     #[test]
     fn detail_is_live_only_until_driver_returns() {
         static ACTIVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+        static REGISTER_LOCKED: AtomicBool = AtomicBool::new(false);
+        static UNREGISTER_LOCKED: AtomicBool = AtomicBool::new(false);
         unsafe extern "C" fn attach(
             _: *const c_void,
             _: usize,
             data: *const c_void,
             _: usize,
         ) -> *mut c_void {
+            REGISTER_LOCKED.store(CRASH_DETAIL_LOCK.is_locked(), Ordering::SeqCst);
             ACTIVE.store(data.cast_mut(), Ordering::SeqCst);
             data.cast_mut()
         }
         unsafe extern "C" fn detach(handle: *mut c_void) {
+            UNREGISTER_LOCKED.store(CRASH_DETAIL_LOCK.is_locked(), Ordering::SeqCst);
             let _ = ACTIVE.compare_exchange(
                 handle,
                 core::ptr::null_mut(),
@@ -178,7 +212,10 @@ mod tests {
         {
             let _detail = api.attach(text).unwrap();
             assert_eq!(ACTIVE.load(Ordering::SeqCst), buffer);
+            assert!(!CRASH_DETAIL_LOCK.is_locked());
         }
         assert!(ACTIVE.load(Ordering::SeqCst).is_null());
+        assert!(REGISTER_LOCKED.load(Ordering::SeqCst));
+        assert!(UNREGISTER_LOCKED.load(Ordering::SeqCst));
     }
 }
