@@ -15,6 +15,9 @@ use parking_lot::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod crash_detail;
+
 impl super::DeviceShared {
     /// Takes the views retired so far, for [`Self::release_swapchain_views`] to destroy once
     /// their work is known to be complete.
@@ -350,6 +353,8 @@ impl super::DeviceShared {
 }
 
 struct CompiledStage {
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    spirv_hash: Option<u64>,
     create_info: vk::PipelineShaderStageCreateInfo<'static>,
     _entry_point: CString,
     temp_raw_module: Option<vk::ShaderModule>,
@@ -805,6 +810,8 @@ impl super::Device {
         binding_map: &naga::back::spv::BindingMap,
     ) -> Result<CompiledStage, crate::PipelineError> {
         let stage_flags = crate::auxil::map_naga_stage(naga_stage);
+        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+        let mut spirv_hash = None;
         let vk_module = match *stage.module {
             super::ShaderModule::Raw(raw) => raw,
             super::ShaderModule::Intermediate {
@@ -884,6 +891,10 @@ impl super::Device {
                     naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
                 }
                 .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+                if crash_detail::available() {
+                    spirv_hash = Some(crash_detail::fingerprint(&spv));
+                }
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -903,6 +914,8 @@ impl super::Device {
         create_info.p_name = entry_point.as_ptr();
 
         Ok(CompiledStage {
+            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+            spirv_hash,
             create_info,
             _entry_point: entry_point,
             temp_raw_module: match *stage.module {
@@ -2321,10 +2334,23 @@ impl crate::Device for super::Device {
         let mut raw_vec = {
             profiling::scope!("vkCreateGraphicsPipelines");
             let _serialized = self.shared.shader_compilation_guard();
-            let created = unsafe {
-                self.shared
-                    .raw
-                    .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
+            let created = {
+                #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+                let _detail = crash_detail::register(
+                    desc.label,
+                    desc.multisample.count,
+                    [
+                        ("vs", compiled_vs.as_ref()),
+                        ("ts", compiled_ts.as_ref()),
+                        ("ms", compiled_ms.as_ref()),
+                        ("fs", compiled_fs.as_ref()),
+                    ],
+                );
+                unsafe {
+                    self.shared
+                        .raw
+                        .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
+                }
             };
             unsafe {
                 self.shared.destroy_temp_modules(

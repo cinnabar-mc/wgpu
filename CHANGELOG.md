@@ -71,6 +71,7 @@ Bottom level categories:
 
 #### Vulkan
 
+- Include the active graphics pipeline, shader entry points and generated SPIR-V fingerprints in native crash reports on Android 15 and newer.
 - Serialize shader-module and pipeline creation on PowerVR Rogue and BXM-8-256 GPUs to avoid concurrent compiler crashes.
 - Serialize shader-module and pipeline creation on Qualcomm's proprietary Adreno driver to avoid concurrent compiler crashes.
 - Write SPIR-V 1.3 (1.4 when mesh shaders are enabled) on Qualcomm's proprietary Adreno driver and Arm's proprietary Mali driver, so their shaders contain no `OpCopyLogical`, which Dawn and ANGLE report those compilers mishandling. Other drivers keep the newest version their Vulkan version accepts.
