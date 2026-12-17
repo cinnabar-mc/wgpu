@@ -65,6 +65,7 @@ Bottom level categories:
 
 #### GLES / OpenGL
 
+- Fix fragment shader compilation on drivers that reject `invariant` on the read-only `gl_FragCoord` input.
 - Avoid a panic when another thread holds the Windows OpenGL context for more than a second.
 - Sample `D2Array` views of one-layer textures and of square textures with a multiple of six layers, which used to read black, when the driver has texture views.
 
