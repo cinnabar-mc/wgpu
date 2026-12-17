@@ -1,21 +1,30 @@
-use alloc::{borrow::Cow, string::String};
-use core::{ffi::c_void, fmt::Write as _, hash::Hasher as _, ptr::NonNull};
+use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
+use core::{
+    ffi::c_void,
+    fmt::Write as _,
+    hash::Hasher as _,
+    ptr::{self, NonNull},
+};
+use parking_lot::Mutex;
 use std::{hash::DefaultHasher, sync::OnceLock};
 
 use super::CompiledStage;
 
-// Bionic can recycle a live slot if its free-list head changes and changes back during registration.
-static CRASH_DETAIL_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 type Register = unsafe extern "C" fn(*const c_void, usize, *const c_void, usize) -> *mut c_void;
-type Unregister = unsafe extern "C" fn(*mut c_void);
+type ReplaceData = unsafe extern "C" fn(*mut c_void, *const c_void, usize);
+
+struct Slot(NonNull<c_void>);
+
+// SAFETY: A slot is owned by either the pool or one active call. Android's handles have no thread affinity.
+unsafe impl Send for Slot {}
 
 struct Api {
     register: Register,
-    unregister: Unregister,
+    replace_data: ReplaceData,
+    name: OnceLock<&'static [u8]>,
+    idle: Mutex<Vec<Slot>>,
 }
 
-/// Resolve both API 35 symbols together so older Android releases keep working.
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
@@ -25,7 +34,9 @@ fn api() -> Option<&'static Api> {
             let process = Library::open(None::<&str>, RTLD_NOW).ok()?;
             Some(Api {
                 register: *process.get(b"android_crash_detail_register\0").ok()?,
-                unregister: *process.get(b"android_crash_detail_unregister\0").ok()?,
+                replace_data: *process.get(b"android_crash_detail_replace_data\0").ok()?,
+                name: OnceLock::new(),
+                idle: Mutex::new(Vec::new()),
             })
         }
     })
@@ -43,38 +54,46 @@ pub(super) fn fingerprint(words: &[u32]) -> u64 {
     hash.finish()
 }
 
-pub(super) struct Detail {
-    handle: NonNull<c_void>,
-    unregister: Unregister,
+pub(super) struct Detail<'a> {
+    api: &'a Api,
+    slot: Option<Slot>,
     _data: String,
 }
 
-impl Drop for Detail {
+impl Drop for Detail<'_> {
     fn drop(&mut self) {
-        let _guard = CRASH_DETAIL_LOCK.lock();
-        // SAFETY: Android stops borrowing the string before its allocation is released.
-        unsafe { (self.unregister)(self.handle.as_ptr()) };
+        if let Some(slot) = self.slot.take() {
+            // SAFETY: The slot belongs to this call. Disable it before releasing the string or slot.
+            unsafe { (self.api.replace_data)(slot.0.as_ptr(), ptr::null(), 0) };
+            self.api.idle.lock().push(slot);
+        }
     }
 }
 
 impl Api {
-    fn attach(&self, data: String) -> Option<Detail> {
-        const NAME: &[u8] = b"vkCreateGraphicsPipelines";
-        let _guard = CRASH_DETAIL_LOCK.lock();
-        // SAFETY: NAME is static and Detail owns the unmodified data until unregister.
-        let handle = unsafe {
-            (self.register)(
-                NAME.as_ptr().cast(),
-                NAME.len(),
-                data.as_ptr().cast(),
-                data.len(),
-            )
+    fn attach(&self, data: String) -> Option<Detail<'_>> {
+        let slot = {
+            let mut idle = self.idle.lock();
+            idle.pop().or_else(|| self.allocate_slot())?
         };
+        // SAFETY: The slot belongs to this call and the unmodified data lives until it is disabled.
+        unsafe { (self.replace_data)(slot.0.as_ptr(), data.as_ptr().cast(), data.len()) };
         Some(Detail {
-            handle: NonNull::new(handle)?,
-            unregister: self.unregister,
+            api: self,
+            slot: Some(slot),
             _data: data,
         })
+    }
+
+    fn allocate_slot(&self) -> Option<Slot> {
+        // Bionic keeps the name for the life of the process, including after this library unloads.
+        let name = self
+            .name
+            .get_or_init(|| Box::leak(Box::new(*b"vkCreateGraphicsPipelines")));
+        // SAFETY: The name is permanent and a null payload leaves the new slot disabled.
+        let handle = unsafe { (self.register)(name.as_ptr().cast(), name.len(), ptr::null(), 0) };
+        // Keep the slot out of Bionic's process-wide free list once acquired.
+        NonNull::new(handle).map(Slot)
     }
 }
 
@@ -119,14 +138,14 @@ fn describe<'a>(
     data
 }
 
-/// Register only for the duration of the driver call, including on parallel devices.
+/// Publish the calling thread’s detail for the duration of the driver call.
 pub(super) fn register<'a>(
     label: Option<&str>,
     samples: u32,
     stages: impl IntoIterator<Item = (&'static str, Option<&'a CompiledStage>)>,
-) -> Option<Detail> {
+) -> Option<Detail<'static>> {
     let api = api()?;
-    // SAFETY: gettid has no preconditions and matches the tombstone thread id.
+    // SAFETY: gettid has no preconditions.
     api.attach(describe(unsafe { libc::gettid() }, label, samples, stages))
 }
 
@@ -134,7 +153,7 @@ pub(super) fn register<'a>(
 mod tests {
     use super::*;
     use alloc::ffi::CString;
-    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
     #[test]
     fn identifies_the_worker_and_each_active_shader_variant() {
@@ -180,42 +199,56 @@ mod tests {
     }
 
     #[test]
-    fn detail_is_live_only_until_driver_returns() {
-        static ACTIVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-        static REGISTER_LOCKED: AtomicBool = AtomicBool::new(false);
-        static UNREGISTER_LOCKED: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" fn attach(
+    fn active_calls_keep_distinct_slots_and_reuse_them_after_return() {
+        static REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+        static PAYLOADS: [AtomicPtr<c_void>; 2] = [const { AtomicPtr::new(ptr::null_mut()) }; 2];
+        unsafe extern "C" fn register_slot(
             _: *const c_void,
             _: usize,
             data: *const c_void,
             _: usize,
         ) -> *mut c_void {
-            REGISTER_LOCKED.store(CRASH_DETAIL_LOCK.is_locked(), Ordering::SeqCst);
-            ACTIVE.store(data.cast_mut(), Ordering::SeqCst);
-            data.cast_mut()
+            if !data.is_null() {
+                return ptr::null_mut();
+            }
+            PAYLOADS
+                .get(REGISTRATIONS.fetch_add(1, Ordering::SeqCst))
+                .map_or(ptr::null_mut(), |slot| {
+                    ptr::from_ref(slot).cast_mut().cast()
+                })
         }
-        unsafe extern "C" fn detach(handle: *mut c_void) {
-            UNREGISTER_LOCKED.store(CRASH_DETAIL_LOCK.is_locked(), Ordering::SeqCst);
-            let _ = ACTIVE.compare_exchange(
-                handle,
-                core::ptr::null_mut(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
+        unsafe extern "C" fn replace_data(handle: *mut c_void, data: *const c_void, _: usize) {
+            // SAFETY: The mock registrar returns pointers into PAYLOADS.
+            unsafe { &*handle.cast::<AtomicPtr<c_void>>() }
+                .store(data.cast_mut(), Ordering::SeqCst);
         }
         let api = Api {
-            register: attach,
-            unregister: detach,
+            register: register_slot,
+            replace_data,
+            name: OnceLock::new(),
+            idle: Mutex::new(Vec::new()),
         };
-        let text = String::from("pipeline");
-        let buffer = text.as_ptr().cast_mut().cast();
-        {
-            let _detail = api.attach(text).unwrap();
-            assert_eq!(ACTIVE.load(Ordering::SeqCst), buffer);
-            assert!(!CRASH_DETAIL_LOCK.is_locked());
-        }
-        assert!(ACTIVE.load(Ordering::SeqCst).is_null());
-        assert!(REGISTER_LOCKED.load(Ordering::SeqCst));
-        assert!(UNREGISTER_LOCKED.load(Ordering::SeqCst));
+        let attach = |label| {
+            let text = String::from(label);
+            let buffer = text.as_ptr().cast_mut().cast();
+            (api.attach(text).unwrap(), buffer)
+        };
+
+        let (first, first_ptr) = attach("first pipeline");
+        let (second, second_ptr) = attach("second pipeline");
+        assert_eq!(PAYLOADS[0].load(Ordering::SeqCst), first_ptr);
+        assert_eq!(PAYLOADS[1].load(Ordering::SeqCst), second_ptr);
+
+        drop(first);
+        assert!(PAYLOADS[0].load(Ordering::SeqCst).is_null());
+        assert_eq!(PAYLOADS[1].load(Ordering::SeqCst), second_ptr);
+        let (third, third_ptr) = attach("third pipeline");
+        assert_eq!(PAYLOADS[0].load(Ordering::SeqCst), third_ptr);
+        drop(second);
+        assert!(PAYLOADS[1].load(Ordering::SeqCst).is_null());
+        assert_eq!(PAYLOADS[0].load(Ordering::SeqCst), third_ptr);
+        drop(third);
+        assert!(PAYLOADS[0].load(Ordering::SeqCst).is_null());
+        assert_eq!(REGISTRATIONS.load(Ordering::SeqCst), 2);
     }
 }
