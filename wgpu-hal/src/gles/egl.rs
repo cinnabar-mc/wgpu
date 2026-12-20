@@ -515,12 +515,7 @@ impl Inner {
                 Ext,
             }
 
-            // Adreno 6xx/7xx GLES linkers assert in their out-of-bounds pass under robust access
-            // ("cannot compute gv size for oob"). GLES never relies on robust access for bounds
-            // checks (see `uniform_bounds_check_alignment`), so Android does not request it.
-            let robustness = if cfg!(target_os = "android") {
-                None
-            } else if version >= (1, 5) {
+            let robustness = if version >= (1, 5) {
                 Some(Robustness::Core)
             } else if display_extensions.contains("EGL_EXT_create_context_robustness") {
                 Some(Robustness::Ext)
@@ -528,82 +523,111 @@ impl Inner {
                 None
             };
 
-            let create_context = |api, base_attributes: &[khronos_egl::Int]| {
-                egl.bind_api(api)?;
+            let create_context =
+                |api, base_attributes: &[khronos_egl::Int], robustness: Option<Robustness>| {
+                    egl.bind_api(api)?;
 
-                let mut robustness = robustness;
-                loop {
-                    let robustness_attributes = match robustness {
-                        Some(Robustness::Core) => {
-                            vec![
-                                khronos_egl::CONTEXT_OPENGL_ROBUST_ACCESS,
-                                khronos_egl::TRUE as _,
-                                khronos_egl::NONE,
-                            ]
-                        }
-                        Some(Robustness::Ext) => {
-                            vec![
-                                EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT,
-                                khronos_egl::TRUE as _,
-                                khronos_egl::NONE,
-                            ]
-                        }
-                        None => vec![khronos_egl::NONE],
-                    };
-
-                    let mut context_attributes = base_attributes.to_vec();
-                    context_attributes.extend(&robustness_attributes);
-
-                    match egl.create_context(display, config, None, &context_attributes) {
-                        Ok(context) => {
-                            match robustness {
-                                Some(Robustness::Core) => {
-                                    log::debug!("\tEGL context: +robust access");
-                                }
-                                Some(Robustness::Ext) => {
-                                    log::debug!("\tEGL context: +robust access EXT");
-                                }
-                                None => {
-                                    log::debug!("\tEGL context: -robust access");
-                                }
+                    let mut robustness = robustness;
+                    loop {
+                        let robustness_attributes = match robustness {
+                            Some(Robustness::Core) => {
+                                vec![
+                                    khronos_egl::CONTEXT_OPENGL_ROBUST_ACCESS,
+                                    khronos_egl::TRUE as _,
+                                    khronos_egl::NONE,
+                                ]
                             }
-                            return Ok(context);
-                        }
+                            Some(Robustness::Ext) => {
+                                vec![
+                                    EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT,
+                                    khronos_egl::TRUE as _,
+                                    khronos_egl::NONE,
+                                ]
+                            }
+                            None => vec![khronos_egl::NONE],
+                        };
 
-                        // Robust access context creation can fail with different error codes
-                        // depending on the EGL path. Retry with a lower robustness level.
-                        Err(
-                            khronos_egl::Error::BadAttribute
-                            | khronos_egl::Error::BadMatch
-                            | khronos_egl::Error::BadConfig,
-                        ) if robustness.is_some() => {
-                            robustness = match robustness {
-                                Some(Robustness::Core)
-                                    if display_extensions
-                                        .contains("EGL_EXT_create_context_robustness") =>
-                                {
-                                    Some(Robustness::Ext)
+                        let mut context_attributes = base_attributes.to_vec();
+                        context_attributes.extend(&robustness_attributes);
+
+                        match egl.create_context(display, config, None, &context_attributes) {
+                            Ok(context) => {
+                                match robustness {
+                                    Some(Robustness::Core) => {
+                                        log::debug!("\tEGL context: +robust access");
+                                    }
+                                    Some(Robustness::Ext) => {
+                                        log::debug!("\tEGL context: +robust access EXT");
+                                    }
+                                    None => {
+                                        log::debug!("\tEGL context: -robust access");
+                                    }
                                 }
-                                _ => None,
-                            };
-                            continue;
-                        }
+                                return Ok(context);
+                            }
 
-                        Err(e) => return Err(e),
+                            // Robust access context creation can fail with different error codes
+                            // depending on the EGL path. Retry with a lower robustness level.
+                            Err(
+                                khronos_egl::Error::BadAttribute
+                                | khronos_egl::Error::BadMatch
+                                | khronos_egl::Error::BadConfig,
+                            ) if robustness.is_some() => {
+                                robustness = match robustness {
+                                    Some(Robustness::Core)
+                                        if display_extensions
+                                            .contains("EGL_EXT_create_context_robustness") =>
+                                    {
+                                        Some(Robustness::Ext)
+                                    }
+                                    _ => None,
+                                };
+                                continue;
+                            }
+
+                            Err(e) => return Err(e),
+                        }
                     }
+                };
+
+            let create = |robustness| {
+                if supports_opengl {
+                    create_context(khronos_egl::OPENGL_API, &gl_context_attributes, robustness)
+                        .or_else(|gl_error| {
+                            log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
+                            create_context(
+                                khronos_egl::OPENGL_ES_API,
+                                &gles_context_attributes,
+                                robustness,
+                            )
+                        })
+                } else {
+                    create_context(
+                        khronos_egl::OPENGL_ES_API,
+                        &gles_context_attributes,
+                        robustness,
+                    )
                 }
             };
 
-            let result = if supports_opengl {
-                create_context(khronos_egl::OPENGL_API, &gl_context_attributes).or_else(
-                    |gl_error| {
-                        log::debug!("Failed to create desktop OpenGL context: {gl_error}, falling back to OpenGL ES");
-                        create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
-                    },
-                )
-            } else {
-                create_context(khronos_egl::OPENGL_ES_API, &gles_context_attributes)
-            };
+            let mut result = create(robustness);
+            // Adreno GLES linkers can assert in their out-of-bounds pass under robust access:
+            // `GVI && "cannot compute gv size for oob (no global info)"`.
+            let surfaceless =
+                version >= (1, 5) || display_extensions.contains("EGL_KHR_surfaceless_context");
+            if let Ok(context) = result {
+                if robustness.is_some()
+                    && cfg!(target_os = "android")
+                    && surfaceless
+                    && renderer_is_adreno(&egl, display, context)
+                {
+                    log::debug!("\tEGL context: -robust access for Adreno");
+                    if let Err(e) = egl.destroy_context(display, context) {
+                        log::warn!("Error in destroy_context: {e:?}");
+                    }
+                    result = create(None);
+                }
+            }
 
             result.map_err(|e| {
                 crate::InstanceError::with_source(
@@ -653,6 +677,33 @@ impl Inner {
             srgb_kind,
         })
     }
+}
+
+fn renderer_is_adreno(
+    egl: &EglInstance,
+    display: khronos_egl::Display,
+    context: khronos_egl::Context,
+) -> bool {
+    if egl
+        .make_current(display, None, None, Some(context))
+        .is_err()
+    {
+        return false;
+    }
+    let renderer = egl.get_proc_address("glGetString").and_then(|get_string| {
+        let get_string = unsafe {
+            core::mem::transmute::<
+                extern "system" fn(),
+                extern "system" fn(u32) -> *const ffi::c_char,
+            >(get_string)
+        };
+        let raw = get_string(glow::RENDERER);
+        (!raw.is_null()).then(|| unsafe { ffi::CStr::from_ptr(raw) }.to_bytes().to_vec())
+    });
+    if let Err(e) = egl.make_current(display, None, None, None) {
+        log::warn!("Error releasing the probed EGL context: {e:?}");
+    }
+    renderer.is_some_and(|renderer| renderer.windows(6).any(|name| name == b"Adreno"))
 }
 
 impl Drop for Inner {
