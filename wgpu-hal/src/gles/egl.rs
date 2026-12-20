@@ -515,7 +515,12 @@ impl Inner {
                 Ext,
             }
 
-            let robustness = if version >= (1, 5) {
+            // Adreno 6xx/7xx GLES linkers assert in their out-of-bounds pass under robust access
+            // ("cannot compute gv size for oob"). GLES never relies on robust access for bounds
+            // checks (see `uniform_bounds_check_alignment`), so Android does not request it.
+            let robustness = if cfg!(target_os = "android") {
+                None
+            } else if version >= (1, 5) {
                 Some(Robustness::Core)
             } else if display_extensions.contains("EGL_EXT_create_context_robustness") {
                 Some(Robustness::Ext)
