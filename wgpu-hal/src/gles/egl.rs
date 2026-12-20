@@ -508,6 +508,32 @@ impl Inner {
         gl_context_attributes.extend(&context_attributes);
         gles_context_attributes.extend(&context_attributes);
 
+        // Testing if context can be binded without surface
+        // and creating dummy pbuffer surface if not.
+        let pbuffer = if version >= (1, 5)
+            || display_extensions.contains("EGL_KHR_surfaceless_context")
+            || cfg!(Emscripten)
+        {
+            log::debug!("\tEGL context: +surfaceless");
+            None
+        } else {
+            let attributes = [
+                khronos_egl::WIDTH,
+                1,
+                khronos_egl::HEIGHT,
+                1,
+                khronos_egl::NONE,
+            ];
+            egl.create_pbuffer_surface(display, config, &attributes)
+                .map(Some)
+                .map_err(|e| {
+                    crate::InstanceError::with_source(
+                        String::from("error in create_pbuffer_surface"),
+                        e,
+                    )
+                })?
+        };
+
         let context = {
             #[derive(Copy, Clone)]
             enum Robustness {
@@ -613,13 +639,10 @@ impl Inner {
             let mut result = create(robustness);
             // Adreno GLES linkers can assert in their out-of-bounds pass under robust access:
             // `GVI && "cannot compute gv size for oob (no global info)"`.
-            let surfaceless =
-                version >= (1, 5) || display_extensions.contains("EGL_KHR_surfaceless_context");
             if let Ok(context) = result {
                 if robustness.is_some()
                     && cfg!(target_os = "android")
-                    && surfaceless
-                    && renderer_is_adreno(&egl, display, context)
+                    && renderer_is_adreno(&egl, display, context, pbuffer)
                 {
                     log::debug!("\tEGL context: -robust access for Adreno");
                     if let Err(e) = egl.destroy_context(display, context) {
@@ -630,38 +653,17 @@ impl Inner {
             }
 
             result.map_err(|e| {
+                if let Some(pbuffer) = pbuffer {
+                    if let Err(e) = egl.destroy_surface(display, pbuffer) {
+                        log::warn!("Error in destroy_surface: {e:?}");
+                    }
+                }
                 crate::InstanceError::with_source(
                     String::from("unable to create OpenGL or GLES 3.x context"),
                     e,
                 )
             })
         }?;
-
-        // Testing if context can be binded without surface
-        // and creating dummy pbuffer surface if not.
-        let pbuffer = if version >= (1, 5)
-            || display_extensions.contains("EGL_KHR_surfaceless_context")
-            || cfg!(Emscripten)
-        {
-            log::debug!("\tEGL context: +surfaceless");
-            None
-        } else {
-            let attributes = [
-                khronos_egl::WIDTH,
-                1,
-                khronos_egl::HEIGHT,
-                1,
-                khronos_egl::NONE,
-            ];
-            egl.create_pbuffer_surface(display, config, &attributes)
-                .map(Some)
-                .map_err(|e| {
-                    crate::InstanceError::with_source(
-                        String::from("error in create_pbuffer_surface"),
-                        e,
-                    )
-                })?
-        };
 
         Ok(Self {
             egl: EglContext {
@@ -683,9 +685,14 @@ fn renderer_is_adreno(
     egl: &EglInstance,
     display: khronos_egl::Display,
     context: khronos_egl::Context,
+    pbuffer: Option<khronos_egl::Surface>,
 ) -> bool {
+    let previous_display = egl.get_current_display();
+    let previous_draw = egl.get_current_surface(khronos_egl::DRAW);
+    let previous_read = egl.get_current_surface(khronos_egl::READ);
+    let previous_context = egl.get_current_context();
     if egl
-        .make_current(display, None, None, Some(context))
+        .make_current(display, pbuffer, pbuffer, Some(context))
         .is_err()
     {
         return false;
@@ -700,8 +707,17 @@ fn renderer_is_adreno(
         let raw = get_string(glow::RENDERER);
         (!raw.is_null()).then(|| unsafe { ffi::CStr::from_ptr(raw) }.to_bytes().to_vec())
     });
-    if let Err(e) = egl.make_current(display, None, None, None) {
-        log::warn!("Error releasing the probed EGL context: {e:?}");
+    let restored = match previous_display {
+        Some(previous_display) => egl.make_current(
+            previous_display,
+            previous_draw,
+            previous_read,
+            previous_context,
+        ),
+        None => egl.make_current(display, None, None, None),
+    };
+    if let Err(e) = restored {
+        log::warn!("Error restoring the EGL context current before the renderer probe: {e:?}");
     }
     renderer.is_some_and(|renderer| renderer.windows(6).any(|name| name == b"Adreno"))
 }
