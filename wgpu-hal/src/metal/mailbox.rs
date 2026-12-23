@@ -1,4 +1,4 @@
-//! Immediate windowed rendering, decoupled from display-owned drawable availability.
+//! Immediate rendering, windowed or fullscreen, decoupled from display-owned drawable availability.
 
 mod pool;
 use pool::{Key, Pool, SLOTS};
@@ -132,6 +132,22 @@ struct PresentQueue(Retained<ProtocolObject<dyn MTLCommandQueue>>);
 // SAFETY: Metal command queues support encoding and submission from any thread.
 unsafe impl Send for PresentQueue {}
 
+impl Drop for PresentQueue {
+    /// Waits for every committed presentation; completion handlers take the pool lock, so callers
+    /// must not hold it.
+    fn drop(&mut self) {
+        autoreleasepool(|_| {
+            let Some(buffer) = self.0.commandBuffer() else {
+                log::error!("Metal presentation queue could not be drained");
+                return;
+            };
+            buffer.setLabel(Some(ns_string!("(wgpu internal) Presentation drain")));
+            buffer.commit();
+            buffer.waitUntilCompleted();
+        });
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Mailbox {
     pub shared: Arc<Shared>,
@@ -192,6 +208,7 @@ impl Mailbox {
 }
 
 /// Copies the freshest completed image; a slow display never queues historical images.
+/// Dropping `queue` on exit drains it, so joining this worker also waits for its GPU work.
 fn run(shared: Arc<Shared>, receiver: Arc<super::display_link::Receiver>, queue: PresentQueue) {
     autoreleasepool(|_| {
         NSThread::currentThread().setQualityOfService(NSQualityOfService::UserInteractive);
@@ -248,5 +265,37 @@ impl Drop for Mailbox {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLSharedEvent};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    /// Teardown must not return while a committed presentation can still use the layer.
+    #[test]
+    fn dropping_the_presentation_queue_waits_for_committed_work() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let queue = PresentQueue(device.newCommandQueue().unwrap());
+        let gate = device.newSharedEvent().unwrap();
+        let buffer = queue.0.commandBuffer().unwrap();
+        buffer.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate), 1);
+        buffer.commit();
+
+        let (sender, drained) = channel();
+        let teardown = std::thread::spawn(move || {
+            drop(queue);
+            sender.send(()).unwrap();
+        });
+        let early = drained.recv_timeout(Duration::from_millis(100));
+        gate.setSignaledValue(1);
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        teardown.join().unwrap();
+        assert_eq!(buffer.status(), MTLCommandBufferStatus::Completed);
     }
 }

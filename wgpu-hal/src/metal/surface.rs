@@ -368,23 +368,19 @@ impl crate::Surface for super::Surface {
                 && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque
         }) {
             if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
-                let style: usize = unsafe { objc2::msg_send![&*window, styleMask] };
-                const FULLSCREEN: usize = 1 << 14;
-                if style & FULLSCREEN == 0 {
-                    render_layer.setFramebufferOnly(false);
-                    *self.mailbox.lock() = super::mailbox::Mailbox::new(
-                        render_layer.clone(),
-                        &window,
-                        device_raw,
-                        config,
-                        main,
+                render_layer.setFramebufferOnly(false);
+                *self.mailbox.lock() = super::mailbox::Mailbox::new(
+                    render_layer.clone(),
+                    &window,
+                    device_raw,
+                    config,
+                    main,
+                );
+                if self.mailbox.lock().is_none() {
+                    render_layer.setFramebufferOnly(framebuffer_only);
+                    log::warn!(
+                        "Metal asynchronous presentation unavailable; using direct drawables"
                     );
-                    if self.mailbox.lock().is_none() {
-                        render_layer.setFramebufferOnly(framebuffer_only);
-                        log::warn!(
-                            "Metal asynchronous presentation unavailable; using direct drawables"
-                        );
-                    }
                 }
             }
         }
