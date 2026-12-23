@@ -842,7 +842,9 @@ impl crate::Queue for Queue {
                 present_with_transaction,
             } => (drawable, present_with_transaction),
             #[cfg(target_os = "macos")]
-            SurfaceOutput::Mailbox(frame) => return frame.submit(&self.shared.raw),
+            SurfaceOutput::Mailbox(frame) => {
+                return autoreleasepool(|_| frame.submit(&self.shared.raw));
+            }
         };
         autoreleasepool(|_| {
             // We do not bother adjusting `command_buffer_created_not_submitted`
