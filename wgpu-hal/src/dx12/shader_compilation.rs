@@ -1,12 +1,20 @@
 use alloc::{string::String, vec::Vec};
 use core::ffi::CStr;
-use std::path::PathBuf;
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
+use super::disk_cache::{self, DiskCache};
 use crate::auxil::dxgi::result::HResult;
 use thiserror::Error;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
-    Win32::Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
+    Win32::{
+        Foundation::{FreeLibrary, HMODULE, MAX_PATH},
+        Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
+        System::{Diagnostics::Debug::ReadProcessMemory, LibraryLoader, Threading},
+    },
 };
 
 pub(super) enum CompilerContainer {
@@ -18,6 +26,7 @@ pub(super) enum CompilerContainer {
 
 pub(super) struct CompilerFxc {
     fxc: FxcLib,
+    disk_cache: Option<DiskCache>,
 }
 
 pub(super) struct CompilerDynamicDxc {
@@ -25,7 +34,8 @@ pub(super) struct CompilerDynamicDxc {
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
-    _dxc: DxcLib,
+    dxc: DxcLib,
+    disk_cache: Option<DiskCache>,
 }
 
 pub(super) struct CompilerStaticDxc {
@@ -43,7 +53,12 @@ pub(super) enum GetContainerError {
 
 impl CompilerContainer {
     pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
-        FxcLib::new_dynamic().map(|fxc| Self::Fxc(CompilerFxc { fxc }))
+        FxcLib::new_dynamic().map(|fxc| {
+            Self::Fxc(CompilerFxc {
+                fxc,
+                disk_cache: None,
+            })
+        })
     }
 
     pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
@@ -63,7 +78,8 @@ impl CompilerContainer {
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
             compiler,
-            _dxc: dxc,
+            dxc,
+            disk_cache: None,
         }))
     }
 
@@ -92,6 +108,37 @@ impl CompilerContainer {
         }
     }
 
+    /// Keeps compiled shaders in `dir` across runs. On failure, logs and stays disabled.
+    ///
+    /// Static DXC has no library file to identify it by, so it is never cached.
+    pub(super) fn enable_disk_cache(&mut self, dir: &Path) {
+        let (kind, libraries, disk_cache) = match self {
+            Self::Fxc(CompilerFxc { fxc, disk_cache }) => (
+                "fxc",
+                LoadedLibrary::containing(fxc.d3dcompile_fn as *const _)
+                    .map(|library| (library, None)),
+                disk_cache,
+            ),
+            Self::DynamicDxc(CompilerDynamicDxc {
+                dxc, disk_cache, ..
+            }) => ("dxc", dxc.libraries(), disk_cache),
+            Self::StaticDxc(..) => {
+                log::warn!("The DX12 shader disk cache does not support static DXC");
+                return;
+            }
+        };
+        let opened = libraries.and_then(|(library, validator)| {
+            let library = library.read()?;
+            let validator = validator.as_ref().map(LoadedLibrary::read).transpose()?;
+            let limits = disk_cache::Limits::default();
+            DiskCache::open(dir, kind, &library[..], validator.as_deref(), limits)
+        });
+        match opened {
+            Ok(cache) => *disk_cache = Some(cache),
+            Err(e) => log::warn!("Not caching DX12 shaders in '{}': {e}", dir.display()),
+        }
+    }
+
     pub(super) fn max_shader_model(&self) -> Option<wgt::DxcShaderModel> {
         match self {
             CompilerContainer::Fxc(..) => None,
@@ -114,7 +161,7 @@ impl CompilerContainer {
         full_stage: &str,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         match self {
-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
+            CompilerContainer::Fxc(CompilerFxc { fxc, disk_cache }) => compile_fxc(
                 device,
                 source,
                 source_name,
@@ -122,9 +169,13 @@ impl CompilerContainer {
                 stage_bit,
                 full_stage,
                 fxc,
+                disk_cache.as_ref(),
             ),
-            CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc {
+                compiler,
+                disk_cache,
+                ..
+            }) => compile_dxc(
                 device,
                 source,
                 source_name,
@@ -132,8 +183,197 @@ impl CompilerContainer {
                 stage_bit,
                 full_stage,
                 compiler,
+                disk_cache.as_ref(),
+            ),
+            CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
+                device,
+                source,
+                source_name,
+                raw_ep,
+                stage_bit,
+                full_stage,
+                compiler,
+                None,
             ),
         }
+    }
+}
+
+/// A library loaded in this process. It stays loaded while this exists.
+#[derive(Debug)]
+struct LoadedLibrary(HMODULE);
+
+impl LoadedLibrary {
+    /// Finds the library whose image contains `address`.
+    fn containing(address: *const core::ffi::c_void) -> io::Result<Self> {
+        let mut module = HMODULE::default();
+        // Takes a reference to the module, which `drop` releases.
+        unsafe {
+            LibraryLoader::GetModuleHandleExW(
+                LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                PCWSTR(address.cast()),
+                &mut module,
+            )?;
+        }
+        Ok(Self(module))
+    }
+
+    /// Reads the file the library was loaded from.
+    ///
+    /// Fails if another file has taken its path: a loaded library can be renamed and replaced.
+    fn read(&self) -> io::Result<Vec<u8>> {
+        let path = self.path()?;
+        // Read once, so the bytes checked are the bytes returned.
+        let file = std::fs::read(&path)?;
+        if matches_image(&file, |offset, len| self.read_memory(offset, len)) != Some(true) {
+            return Err(io::Error::other(format!(
+                "'{}' is not the library that was loaded from there",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Returns the path the library was loaded from, even if the file has moved since.
+    fn path(&self) -> io::Result<PathBuf> {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let mut path = vec![0; MAX_PATH as usize];
+        loop {
+            let len =
+                unsafe { LibraryLoader::GetModuleFileNameW(Some(self.0), &mut path) } as usize;
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // A full buffer means the path was truncated.
+            if len < path.len() {
+                return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
+            }
+            path.resize(path.len() * 2, 0);
+        }
+    }
+
+    /// Copies `len` bytes at `offset` in the loaded image, or returns `None` if any is unreadable.
+    fn read_memory(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        // Unlike a dereference, this fails instead of faulting on an unmapped address.
+        unsafe {
+            ReadProcessMemory(
+                Threading::GetCurrentProcess(),
+                self.0 .0.wrapping_byte_add(offset),
+                bytes.as_mut_ptr().cast(),
+                len,
+                None,
+            )
+        }
+        .ok()?;
+        Some(bytes)
+    }
+}
+
+impl Drop for LoadedLibrary {
+    fn drop(&mut self) {
+        if let Err(e) = unsafe { FreeLibrary(self.0) } {
+            log::warn!("Failed to release a library handle: {e}");
+        }
+    }
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> Option<usize> {
+    let field = bytes.get(offset..)?.first_chunk()?;
+    Some(u16::from_le_bytes(*field).into())
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<usize> {
+    let field = bytes.get(offset..)?.first_chunk()?;
+    Some(u32::from_le_bytes(*field) as usize)
+}
+
+/// Whether the PE file `file` is the build that was loaded. `None` if it is malformed.
+///
+/// `read_image` copies a range of the loaded image. Compares all headers, which hold the timestamp,
+/// checksum and section table, and the debug records, which hold the CodeView GUID. Code and data
+/// are not compared, because the loader modifies them.
+fn matches_image(
+    file: &[u8],
+    read_image: impl Fn(usize, usize) -> Option<Vec<u8>>,
+) -> Option<bool> {
+    const DEBUG_DIRECTORY: usize = 6;
+
+    let nt_headers = u32_at(file, 0x3c)?;
+    if !file.starts_with(b"MZ") || !file.get(nt_headers..)?.starts_with(b"PE\0\0") {
+        return None;
+    }
+    let optional_header = nt_headers + 24;
+    let (image_base, directories) = match u16_at(file, optional_header)? {
+        0x10b => (optional_header + 28..optional_header + 32, 96),
+        0x20b => (optional_header + 24..optional_header + 32, 112),
+        _ => return None,
+    };
+    let directories = optional_header + directories;
+
+    let mut headers = file.get(..u32_at(file, optional_header + 60)?)?.to_vec();
+    let mut loaded_headers = read_image(0, headers.len())?;
+    // The loader stores the address it chose here.
+    headers.get_mut(image_base.clone())?.fill(0);
+    loaded_headers.get_mut(image_base)?.fill(0);
+    if headers != loaded_headers {
+        return Some(false);
+    }
+
+    let section_count = u16_at(&headers, nt_headers + 6)?;
+    let sections = optional_header + u16_at(&headers, nt_headers + 20)?;
+    let sections = headers.get(sections..sections + section_count * 40)?;
+
+    let debug_directory = directories + DEBUG_DIRECTORY * 8;
+    let address = u32_at(&headers, debug_directory)?;
+    let len = u32_at(&headers, debug_directory + 4)?;
+    if u32_at(&headers, directories - 4)? <= DEBUG_DIRECTORY || len == 0 {
+        return Some(true);
+    }
+    let offset = sections.chunks_exact(40).find_map(|section| {
+        let offset = address.checked_sub(u32_at(section, 12)?)?;
+        (offset < u32_at(section, 16)?).then_some(u32_at(section, 20)?.checked_add(offset)?)
+    })?;
+    let file_range = |offset: usize, len| file.get(offset..offset.checked_add(len)?);
+    let records = file_range(offset, len)?;
+    if records != read_image(address, len)? {
+        return Some(false);
+    }
+    for record in records.chunks_exact(28) {
+        let len = u32_at(record, 16)?;
+        let address = u32_at(record, 20)?;
+        let offset = u32_at(record, 24)?;
+        // Records without an address are not loaded.
+        if address != 0 && file_range(offset, len)? != read_image(address, len)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Returns the library whose image contains `address`, or `None` if that is `compiler`.
+fn library_outside(
+    compiler: &LoadedLibrary,
+    address: *const core::ffi::c_void,
+) -> io::Result<Option<LoadedLibrary>> {
+    let library = LoadedLibrary::containing(address)?;
+    Ok((library.0 != compiler.0).then_some(library))
+}
+
+/// Copies compiler output into the disk cache. Empty output is ignored.
+///
+/// # Safety
+///
+/// `ptr` must be null or valid for reads of `len` bytes.
+unsafe fn store_shader(
+    cache: &DiskCache,
+    key: disk_cache::Key,
+    ptr: *const core::ffi::c_void,
+    len: usize,
+) {
+    if !ptr.is_null() && len != 0 {
+        cache.put(key, unsafe { core::slice::from_raw_parts(ptr.cast(), len) });
     }
 }
 
@@ -219,6 +459,7 @@ impl FxcLib {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn compile_fxc(
     device: &super::Device,
     source: &str,
@@ -227,6 +468,7 @@ fn compile_fxc(
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     fxc: &FxcLib,
+    disk_cache: Option<&DiskCache>,
 ) -> Result<super::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_fxc");
     let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
@@ -237,6 +479,16 @@ fn compile_fxc(
         .contains(wgt::InstanceFlags::DEBUG)
     {
         compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
+    }
+
+    let cache_slot = disk_cache.map(|cache| {
+        let flags = compile_flags.to_le_bytes();
+        let mut arguments = vec![raw_ep.as_bytes(), full_stage.as_bytes(), &flags];
+        arguments.extend(source_name.map(CStr::to_bytes));
+        (cache, cache.key(&arguments, source))
+    });
+    if let Some(shader) = cache_slot.and_then(|(cache, key)| cache.get(key)) {
+        return Ok(super::CompiledShader::Precompiled(shader));
     }
 
     let mut shader_data = None;
@@ -254,6 +506,16 @@ fn compile_fxc(
     match hr {
         Ok(()) => {
             let shader_data = shader_data.unwrap();
+            if let Some((cache, key)) = cache_slot {
+                unsafe {
+                    store_shader(
+                        cache,
+                        key,
+                        shader_data.GetBufferPointer(),
+                        shader_data.GetBufferSize(),
+                    )
+                };
+            }
             Ok(super::CompiledShader::Fxc(shader_data))
         }
         Err(e) => {
@@ -286,6 +548,12 @@ impl DxcObj for Dxc::IDxcValidator {
     const CLSID: windows::core::GUID = Dxc::CLSID_DxcValidator;
 }
 
+type DxcCreateInstanceFn = unsafe extern "system" fn(
+    rclsid: *const windows_core::GUID,
+    riid: *const windows_core::GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> windows_core::HRESULT;
+
 #[derive(Debug)]
 struct DxcLib {
     lib: crate::dx12::DynLib,
@@ -296,19 +564,31 @@ impl DxcLib {
         unsafe { crate::dx12::DynLib::new(lib_path).map(|lib| Self { lib }) }
     }
 
-    pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {
-        unsafe {
-            type DxcCreateInstanceFn = unsafe extern "system" fn(
-                rclsid: *const windows_core::GUID,
-                riid: *const windows_core::GUID,
-                ppv: *mut *mut core::ffi::c_void,
-            )
-                -> windows_core::HRESULT;
+    fn create_instance_fn(
+        &self,
+    ) -> Result<libloading::Symbol<'_, DxcCreateInstanceFn>, crate::DeviceError> {
+        unsafe { self.lib.get(c"DxcCreateInstance".to_bytes()) }
+    }
 
-            let func: libloading::Symbol<DxcCreateInstanceFn> =
-                self.lib.get(c"DxcCreateInstance".to_bytes())?;
-            dxc_create_instance::<T>(|clsid, iid, ppv| func(clsid, iid, ppv))
-        }
+    pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {
+        let func = self.create_instance_fn()?;
+        unsafe { dxc_create_instance::<T>(|clsid, iid, ppv| func(clsid, iid, ppv)) }
+    }
+
+    /// Returns the library DXC was loaded from and the one it validates with, if separate.
+    ///
+    /// DXC before 1.8.2505 uses `dxil.dll` only if it finds it while loading, so ask DXC for its
+    /// validator: a `dxil.dll` in the process may be unrelated.
+    fn libraries(&self) -> io::Result<(LoadedLibrary, Option<LoadedLibrary>)> {
+        let func = self.create_instance_fn().map_err(io::Error::other)?;
+        let library = LoadedLibrary::containing(*func as *const _)?;
+        let validator = self
+            .create_instance::<Dxc::IDxcValidator>()
+            .map_err(io::Error::other)?;
+        // A COM object starts with a pointer to its vtable, which is in the implementing library.
+        let vtable = unsafe { *validator.as_raw().cast::<*const core::ffi::c_void>() };
+        let validator = library_outside(&library, vtable)?;
+        Ok((library, validator))
     }
 }
 
@@ -362,6 +642,7 @@ fn as_err_str(blob: &Dxc::IDxcBlobUtf8) -> Result<&str, crate::DeviceError> {
         .map_err(|_| crate::DeviceError::Unexpected)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn compile_dxc(
     device: &crate::dx12::Device,
     source: &str,
@@ -370,6 +651,7 @@ fn compile_dxc(
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     compiler: &Dxc::IDxcCompiler3,
+    disk_cache: Option<&DiskCache>,
 ) -> Result<crate::dx12::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_dxc");
 
@@ -418,6 +700,17 @@ fn compile_dxc(
         compile_args.push(windows::core::w!("-enable-16bit-types"));
     }
 
+    let cache_slot = disk_cache.map(|cache| {
+        let arguments: Vec<&[u8]> = compile_args
+            .iter()
+            .map(|argument| bytemuck::cast_slice(unsafe { argument.as_wide() }))
+            .collect();
+        (cache, cache.key(&arguments, source))
+    });
+    if let Some(shader) = cache_slot.and_then(|(cache, key)| cache.get(key)) {
+        return Ok(crate::dx12::CompiledShader::Precompiled(shader));
+    }
+
     let buffer = Dxc::DxcBuffer {
         Ptr: source.as_ptr().cast(),
         Size: source.len(),
@@ -446,5 +739,190 @@ fn compile_dxc(
 
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
 
+    if let Some((cache, key)) = cache_slot {
+        unsafe { store_shader(cache, key, blob.GetBufferPointer(), blob.GetBufferSize()) };
+    }
+
     Ok(crate::dx12::CompiledShader::Dxc(blob))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system_library(name: &str) -> PathBuf {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        system.join(name)
+    }
+
+    /// Copies a system library to `path` and loads it.
+    fn load_copy(path: &Path) -> crate::dx12::DynLib {
+        std::fs::copy(system_library("version.dll"), path).unwrap();
+        unsafe { crate::dx12::DynLib::new(path) }.unwrap()
+    }
+
+    fn address_in(library: &crate::dx12::DynLib) -> *const core::ffi::c_void {
+        *unsafe { library.get(b"GetFileVersionInfoW") }.unwrap()
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wgpu-hal-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn library_stays_loaded_until_released() {
+        let dir = test_dir("pin");
+        let library = load_copy(&dir.join("wgpu-hal-pinned.dll"));
+        let is_loaded = || {
+            let name = windows::core::w!("wgpu-hal-pinned.dll");
+            unsafe { LibraryLoader::GetModuleHandleW(name) }.is_ok()
+        };
+
+        let pinned = LoadedLibrary::containing(address_in(&library)).unwrap();
+        drop(library);
+        assert!(is_loaded());
+        pinned.read().unwrap();
+        drop(pinned);
+        assert!(!is_loaded());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The path still names a valid library, but not the one this process runs.
+    #[test]
+    fn library_replaced_after_loading_is_rejected() {
+        let dir = test_dir("replaced");
+        let path = dir.join("wgpu-hal-replaced.dll");
+        let library = load_copy(&path);
+        let loaded = LoadedLibrary::containing(address_in(&library)).unwrap();
+        let original = loaded.read().unwrap();
+
+        let moved = dir.join("moved.dll");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::copy(system_library("winmm.dll"), &path).unwrap();
+        assert_eq!(loaded.path().unwrap(), path);
+        assert!(loaded.read().is_err());
+
+        // The same library, built at another time.
+        let mut rebuilt = original.clone();
+        let timestamp = u32_at(&rebuilt, 0x3c).unwrap() + 8;
+        rebuilt[timestamp] ^= 1;
+        std::fs::write(&path, rebuilt).unwrap();
+        assert!(loaded.read().is_err());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(loaded.read().unwrap() == original);
+
+        drop((loaded, library));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Returns a PE32+ file with one section, which holds a CodeView record at `CODE_VIEW`.
+    fn pe_file() -> Vec<u8> {
+        let mut file = vec![0; 0x400];
+        let mut put = |offset: usize, bytes: &[u8]| {
+            file[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0, b"MZ");
+        put(0x3c, &0x40u32.to_le_bytes());
+        put(0x40, b"PE\0\0");
+        put(0x46, &1u16.to_le_bytes()); // Section count.
+        put(0x54, &240u16.to_le_bytes()); // Optional header size.
+        put(0x58, &0x20bu16.to_le_bytes());
+        put(0x94, &0x200u32.to_le_bytes()); // Size of headers.
+        put(0xc4, &16u32.to_le_bytes()); // Directory count.
+        put(0xf8, &0x1000u32.to_le_bytes()); // Debug directory.
+        put(0xfc, &28u32.to_le_bytes());
+        for (offset, value) in [(12, 0x1000u32), (16, 0x200), (20, 0x200)] {
+            put(0x148 + offset, &value.to_le_bytes());
+        }
+        for (offset, value) in [(12, 2u32), (16, 24), (20, 0x1040), (24, 0x240)] {
+            put(0x200 + offset, &value.to_le_bytes());
+        }
+        put(CODE_VIEW, b"RSDS");
+        file
+    }
+    const CODE_VIEW: usize = 0x240;
+
+    #[test]
+    fn only_the_loaded_build_matches_its_image() {
+        let loaded = pe_file();
+        let read_image = |offset: usize, len: usize| {
+            let start = if offset < 0x1000 {
+                offset
+            } else {
+                offset - 0xe00
+            };
+            loaded.get(start..start + len).map(<[u8]>::to_vec)
+        };
+        let changed = |offset: usize| {
+            let mut file = loaded.clone();
+            file[offset] ^= 1;
+            matches_image(&file, read_image)
+        };
+
+        assert_eq!(matches_image(&loaded, read_image), Some(true));
+        assert_eq!(changed(0x70), Some(true), "image base");
+        assert_eq!(changed(0x48), Some(false), "timestamp");
+        assert_eq!(changed(0x98), Some(false), "checksum");
+        assert_eq!(changed(0x148), Some(false), "section table");
+        assert_eq!(changed(0x204), Some(false), "debug directory");
+        assert_eq!(changed(CODE_VIEW + 4), Some(false), "CodeView GUID");
+        assert_eq!(changed(0), None, "DOS signature");
+        assert_eq!(changed(0x40), None, "PE signature");
+        for len in 0..CODE_VIEW + 24 {
+            assert_eq!(matches_image(&loaded[..len], read_image), None, "{len}");
+        }
+    }
+
+    #[test]
+    fn validator_is_external_only_outside_the_compiler() {
+        let dir = test_dir("validator");
+        let library = load_copy(&dir.join("validator.dll"));
+        let address = address_in(&library);
+
+        let own = LoadedLibrary::containing(address).unwrap();
+        assert!(library_outside(&own, address).unwrap().is_none());
+        let other = LoadedLibrary::containing(load_copy as *const _).unwrap();
+        let external = library_outside(&other, address).unwrap().unwrap();
+        assert_eq!(external.0, own.0);
+
+        drop((own, external, library));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validator_outside_any_library_is_an_error() {
+        let on_stack = 0u8;
+        let compiler = LoadedLibrary::containing(load_copy as *const _).unwrap();
+        assert!(library_outside(&compiler, (&raw const on_stack).cast()).is_err());
+    }
+
+    /// DXC picks its validator while loading, so a `dxil.dll` loaded later must not join the key.
+    #[test]
+    fn dxil_loaded_after_dxc_does_not_change_the_key() {
+        let Ok(mut dxc) = CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into()) else {
+            std::eprintln!("skipped: dxcompiler.dll is not on the library search path");
+            return;
+        };
+        let dir = test_dir("dxil");
+        let mut key = || {
+            dxc.enable_disk_cache(&dir);
+            let CompilerContainer::DynamicDxc(dxc) = &mut dxc else {
+                unreachable!()
+            };
+            // Taken, so the next call cannot pass by leaving this cache in place.
+            dxc.disk_cache.take().unwrap().key(&[], "")
+        };
+
+        let before = key();
+        let library = load_copy(&dir.join("dxil.dll"));
+        let after = key();
+
+        drop(library);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(before, after);
+    }
 }

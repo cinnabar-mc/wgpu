@@ -49,7 +49,7 @@ impl crate::Instance for super::Instance {
         }
 
         // Initialize the shader compiler
-        let compiler_container = match desc.backend_options.dx12.shader_compiler.clone() {
+        let mut compiler_container = match desc.backend_options.dx12.shader_compiler.clone() {
             wgt::Dx12Compiler::DynamicDxc { dxc_path } => {
                 CompilerContainer::new_dynamic_dxc(dxc_path.into()).map_err(|e| {
                     crate::InstanceError::with_source(String::from("Failed to load dynamic DXC"), e)
@@ -106,6 +106,10 @@ impl crate::Instance for super::Instance {
             CompilerContainer::Fxc(..) => {
                 log::debug!("Using FXC for shader compilation")
             }
+        }
+
+        if let Some(dir) = std::env::var_os("WGPU_DX12_SHADER_CACHE_DIR") {
+            compiler_container.enable_disk_cache(dir.as_ref());
         }
 
         Ok(Self {

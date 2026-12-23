@@ -110,6 +110,10 @@ Bottom level categories:
 
 - Encode each render and compute pass's barriers, discarded-surface clears, query resets, and indirect draw validation into the open raw command buffer ahead of the pass, instead of recording the pass into its own raw command buffer and inserting a separate one for that preparation. A command buffer's passes and the commands between them now share one raw command buffer, where each pass used to take two plus one for the commands after it.
 
+#### DX12
+
+- Keep shaders compiled by FXC or dynamic DXC across runs when `WGPU_DX12_SHADER_CACHE_DIR` holds an absolute path.
+
 #### Metal
 
 - Add opt-in bounded asynchronous presentation for windowed and fullscreen surfaces, allowing Immediate rendering to run independently of display drawable recycling.

@@ -243,13 +243,17 @@ extern crate alloc;
 extern crate naga_types as nt;
 extern crate wgpu_types as wgt;
 // Each of these backends needs `std` in some fashion; usually `std::thread` functions.
-#[cfg(any(dx12, gles_with_std, metal, vulkan))]
+#[cfg(any(dx12, gles_with_std, metal, vulkan, all(test, native)))]
 #[macro_use]
 extern crate std;
 
 /// DirectX12 API internals.
 #[cfg(dx12)]
 pub mod dx12;
+// Runs the platform-independent cache tests where the DX12 backend is not built.
+#[cfg(all(test, native, not(dx12)))]
+#[path = "dx12/disk_cache.rs"]
+mod dx12_disk_cache;
 /// GLES API internals.
 #[cfg(gles)]
 pub mod gles;
