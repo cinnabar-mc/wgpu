@@ -1,7 +1,7 @@
 use alloc::{string::String, vec::Vec};
 use core::ffi::CStr;
 use std::{
-    fs::File,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -13,7 +13,7 @@ use windows::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE, MAX_PATH},
         Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
-        System::LibraryLoader,
+        System::{Diagnostics::Debug::ReadProcessMemory, LibraryLoader, Threading},
     },
 };
 
@@ -128,9 +128,10 @@ impl CompilerContainer {
             }
         };
         let opened = libraries.and_then(|(library, validator)| {
-            let validator = validator.as_ref().map(LoadedLibrary::open).transpose()?;
+            let library = library.read()?;
+            let validator = validator.as_ref().map(LoadedLibrary::read).transpose()?;
             let limits = disk_cache::Limits::default();
-            DiskCache::open(dir, kind, library.open()?, validator, limits)
+            DiskCache::open(dir, kind, &library[..], validator.as_deref(), limits)
         });
         match opened {
             Ok(cache) => *disk_cache = Some(cache),
@@ -204,7 +205,7 @@ struct LoadedLibrary(HMODULE);
 
 impl LoadedLibrary {
     /// Finds the library whose image contains `address`.
-    fn containing(address: *const core::ffi::c_void) -> std::io::Result<Self> {
+    fn containing(address: *const core::ffi::c_void) -> io::Result<Self> {
         let mut module = HMODULE::default();
         // Takes a reference to the module, which `drop` releases.
         unsafe {
@@ -217,8 +218,24 @@ impl LoadedLibrary {
         Ok(Self(module))
     }
 
-    /// Opens the file the library was loaded from.
-    fn open(&self) -> std::io::Result<File> {
+    /// Reads the file the library was loaded from.
+    ///
+    /// Fails if another file has taken its path: a loaded library can be renamed and replaced.
+    fn read(&self) -> io::Result<Vec<u8>> {
+        let path = self.path()?;
+        // Read once, so the bytes checked are the bytes returned.
+        let file = std::fs::read(&path)?;
+        if matches_image(&file, |offset, len| self.read_memory(offset, len)) != Some(true) {
+            return Err(io::Error::other(format!(
+                "'{}' is not the library that was loaded from there",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Returns the path the library was loaded from, even if the file has moved since.
+    fn path(&self) -> io::Result<PathBuf> {
         use std::os::windows::ffi::OsStringExt as _;
 
         let mut path = vec![0; MAX_PATH as usize];
@@ -226,14 +243,31 @@ impl LoadedLibrary {
             let len =
                 unsafe { LibraryLoader::GetModuleFileNameW(Some(self.0), &mut path) } as usize;
             if len == 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(io::Error::last_os_error());
             }
             // A full buffer means the path was truncated.
             if len < path.len() {
-                return File::open(std::ffi::OsString::from_wide(&path[..len]));
+                return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
             }
             path.resize(path.len() * 2, 0);
         }
+    }
+
+    /// Copies `len` bytes at `offset` in the loaded image, or returns `None` if any is unreadable.
+    fn read_memory(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        // Unlike a dereference, this fails instead of faulting on an unmapped address.
+        unsafe {
+            ReadProcessMemory(
+                Threading::GetCurrentProcess(),
+                self.0 .0.wrapping_byte_add(offset),
+                bytes.as_mut_ptr().cast(),
+                len,
+                None,
+            )
+        }
+        .ok()?;
+        Some(bytes)
     }
 }
 
@@ -245,14 +279,85 @@ impl Drop for LoadedLibrary {
     }
 }
 
-/// Returns the library that implements `validator`, or `None` if that is `compiler` itself.
-fn external_validator(
-    validator: &Dxc::IDxcValidator,
+fn u16_at(bytes: &[u8], offset: usize) -> Option<usize> {
+    let field = bytes.get(offset..)?.first_chunk()?;
+    Some(u16::from_le_bytes(*field).into())
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<usize> {
+    let field = bytes.get(offset..)?.first_chunk()?;
+    Some(u32::from_le_bytes(*field) as usize)
+}
+
+/// Whether the PE file `file` is the build that was loaded. `None` if it is malformed.
+///
+/// `read_image` copies a range of the loaded image. Compares all headers, which hold the timestamp,
+/// checksum and section table, and the debug records, which hold the CodeView GUID. Code and data
+/// are not compared, because the loader modifies them.
+fn matches_image(
+    file: &[u8],
+    read_image: impl Fn(usize, usize) -> Option<Vec<u8>>,
+) -> Option<bool> {
+    const DEBUG_DIRECTORY: usize = 6;
+
+    let nt_headers = u32_at(file, 0x3c)?;
+    if !file.starts_with(b"MZ") || !file.get(nt_headers..)?.starts_with(b"PE\0\0") {
+        return None;
+    }
+    let optional_header = nt_headers + 24;
+    let (image_base, directories) = match u16_at(file, optional_header)? {
+        0x10b => (optional_header + 28..optional_header + 32, 96),
+        0x20b => (optional_header + 24..optional_header + 32, 112),
+        _ => return None,
+    };
+    let directories = optional_header + directories;
+
+    let mut headers = file.get(..u32_at(file, optional_header + 60)?)?.to_vec();
+    let mut loaded_headers = read_image(0, headers.len())?;
+    // The loader stores the address it chose here.
+    headers.get_mut(image_base.clone())?.fill(0);
+    loaded_headers.get_mut(image_base)?.fill(0);
+    if headers != loaded_headers {
+        return Some(false);
+    }
+
+    let section_count = u16_at(&headers, nt_headers + 6)?;
+    let sections = optional_header + u16_at(&headers, nt_headers + 20)?;
+    let sections = headers.get(sections..sections + section_count * 40)?;
+
+    let debug_directory = directories + DEBUG_DIRECTORY * 8;
+    let address = u32_at(&headers, debug_directory)?;
+    let len = u32_at(&headers, debug_directory + 4)?;
+    if u32_at(&headers, directories - 4)? <= DEBUG_DIRECTORY || len == 0 {
+        return Some(true);
+    }
+    let offset = sections.chunks_exact(40).find_map(|section| {
+        let offset = address.checked_sub(u32_at(section, 12)?)?;
+        (offset < u32_at(section, 16)?).then_some(u32_at(section, 20)?.checked_add(offset)?)
+    })?;
+    let file_range = |offset: usize, len| file.get(offset..offset.checked_add(len)?);
+    let records = file_range(offset, len)?;
+    if records != read_image(address, len)? {
+        return Some(false);
+    }
+    for record in records.chunks_exact(28) {
+        let len = u32_at(record, 16)?;
+        let address = u32_at(record, 20)?;
+        let offset = u32_at(record, 24)?;
+        // Records without an address are not loaded.
+        if address != 0 && file_range(offset, len)? != read_image(address, len)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Returns the library whose image contains `address`, or `None` if that is `compiler`.
+fn library_outside(
     compiler: &LoadedLibrary,
-) -> std::io::Result<Option<LoadedLibrary>> {
-    // A COM object starts with a pointer to its vtable, which is in the implementing library.
-    let vtable = unsafe { *validator.as_raw().cast::<*const core::ffi::c_void>() };
-    let library = LoadedLibrary::containing(vtable)?;
+    address: *const core::ffi::c_void,
+) -> io::Result<Option<LoadedLibrary>> {
+    let library = LoadedLibrary::containing(address)?;
     Ok((library.0 != compiler.0).then_some(library))
 }
 
@@ -474,13 +579,15 @@ impl DxcLib {
     ///
     /// DXC before 1.8.2505 uses `dxil.dll` only if it finds it while loading, so ask DXC for its
     /// validator: a `dxil.dll` in the process may be unrelated.
-    fn libraries(&self) -> std::io::Result<(LoadedLibrary, Option<LoadedLibrary>)> {
-        let func = self.create_instance_fn().map_err(std::io::Error::other)?;
+    fn libraries(&self) -> io::Result<(LoadedLibrary, Option<LoadedLibrary>)> {
+        let func = self.create_instance_fn().map_err(io::Error::other)?;
         let library = LoadedLibrary::containing(*func as *const _)?;
         let validator = self
             .create_instance::<Dxc::IDxcValidator>()
-            .map_err(std::io::Error::other)?;
-        let validator = external_validator(&validator, &library)?;
+            .map_err(io::Error::other)?;
+        // A COM object starts with a pointer to its vtable, which is in the implementing library.
+        let vtable = unsafe { *validator.as_raw().cast::<*const core::ffi::c_void>() };
+        let validator = library_outside(&library, vtable)?;
         Ok((library, validator))
     }
 }
@@ -643,16 +750,19 @@ fn compile_dxc(
 mod tests {
     use super::*;
 
+    fn system_library(name: &str) -> PathBuf {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        system.join(name)
+    }
+
     /// Copies a system library to `path` and loads it.
     fn load_copy(path: &Path) -> crate::dx12::DynLib {
-        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        std::fs::copy(system.join("version.dll"), path).unwrap();
+        std::fs::copy(system_library("version.dll"), path).unwrap();
         unsafe { crate::dx12::DynLib::new(path) }.unwrap()
     }
 
     fn address_in(library: &crate::dx12::DynLib) -> *const core::ffi::c_void {
-        type Function = unsafe extern "system" fn();
-        *unsafe { library.get::<Function>(b"GetFileVersionInfoW") }.unwrap() as *const _
+        *unsafe { library.get(b"GetFileVersionInfoW") }.unwrap()
     }
 
     fn test_dir(name: &str) -> PathBuf {
@@ -673,25 +783,110 @@ mod tests {
         let pinned = LoadedLibrary::containing(address_in(&library)).unwrap();
         drop(library);
         assert!(is_loaded());
-        assert!(pinned.open().is_ok());
+        pinned.read().unwrap();
         drop(pinned);
         assert!(!is_loaded());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The path still names a valid library, but not the one this process runs.
+    #[test]
+    fn library_replaced_after_loading_is_rejected() {
+        let dir = test_dir("replaced");
+        let path = dir.join("wgpu-hal-replaced.dll");
+        let library = load_copy(&path);
+        let loaded = LoadedLibrary::containing(address_in(&library)).unwrap();
+        let original = loaded.read().unwrap();
+
+        let moved = dir.join("moved.dll");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::copy(system_library("winmm.dll"), &path).unwrap();
+        assert_eq!(loaded.path().unwrap(), path);
+        assert!(loaded.read().is_err());
+
+        // The same library, built at another time.
+        let mut rebuilt = original.clone();
+        let timestamp = u32_at(&rebuilt, 0x3c).unwrap() + 8;
+        rebuilt[timestamp] ^= 1;
+        std::fs::write(&path, rebuilt).unwrap();
+        assert!(loaded.read().is_err());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(loaded.read().unwrap() == original);
+
+        drop((loaded, library));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Returns a PE32+ file with one section, which holds a CodeView record at `CODE_VIEW`.
+    fn pe_file() -> Vec<u8> {
+        let mut file = vec![0; 0x400];
+        let mut put = |offset: usize, bytes: &[u8]| {
+            file[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0, b"MZ");
+        put(0x3c, &0x40u32.to_le_bytes());
+        put(0x40, b"PE\0\0");
+        put(0x46, &1u16.to_le_bytes()); // Section count.
+        put(0x54, &240u16.to_le_bytes()); // Optional header size.
+        put(0x58, &0x20bu16.to_le_bytes());
+        put(0x94, &0x200u32.to_le_bytes()); // Size of headers.
+        put(0xc4, &16u32.to_le_bytes()); // Directory count.
+        put(0xf8, &0x1000u32.to_le_bytes()); // Debug directory.
+        put(0xfc, &28u32.to_le_bytes());
+        for (offset, value) in [(12, 0x1000u32), (16, 0x200), (20, 0x200)] {
+            put(0x148 + offset, &value.to_le_bytes());
+        }
+        for (offset, value) in [(12, 2u32), (16, 24), (20, 0x1040), (24, 0x240)] {
+            put(0x200 + offset, &value.to_le_bytes());
+        }
+        put(CODE_VIEW, b"RSDS");
+        file
+    }
+    const CODE_VIEW: usize = 0x240;
+
+    #[test]
+    fn only_the_loaded_build_matches_its_image() {
+        let loaded = pe_file();
+        let read_image = |offset: usize, len: usize| {
+            let start = if offset < 0x1000 {
+                offset
+            } else {
+                offset - 0xe00
+            };
+            loaded.get(start..start + len).map(<[u8]>::to_vec)
+        };
+        let changed = |offset: usize| {
+            let mut file = loaded.clone();
+            file[offset] ^= 1;
+            matches_image(&file, read_image)
+        };
+
+        assert_eq!(matches_image(&loaded, read_image), Some(true));
+        assert_eq!(changed(0x70), Some(true), "image base");
+        assert_eq!(changed(0x48), Some(false), "timestamp");
+        assert_eq!(changed(0x98), Some(false), "checksum");
+        assert_eq!(changed(0x148), Some(false), "section table");
+        assert_eq!(changed(0x204), Some(false), "debug directory");
+        assert_eq!(changed(CODE_VIEW + 4), Some(false), "CodeView GUID");
+        assert_eq!(changed(0), None, "DOS signature");
+        assert_eq!(changed(0x40), None, "PE signature");
+        for len in 0..CODE_VIEW + 24 {
+            assert_eq!(matches_image(&loaded[..len], read_image), None, "{len}");
+        }
     }
 
     #[test]
     fn validator_is_external_only_outside_the_compiler() {
         let dir = test_dir("validator");
         let library = load_copy(&dir.join("validator.dll"));
-        // Only the vtable's address is read, so any address in the library will do.
-        let mut vtable = address_in(&library);
-        let object = (&raw mut vtable).cast();
-        let validator = unsafe { Dxc::IDxcValidator::from_raw_borrowed(&object) }.unwrap();
+        let address = address_in(&library);
 
-        let own = LoadedLibrary::containing(address_in(&library)).unwrap();
-        assert!(external_validator(validator, &own).unwrap().is_none());
+        let own = LoadedLibrary::containing(address).unwrap();
+        assert!(library_outside(&own, address).unwrap().is_none());
         let other = LoadedLibrary::containing(load_copy as *const _).unwrap();
-        let external = external_validator(validator, &other).unwrap().unwrap();
+        let external = library_outside(&other, address).unwrap().unwrap();
         assert_eq!(external.0, own.0);
 
         drop((own, external, library));
@@ -701,11 +896,8 @@ mod tests {
     #[test]
     fn validator_outside_any_library_is_an_error() {
         let on_stack = 0u8;
-        let mut vtable: *const core::ffi::c_void = (&raw const on_stack).cast();
-        let object = (&raw mut vtable).cast();
-        let validator = unsafe { Dxc::IDxcValidator::from_raw_borrowed(&object) }.unwrap();
         let compiler = LoadedLibrary::containing(load_copy as *const _).unwrap();
-        assert!(external_validator(validator, &compiler).is_err());
+        assert!(library_outside(&compiler, (&raw const on_stack).cast()).is_err());
     }
 
     /// DXC picks its validator while loading, so a `dxil.dll` loaded later must not join the key.
@@ -718,10 +910,11 @@ mod tests {
         let dir = test_dir("dxil");
         let mut key = || {
             dxc.enable_disk_cache(&dir);
-            let CompilerContainer::DynamicDxc(dxc) = &dxc else {
+            let CompilerContainer::DynamicDxc(dxc) = &mut dxc else {
                 unreachable!()
             };
-            dxc.disk_cache.as_ref().unwrap().key(&[], "")
+            // Taken, so the next call cannot pass by leaving this cache in place.
+            dxc.disk_cache.take().unwrap().key(&[], "")
         };
 
         let before = key();
