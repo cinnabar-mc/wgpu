@@ -1,12 +1,20 @@
 use alloc::{string::String, vec::Vec};
 use core::ffi::CStr;
-use std::path::PathBuf;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
 
+use super::disk_cache::{self, DiskCache};
 use crate::auxil::dxgi::result::HResult;
 use thiserror::Error;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
-    Win32::Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
+    Win32::{
+        Foundation::{HMODULE, MAX_PATH},
+        Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
+        System::LibraryLoader,
+    },
 };
 
 pub(super) enum CompilerContainer {
@@ -18,6 +26,7 @@ pub(super) enum CompilerContainer {
 
 pub(super) struct CompilerFxc {
     fxc: FxcLib,
+    disk_cache: Option<DiskCache>,
 }
 
 pub(super) struct CompilerDynamicDxc {
@@ -25,7 +34,8 @@ pub(super) struct CompilerDynamicDxc {
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
-    _dxc: DxcLib,
+    dxc: DxcLib,
+    disk_cache: Option<DiskCache>,
 }
 
 pub(super) struct CompilerStaticDxc {
@@ -43,7 +53,12 @@ pub(super) enum GetContainerError {
 
 impl CompilerContainer {
     pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
-        FxcLib::new_dynamic().map(|fxc| Self::Fxc(CompilerFxc { fxc }))
+        FxcLib::new_dynamic().map(|fxc| {
+            Self::Fxc(CompilerFxc {
+                fxc,
+                disk_cache: None,
+            })
+        })
     }
 
     pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
@@ -63,7 +78,8 @@ impl CompilerContainer {
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
             compiler,
-            _dxc: dxc,
+            dxc,
+            disk_cache: None,
         }))
     }
 
@@ -92,6 +108,33 @@ impl CompilerContainer {
         }
     }
 
+    /// Keeps compiled shaders in `dir` across runs. On failure, logs and stays disabled.
+    ///
+    /// Static DXC has no library file to identify it by, so it is never cached.
+    pub(super) fn enable_disk_cache(&mut self, dir: &Path) {
+        let (kind, library, disk_cache) = match self {
+            Self::Fxc(CompilerFxc { fxc, disk_cache }) => (
+                "fxc",
+                library_path(fxc.d3dcompile_fn as *const _),
+                disk_cache,
+            ),
+            Self::DynamicDxc(CompilerDynamicDxc {
+                dxc, disk_cache, ..
+            }) => ("dxc", dxc.path(), disk_cache),
+            Self::StaticDxc(..) => {
+                log::warn!("The DX12 shader disk cache does not support static DXC");
+                return;
+            }
+        };
+        let opened = library
+            .and_then(File::open)
+            .and_then(|library| DiskCache::open(dir, kind, library, disk_cache::Limits::default()));
+        match opened {
+            Ok(cache) => *disk_cache = Some(cache),
+            Err(e) => log::warn!("Not caching DX12 shaders in '{}': {e}", dir.display()),
+        }
+    }
+
     pub(super) fn max_shader_model(&self) -> Option<wgt::DxcShaderModel> {
         match self {
             CompilerContainer::Fxc(..) => None,
@@ -114,7 +157,7 @@ impl CompilerContainer {
         full_stage: &str,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         match self {
-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
+            CompilerContainer::Fxc(CompilerFxc { fxc, disk_cache }) => compile_fxc(
                 device,
                 source,
                 source_name,
@@ -122,9 +165,13 @@ impl CompilerContainer {
                 stage_bit,
                 full_stage,
                 fxc,
+                disk_cache.as_ref(),
             ),
-            CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc {
+                compiler,
+                disk_cache,
+                ..
+            }) => compile_dxc(
                 device,
                 source,
                 source_name,
@@ -132,8 +179,61 @@ impl CompilerContainer {
                 stage_bit,
                 full_stage,
                 compiler,
+                disk_cache.as_ref(),
+            ),
+            CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
+                device,
+                source,
+                source_name,
+                raw_ep,
+                stage_bit,
+                full_stage,
+                compiler,
+                None,
             ),
         }
+    }
+}
+
+/// Returns the file of the loaded library that contains `function`.
+fn library_path(function: *const core::ffi::c_void) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let mut module = HMODULE::default();
+    let mut path = vec![0; MAX_PATH as usize];
+    unsafe {
+        LibraryLoader::GetModuleHandleExW(
+            LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                | LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(function.cast()),
+            &mut module,
+        )?;
+        loop {
+            let len = LibraryLoader::GetModuleFileNameW(Some(module), &mut path) as usize;
+            if len == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A full buffer means the path was truncated.
+            if len < path.len() {
+                return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
+            }
+            path.resize(path.len() * 2, 0);
+        }
+    }
+}
+
+/// Copies compiler output into the disk cache.
+///
+/// # Safety
+///
+/// `ptr` must be valid for reads of `len` bytes.
+unsafe fn store_shader(
+    slot: Option<(&DiskCache, disk_cache::Key)>,
+    ptr: *const core::ffi::c_void,
+    len: usize,
+) {
+    if let Some((cache, key)) = slot {
+        cache.put(key, unsafe { core::slice::from_raw_parts(ptr.cast(), len) });
     }
 }
 
@@ -219,6 +319,7 @@ impl FxcLib {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn compile_fxc(
     device: &super::Device,
     source: &str,
@@ -227,6 +328,7 @@ fn compile_fxc(
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     fxc: &FxcLib,
+    disk_cache: Option<&DiskCache>,
 ) -> Result<super::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_fxc");
     let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
@@ -237,6 +339,16 @@ fn compile_fxc(
         .contains(wgt::InstanceFlags::DEBUG)
     {
         compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
+    }
+
+    let cache_slot = disk_cache.map(|cache| {
+        let flags = compile_flags.to_le_bytes();
+        let mut arguments = vec![raw_ep.as_bytes(), full_stage.as_bytes(), &flags];
+        arguments.extend(source_name.map(CStr::to_bytes));
+        (cache, cache.key(&arguments, source))
+    });
+    if let Some(shader) = cache_slot.and_then(|(cache, key)| cache.get(key)) {
+        return Ok(super::CompiledShader::Precompiled(shader));
     }
 
     let mut shader_data = None;
@@ -254,6 +366,13 @@ fn compile_fxc(
     match hr {
         Ok(()) => {
             let shader_data = shader_data.unwrap();
+            unsafe {
+                store_shader(
+                    cache_slot,
+                    shader_data.GetBufferPointer(),
+                    shader_data.GetBufferSize(),
+                )
+            };
             Ok(super::CompiledShader::Fxc(shader_data))
         }
         Err(e) => {
@@ -286,6 +405,12 @@ impl DxcObj for Dxc::IDxcValidator {
     const CLSID: windows::core::GUID = Dxc::CLSID_DxcValidator;
 }
 
+type DxcCreateInstanceFn = unsafe extern "system" fn(
+    rclsid: *const windows_core::GUID,
+    riid: *const windows_core::GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> windows_core::HRESULT;
+
 #[derive(Debug)]
 struct DxcLib {
     lib: crate::dx12::DynLib,
@@ -296,19 +421,20 @@ impl DxcLib {
         unsafe { crate::dx12::DynLib::new(lib_path).map(|lib| Self { lib }) }
     }
 
-    pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {
-        unsafe {
-            type DxcCreateInstanceFn = unsafe extern "system" fn(
-                rclsid: *const windows_core::GUID,
-                riid: *const windows_core::GUID,
-                ppv: *mut *mut core::ffi::c_void,
-            )
-                -> windows_core::HRESULT;
+    fn create_instance_fn(
+        &self,
+    ) -> Result<libloading::Symbol<'_, DxcCreateInstanceFn>, crate::DeviceError> {
+        unsafe { self.lib.get(c"DxcCreateInstance".to_bytes()) }
+    }
 
-            let func: libloading::Symbol<DxcCreateInstanceFn> =
-                self.lib.get(c"DxcCreateInstance".to_bytes())?;
-            dxc_create_instance::<T>(|clsid, iid, ppv| func(clsid, iid, ppv))
-        }
+    pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {
+        let func = self.create_instance_fn()?;
+        unsafe { dxc_create_instance::<T>(|clsid, iid, ppv| func(clsid, iid, ppv)) }
+    }
+
+    fn path(&self) -> std::io::Result<PathBuf> {
+        let func = self.create_instance_fn().map_err(std::io::Error::other)?;
+        library_path(*func as *const _)
     }
 }
 
@@ -362,6 +488,7 @@ fn as_err_str(blob: &Dxc::IDxcBlobUtf8) -> Result<&str, crate::DeviceError> {
         .map_err(|_| crate::DeviceError::Unexpected)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn compile_dxc(
     device: &crate::dx12::Device,
     source: &str,
@@ -370,6 +497,7 @@ fn compile_dxc(
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     compiler: &Dxc::IDxcCompiler3,
+    disk_cache: Option<&DiskCache>,
 ) -> Result<crate::dx12::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_dxc");
 
@@ -418,6 +546,17 @@ fn compile_dxc(
         compile_args.push(windows::core::w!("-enable-16bit-types"));
     }
 
+    let cache_slot = disk_cache.map(|cache| {
+        let arguments: Vec<&[u8]> = compile_args
+            .iter()
+            .map(|argument| bytemuck::cast_slice(unsafe { argument.as_wide() }))
+            .collect();
+        (cache, cache.key(&arguments, source))
+    });
+    if let Some(shader) = cache_slot.and_then(|(cache, key)| cache.get(key)) {
+        return Ok(crate::dx12::CompiledShader::Precompiled(shader));
+    }
+
     let buffer = Dxc::DxcBuffer {
         Ptr: source.as_ptr().cast(),
         Size: source.len(),
@@ -445,6 +584,8 @@ fn compile_dxc(
     }
 
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
+
+    unsafe { store_shader(cache_slot, blob.GetBufferPointer(), blob.GetBufferSize()) };
 
     Ok(crate::dx12::CompiledShader::Dxc(blob))
 }
