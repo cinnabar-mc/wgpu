@@ -1,4 +1,4 @@
-//! Immediate windowed rendering, decoupled from display-owned drawable availability.
+//! Immediate rendering, windowed or fullscreen, decoupled from display-owned drawable availability.
 
 mod pool;
 use pool::{Key, Pool, SLOTS};
