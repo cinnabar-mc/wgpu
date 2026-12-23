@@ -107,7 +107,7 @@ impl DiskCache {
                 hash_field(&mut compiler, b"external validator");
                 hash_field(&mut compiler, &hash_contents(validator)?);
             }
-            None => hash_field(&mut compiler, b"no external validator"),
+            None => hash_field(&mut compiler, b"internal validator"),
         }
         fs::create_dir_all(dir)?;
         Ok(Self {

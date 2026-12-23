@@ -11,7 +11,7 @@ use thiserror::Error;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
     Win32::{
-        Foundation::{ERROR_MOD_NOT_FOUND, HMODULE, MAX_PATH},
+        Foundation::{FreeLibrary, HMODULE, MAX_PATH},
         Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
         System::LibraryLoader,
     },
@@ -112,32 +112,25 @@ impl CompilerContainer {
     ///
     /// Static DXC has no library file to identify it by, so it is never cached.
     pub(super) fn enable_disk_cache(&mut self, dir: &Path) {
-        let (kind, library, validator, disk_cache) = match self {
+        let (kind, libraries, disk_cache) = match self {
             Self::Fxc(CompilerFxc { fxc, disk_cache }) => (
                 "fxc",
-                library_path(fxc.d3dcompile_fn as *const _),
-                Ok(None),
+                LoadedLibrary::containing(fxc.d3dcompile_fn as *const _)
+                    .map(|library| (library, None)),
                 disk_cache,
             ),
-            // DXC before 1.8.2505 validates and signs with `dxil.dll`, which it loads by name while
-            // it is loaded itself and never retries. The loaded module is therefore the one it
-            // uses, wherever the search path found it.
             Self::DynamicDxc(CompilerDynamicDxc {
                 dxc, disk_cache, ..
-            }) => (
-                "dxc",
-                dxc.path(),
-                loaded_library_path(windows::core::w!("dxil.dll")),
-                disk_cache,
-            ),
+            }) => ("dxc", dxc.libraries(), disk_cache),
             Self::StaticDxc(..) => {
                 log::warn!("The DX12 shader disk cache does not support static DXC");
                 return;
             }
         };
-        let opened = library.and_then(File::open).and_then(|library| {
-            let validator = validator?.map(File::open).transpose()?;
-            DiskCache::open(dir, kind, library, validator, disk_cache::Limits::default())
+        let opened = libraries.and_then(|(library, validator)| {
+            let validator = validator.as_ref().map(LoadedLibrary::open).transpose()?;
+            let limits = disk_cache::Limits::default();
+            DiskCache::open(dir, kind, library.open()?, validator, limits)
         });
         match opened {
             Ok(cache) => *disk_cache = Some(cache),
@@ -205,52 +198,62 @@ impl CompilerContainer {
     }
 }
 
-/// Returns the file of the loaded library that contains `function`.
-fn library_path(function: *const core::ffi::c_void) -> std::io::Result<PathBuf> {
-    let mut module = HMODULE::default();
-    unsafe {
-        LibraryLoader::GetModuleHandleExW(
-            LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR(function.cast()),
-            &mut module,
-        )?;
+/// A library loaded in this process. It stays loaded while this exists.
+#[derive(Debug)]
+struct LoadedLibrary(HMODULE);
+
+impl LoadedLibrary {
+    /// Finds the library whose image contains `address`.
+    fn containing(address: *const core::ffi::c_void) -> std::io::Result<Self> {
+        let mut module = HMODULE::default();
+        // Takes a reference to the module, which `drop` releases.
+        unsafe {
+            LibraryLoader::GetModuleHandleExW(
+                LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                PCWSTR(address.cast()),
+                &mut module,
+            )?;
+        }
+        Ok(Self(module))
     }
-    module_path(module)
+
+    /// Opens the file the library was loaded from.
+    fn open(&self) -> std::io::Result<File> {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let mut path = vec![0; MAX_PATH as usize];
+        loop {
+            let len =
+                unsafe { LibraryLoader::GetModuleFileNameW(Some(self.0), &mut path) } as usize;
+            if len == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A full buffer means the path was truncated.
+            if len < path.len() {
+                return File::open(std::ffi::OsString::from_wide(&path[..len]));
+            }
+            path.resize(path.len() * 2, 0);
+        }
+    }
 }
 
-/// Returns the file of the library called `name`, or `None` if the process has not loaded it.
-fn loaded_library_path(name: PCWSTR) -> std::io::Result<Option<PathBuf>> {
-    let mut module = HMODULE::default();
-    let found = unsafe {
-        LibraryLoader::GetModuleHandleExW(
-            LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            name,
-            &mut module,
-        )
-    };
-    match found {
-        Ok(()) => module_path(module).map(Some),
-        Err(e) if e.code() == ERROR_MOD_NOT_FOUND.to_hresult() => Ok(None),
-        Err(e) => Err(e.into()),
+impl Drop for LoadedLibrary {
+    fn drop(&mut self) {
+        if let Err(e) = unsafe { FreeLibrary(self.0) } {
+            log::warn!("Failed to release a library handle: {e}");
+        }
     }
 }
 
-fn module_path(module: HMODULE) -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt as _;
-
-    let mut path = vec![0; MAX_PATH as usize];
-    loop {
-        let len = unsafe { LibraryLoader::GetModuleFileNameW(Some(module), &mut path) } as usize;
-        if len == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // A full buffer means the path was truncated.
-        if len < path.len() {
-            return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
-        }
-        path.resize(path.len() * 2, 0);
-    }
+/// Returns the library that implements `validator`, or `None` if that is `compiler` itself.
+fn external_validator(
+    validator: &Dxc::IDxcValidator,
+    compiler: &LoadedLibrary,
+) -> std::io::Result<Option<LoadedLibrary>> {
+    // A COM object starts with a pointer to its vtable, which is in the implementing library.
+    let vtable = unsafe { *validator.as_raw().cast::<*const core::ffi::c_void>() };
+    let library = LoadedLibrary::containing(vtable)?;
+    Ok((library.0 != compiler.0).then_some(library))
 }
 
 /// Copies compiler output into the disk cache. Empty output is ignored.
@@ -467,9 +470,18 @@ impl DxcLib {
         unsafe { dxc_create_instance::<T>(|clsid, iid, ppv| func(clsid, iid, ppv)) }
     }
 
-    fn path(&self) -> std::io::Result<PathBuf> {
+    /// Returns the library DXC was loaded from and the one it validates with, if separate.
+    ///
+    /// DXC before 1.8.2505 uses `dxil.dll` only if it finds it while loading, so ask DXC for its
+    /// validator: a `dxil.dll` in the process may be unrelated.
+    fn libraries(&self) -> std::io::Result<(LoadedLibrary, Option<LoadedLibrary>)> {
         let func = self.create_instance_fn().map_err(std::io::Error::other)?;
-        library_path(*func as *const _)
+        let library = LoadedLibrary::containing(*func as *const _)?;
+        let validator = self
+            .create_instance::<Dxc::IDxcValidator>()
+            .map_err(std::io::Error::other)?;
+        let validator = external_validator(&validator, &library)?;
+        Ok((library, validator))
     }
 }
 
@@ -631,11 +643,93 @@ fn compile_dxc(
 mod tests {
     use super::*;
 
+    /// Copies a system library to `path` and loads it.
+    fn load_copy(path: &Path) -> crate::dx12::DynLib {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("version.dll"), path).unwrap();
+        unsafe { crate::dx12::DynLib::new(path) }.unwrap()
+    }
+
+    fn address_in(library: &crate::dx12::DynLib) -> *const core::ffi::c_void {
+        type Function = unsafe extern "system" fn();
+        *unsafe { library.get::<Function>(b"GetFileVersionInfoW") }.unwrap() as *const _
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wgpu-hal-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn only_loaded_libraries_have_a_path() {
-        let path = loaded_library_path(windows::core::w!("kernel32.dll")).unwrap();
-        assert!(path.unwrap().is_file());
-        let missing = loaded_library_path(windows::core::w!("wgpu-not-loaded.dll"));
-        assert_eq!(missing.unwrap(), None);
+    fn library_stays_loaded_until_released() {
+        let dir = test_dir("pin");
+        let library = load_copy(&dir.join("wgpu-hal-pinned.dll"));
+        let is_loaded = || {
+            let name = windows::core::w!("wgpu-hal-pinned.dll");
+            unsafe { LibraryLoader::GetModuleHandleW(name) }.is_ok()
+        };
+
+        let pinned = LoadedLibrary::containing(address_in(&library)).unwrap();
+        drop(library);
+        assert!(is_loaded());
+        assert!(pinned.open().is_ok());
+        drop(pinned);
+        assert!(!is_loaded());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validator_is_external_only_outside_the_compiler() {
+        let dir = test_dir("validator");
+        let library = load_copy(&dir.join("validator.dll"));
+        // Only the vtable's address is read, so any address in the library will do.
+        let mut vtable = address_in(&library);
+        let object = (&raw mut vtable).cast();
+        let validator = unsafe { Dxc::IDxcValidator::from_raw_borrowed(&object) }.unwrap();
+
+        let own = LoadedLibrary::containing(address_in(&library)).unwrap();
+        assert!(external_validator(validator, &own).unwrap().is_none());
+        let other = LoadedLibrary::containing(load_copy as *const _).unwrap();
+        let external = external_validator(validator, &other).unwrap().unwrap();
+        assert_eq!(external.0, own.0);
+
+        drop((own, external, library));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validator_outside_any_library_is_an_error() {
+        let on_stack = 0u8;
+        let mut vtable: *const core::ffi::c_void = (&raw const on_stack).cast();
+        let object = (&raw mut vtable).cast();
+        let validator = unsafe { Dxc::IDxcValidator::from_raw_borrowed(&object) }.unwrap();
+        let compiler = LoadedLibrary::containing(load_copy as *const _).unwrap();
+        assert!(external_validator(validator, &compiler).is_err());
+    }
+
+    /// DXC picks its validator while loading, so a `dxil.dll` loaded later must not join the key.
+    #[test]
+    fn dxil_loaded_after_dxc_does_not_change_the_key() {
+        let Ok(mut dxc) = CompilerContainer::new_dynamic_dxc("dxcompiler.dll".into()) else {
+            std::eprintln!("skipped: dxcompiler.dll is not on the library search path");
+            return;
+        };
+        let dir = test_dir("dxil");
+        let mut key = || {
+            dxc.enable_disk_cache(&dir);
+            let CompilerContainer::DynamicDxc(dxc) = &dxc else {
+                unreachable!()
+            };
+            dxc.disk_cache.as_ref().unwrap().key(&[], "")
+        };
+
+        let before = key();
+        let library = load_copy(&dir.join("dxil.dll"));
+        let after = key();
+
+        drop(library);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(before, after);
     }
 }
