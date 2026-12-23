@@ -58,6 +58,10 @@ Bottom level categories:
 
 - Report out-of-memory failures of bind group and bind group layout creation to `OutOfMemory` error scopes without losing the device, as buffer and texture creation already do.
 
+#### DX12
+
+- Only offer `PresentMode::Immediate` when DXGI reports tearing support, instead of whenever the support query succeeds.
+
 #### Metal
 
 - Make texture atomics visible to later passes on drivers that otherwise read the value from before them, such as Apple's paravirtual GPU.
