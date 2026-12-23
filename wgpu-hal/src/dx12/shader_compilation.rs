@@ -11,7 +11,7 @@ use thiserror::Error;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
     Win32::{
-        Foundation::{HMODULE, MAX_PATH},
+        Foundation::{ERROR_MOD_NOT_FOUND, HMODULE, MAX_PATH},
         Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
         System::LibraryLoader,
     },
@@ -112,23 +112,33 @@ impl CompilerContainer {
     ///
     /// Static DXC has no library file to identify it by, so it is never cached.
     pub(super) fn enable_disk_cache(&mut self, dir: &Path) {
-        let (kind, library, disk_cache) = match self {
+        let (kind, library, validator, disk_cache) = match self {
             Self::Fxc(CompilerFxc { fxc, disk_cache }) => (
                 "fxc",
                 library_path(fxc.d3dcompile_fn as *const _),
+                Ok(None),
                 disk_cache,
             ),
+            // DXC before 1.8.2505 validates and signs with `dxil.dll`, which it loads by name while
+            // it is loaded itself and never retries. The loaded module is therefore the one it
+            // uses, wherever the search path found it.
             Self::DynamicDxc(CompilerDynamicDxc {
                 dxc, disk_cache, ..
-            }) => ("dxc", dxc.path(), disk_cache),
+            }) => (
+                "dxc",
+                dxc.path(),
+                loaded_library_path(windows::core::w!("dxil.dll")),
+                disk_cache,
+            ),
             Self::StaticDxc(..) => {
                 log::warn!("The DX12 shader disk cache does not support static DXC");
                 return;
             }
         };
-        let opened = library
-            .and_then(File::open)
-            .and_then(|library| DiskCache::open(dir, kind, library, disk_cache::Limits::default()));
+        let opened = library.and_then(File::open).and_then(|library| {
+            let validator = validator?.map(File::open).transpose()?;
+            DiskCache::open(dir, kind, library, validator, disk_cache::Limits::default())
+        });
         match opened {
             Ok(cache) => *disk_cache = Some(cache),
             Err(e) => log::warn!("Not caching DX12 shaders in '{}': {e}", dir.display()),
@@ -197,10 +207,7 @@ impl CompilerContainer {
 
 /// Returns the file of the loaded library that contains `function`.
 fn library_path(function: *const core::ffi::c_void) -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt as _;
-
     let mut module = HMODULE::default();
-    let mut path = vec![0; MAX_PATH as usize];
     unsafe {
         LibraryLoader::GetModuleHandleExW(
             LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
@@ -208,31 +215,56 @@ fn library_path(function: *const core::ffi::c_void) -> std::io::Result<PathBuf> 
             PCWSTR(function.cast()),
             &mut module,
         )?;
-        loop {
-            let len = LibraryLoader::GetModuleFileNameW(Some(module), &mut path) as usize;
-            if len == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // A full buffer means the path was truncated.
-            if len < path.len() {
-                return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
-            }
-            path.resize(path.len() * 2, 0);
-        }
+    }
+    module_path(module)
+}
+
+/// Returns the file of the library called `name`, or `None` if the process has not loaded it.
+fn loaded_library_path(name: PCWSTR) -> std::io::Result<Option<PathBuf>> {
+    let mut module = HMODULE::default();
+    let found = unsafe {
+        LibraryLoader::GetModuleHandleExW(
+            LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            name,
+            &mut module,
+        )
+    };
+    match found {
+        Ok(()) => module_path(module).map(Some),
+        Err(e) if e.code() == ERROR_MOD_NOT_FOUND.to_hresult() => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
-/// Copies compiler output into the disk cache.
+fn module_path(module: HMODULE) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let mut path = vec![0; MAX_PATH as usize];
+    loop {
+        let len = unsafe { LibraryLoader::GetModuleFileNameW(Some(module), &mut path) } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A full buffer means the path was truncated.
+        if len < path.len() {
+            return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
+        }
+        path.resize(path.len() * 2, 0);
+    }
+}
+
+/// Copies compiler output into the disk cache. Empty output is ignored.
 ///
 /// # Safety
 ///
-/// `ptr` must be valid for reads of `len` bytes.
+/// `ptr` must be null or valid for reads of `len` bytes.
 unsafe fn store_shader(
-    slot: Option<(&DiskCache, disk_cache::Key)>,
+    cache: &DiskCache,
+    key: disk_cache::Key,
     ptr: *const core::ffi::c_void,
     len: usize,
 ) {
-    if let Some((cache, key)) = slot {
+    if !ptr.is_null() && len != 0 {
         cache.put(key, unsafe { core::slice::from_raw_parts(ptr.cast(), len) });
     }
 }
@@ -366,13 +398,16 @@ fn compile_fxc(
     match hr {
         Ok(()) => {
             let shader_data = shader_data.unwrap();
-            unsafe {
-                store_shader(
-                    cache_slot,
-                    shader_data.GetBufferPointer(),
-                    shader_data.GetBufferSize(),
-                )
-            };
+            if let Some((cache, key)) = cache_slot {
+                unsafe {
+                    store_shader(
+                        cache,
+                        key,
+                        shader_data.GetBufferPointer(),
+                        shader_data.GetBufferSize(),
+                    )
+                };
+            }
             Ok(super::CompiledShader::Fxc(shader_data))
         }
         Err(e) => {
@@ -585,7 +620,22 @@ fn compile_dxc(
 
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
 
-    unsafe { store_shader(cache_slot, blob.GetBufferPointer(), blob.GetBufferSize()) };
+    if let Some((cache, key)) = cache_slot {
+        unsafe { store_shader(cache, key, blob.GetBufferPointer(), blob.GetBufferSize()) };
+    }
 
     Ok(crate::dx12::CompiledShader::Dxc(blob))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loaded_libraries_have_a_path() {
+        let path = loaded_library_path(windows::core::w!("kernel32.dll")).unwrap();
+        assert!(path.unwrap().is_file());
+        let missing = loaded_library_path(windows::core::w!("wgpu-not-loaded.dll"));
+        assert_eq!(missing.unwrap(), None);
+    }
 }

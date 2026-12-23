@@ -6,7 +6,7 @@
 use alloc::{string::String, vec::Vec};
 use core::{
     fmt::Write as _,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use std::{
@@ -82,13 +82,15 @@ pub(super) struct DiskCache {
 
 impl DiskCache {
     /// Opens `dir`, creating it if needed. `kind` and the bytes of `library` identify the compiler.
+    /// `validator` is the separate library that validates and signs its output, if it uses one.
     ///
     /// Relative directories are rejected so the working directory never decides which bytecode
     /// is loaded.
     pub(super) fn open(
         dir: &Path,
         kind: &str,
-        mut library: impl io::Read,
+        library: impl io::Read,
+        validator: Option<impl io::Read>,
         limits: Limits,
     ) -> io::Result<Self> {
         if !dir.is_absolute() {
@@ -99,7 +101,14 @@ impl DiskCache {
         }
         let mut compiler = Sha256::new();
         hash_field(&mut compiler, kind.as_bytes());
-        io::copy(&mut library, &mut compiler)?;
+        hash_field(&mut compiler, &hash_contents(library)?);
+        match validator {
+            Some(validator) => {
+                hash_field(&mut compiler, b"external validator");
+                hash_field(&mut compiler, &hash_contents(validator)?);
+            }
+            None => hash_field(&mut compiler, b"no external validator"),
+        }
         fs::create_dir_all(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -132,6 +141,9 @@ impl DiskCache {
                 if e.kind() != io::ErrorKind::NotFound {
                     log::debug!("Failed to read shader cache entry {}: {e}", path.display());
                 }
+                if e.kind() == io::ErrorKind::InvalidData {
+                    let _ = fs::remove_file(&path);
+                }
                 return None;
             }
         };
@@ -145,8 +157,8 @@ impl DiskCache {
         container
     }
 
-    /// Stores `container` for `key`. Unsigned containers are skipped: installing a signing
-    /// `dxil.dll` later would change the compiler's output without changing the key.
+    /// Stores `container` for `key`. Unsigned containers are skipped: D3D12 only accepts them in
+    /// developer mode.
     pub(super) fn put(&self, key: Key, container: &[u8]) {
         if !is_signed_container(container) || container.len() as u64 > self.limits.max_bytes / 4 {
             return;
@@ -163,11 +175,8 @@ impl DiskCache {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
-        // Bounds the allocation for a file this cache did not write. One byte over still fails
-        // to decode.
         let limit = HEADER_LEN as u64 + self.limits.max_bytes / 4;
-        let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize + 1);
-        file.take(limit + 1).read_to_end(&mut bytes)?;
+        let bytes = read_at_most(file, metadata.len(), limit)?;
 
         let is_old = metadata
             .modified()
@@ -185,7 +194,7 @@ impl DiskCache {
 
     fn write(&self, key: Key, container: &[u8]) -> io::Result<()> {
         // Unique across threads, live processes and dead processes whose id was reused.
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
         let started = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -197,19 +206,24 @@ impl DiskCache {
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
         ));
 
-        // Not synced to disk: the checksum catches a rename that outlived its data in a power cut.
-        let result = File::create_new(&temp_path)
-            .and_then(|mut file| {
-                file.write_all(&encode_header(key, container))?;
-                file.write_all(container)
-            })
-            .and_then(|()| fs::rename(&temp_path, self.entry_path(key)));
-        if let Err(e) = result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(e);
-        }
-
+        self.write_through(&temp_path, key, container)?;
         self.record_store((HEADER_LEN + container.len()) as u64)
+    }
+
+    /// Writes the entry to `temp_path`, which must not exist yet, and renames it into place.
+    fn write_through(&self, temp_path: &Path, key: Key, container: &[u8]) -> io::Result<()> {
+        // Failing here leaves the path alone: whatever is there is not ours to delete.
+        let mut file = File::create_new(temp_path)?;
+        // Not synced to disk: the checksum catches a rename that outlived its data in a power cut.
+        let written = file
+            .write_all(&encode_header(key, container))
+            .and_then(|()| file.write_all(container));
+        drop(file);
+        let result = written.and_then(|()| fs::rename(temp_path, self.entry_path(key)));
+        if result.is_err() {
+            let _ = fs::remove_file(temp_path);
+        }
+        result
     }
 
     /// Counts a stored entry and prunes once the cache is over its limits.
@@ -290,6 +304,28 @@ fn hash_field(hasher: &mut Sha256, field: &[u8]) {
     hasher.update(field);
 }
 
+fn hash_contents(mut contents: impl io::Read) -> io::Result<Hash> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut contents, &mut hasher)?;
+    Ok(hasher.finalize().into())
+}
+
+/// Reads all of `file`, or fails with `InvalidData` if it holds more than `limit` bytes. `len` is
+/// its expected length, checked before allocating.
+fn read_at_most(file: impl io::Read, len: u64, limit: u64) -> io::Result<Vec<u8>> {
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "the entry is too large");
+    if len > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    // The file may have grown since `len` was read. One extra byte is enough to notice.
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 fn encode_header(key: Key, container: &[u8]) -> Vec<u8> {
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(&MAGIC);
@@ -325,14 +361,19 @@ enum FileKind {
 /// Recognizes the names this cache gives its files.
 fn classify(path: &Path) -> Option<FileKind> {
     let (key, rest) = path.file_name()?.to_str()?.split_once('.')?;
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     if rest == ENTRY_EXTENSION {
         return Some(FileKind::Entry);
     }
-    let (_, extension) = rest.rsplit_once('.')?;
-    (extension == TEMP_EXTENSION).then_some(FileKind::Temp)
+    // `<process id>-<timestamp>-<counter>.tmp`
+    let (unique, extension) = rest.split_once('.')?;
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (extension == TEMP_EXTENSION
+        && unique.split('-').count() == 3
+        && unique.split('-').all(is_number))
+    .then_some(FileKind::Temp)
 }
 
 #[cfg(test)]
@@ -343,12 +384,13 @@ mod tests {
 
     const ARGUMENTS: [&[u8]; 5] = [b"-E", b"main", b"-T", b"vs_6_0", b"-Ges"];
     const SOURCE: &str = "float4 main() : SV_Position { return 0; }";
+    const NO_VALIDATOR: Option<&[u8]> = None;
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "wgpu-hal-disk-cache-{}-{}",
                 std::process::id(),
@@ -363,7 +405,18 @@ mod tests {
         }
 
         fn open_with(&self, kind: &str, library: &[u8], limits: Limits) -> DiskCache {
-            DiskCache::open(&self.0, kind, library, limits).unwrap()
+            DiskCache::open(&self.0, kind, library, NO_VALIDATOR, limits).unwrap()
+        }
+
+        fn open_validated(&self, validator: Option<&[u8]>) -> DiskCache {
+            DiskCache::open(
+                &self.0,
+                "dxc",
+                &b"compiler"[..],
+                validator,
+                Limits::default(),
+            )
+            .unwrap()
         }
 
         fn file_names(&self) -> Vec<String> {
@@ -453,6 +506,24 @@ mod tests {
     }
 
     #[test]
+    fn changing_or_removing_the_validator_misses() {
+        let dir = TestDir::new();
+        let validators = [Some(&b"dxil 1"[..]), Some(b"dxil 2"), Some(b""), None];
+        let caches = validators.map(|validator| dir.open_validated(validator));
+        for (i, writer) in caches.iter().enumerate() {
+            let key = writer.key(&ARGUMENTS, SOURCE);
+            writer.put(key, &container(64, i as u8));
+            for (j, reader) in caches.iter().enumerate() {
+                let same = i == j;
+                let reader_key = reader.key(&ARGUMENTS, SOURCE);
+                assert_eq!(reader_key == key, same);
+                assert_eq!(reader.get(reader_key).is_some(), same);
+            }
+            fs::remove_file(writer.entry_path(key)).unwrap();
+        }
+    }
+
+    #[test]
     fn damaged_entries_miss_and_can_be_rewritten() {
         let dir = TestDir::new();
         let cache = dir.open();
@@ -526,6 +597,48 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_entry_misses_even_if_it_is_consistent() {
+        let dir = TestDir::new();
+        let limits = Limits {
+            max_entries: 8,
+            max_bytes: 1024,
+        };
+        let cache = dir.open_with("dxc", b"compiler", limits);
+        let key = cache.key(&ARGUMENTS, SOURCE);
+        let path = cache.entry_path(key);
+        for (len, fits) in [(256, true), (257, false)] {
+            let container = container(len, 1);
+            let entry = [encode_header(key, &container), container].concat();
+            assert!(decode(key, entry.clone()).is_some());
+            fs::write(&path, entry).unwrap();
+            assert_eq!(cache.get(key).is_some(), fits);
+            assert_eq!(path.exists(), fits);
+        }
+    }
+
+    #[test]
+    fn a_file_that_grows_while_being_read_is_rejected() {
+        assert_eq!(read_at_most(&[1; 8][..], 4, 8).unwrap(), [1; 8]);
+        let error = read_at_most(&[1; 9][..], 4, 8).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_taken_temporary_path_is_left_alone() {
+        let dir = TestDir::new();
+        let cache = dir.open();
+        let key = cache.key(&ARGUMENTS, SOURCE);
+        let taken = dir.0.join("taken.tmp");
+        fs::write(&taken, b"data").unwrap();
+        let error = cache
+            .write_through(&taken, key, &container(64, 1))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"data");
+        assert!(!cache.entry_path(key).exists());
+    }
+
+    #[test]
     fn eviction_drops_the_least_recently_used_entries() {
         let dir = TestDir::new();
         let limits = Limits {
@@ -584,16 +697,24 @@ mod tests {
         let stem = cache.key(&ARGUMENTS, SOURCE).to_hex();
         let stale_temp = format!("{stem}.1-2-3.tmp");
         let live_temp = format!("{stem}.4-5-6.tmp");
-        let foreign = ["notes.tmp", "save.dxbc", "readme"];
-        for name in foreign.iter().copied().chain([&*stale_temp, &*live_temp]) {
+        let mut expected = ["notes.tmp", "save.dxbc", "readme"]
+            .map(String::from)
+            .to_vec();
+        // Names that only resemble the cache's temporary files.
+        for rest in [
+            "backup", "1", "1-2", "1-2-3-4", "1--3", "-2-3", "1-2-", "1-b-3", "1-2-3.4",
+        ] {
+            expected.push(format!("{stem}.{rest}.tmp"));
+        }
+        expected.push(format!("{}.1-2-3.tmp", "A".repeat(64)));
+        for name in expected.iter().chain([&stale_temp, &live_temp]) {
             fs::write(dir.0.join(name), b"data").unwrap();
-            if name != live_temp {
+            if *name != live_temp {
                 set_age(&dir.0.join(name), STALE_TEMP_AGE * 2);
             }
         }
 
         cache.put(cache.key(&ARGUMENTS, SOURCE), &container(64, 1));
-        let mut expected = foreign.map(String::from).to_vec();
         expected.push(live_temp);
         expected.sort();
         assert_eq!(dir.file_names(), expected);
@@ -629,7 +750,8 @@ mod tests {
     fn an_unusable_directory_never_fails_a_caller() {
         let dir = TestDir::new();
         let limits = Limits::default();
-        assert!(DiskCache::open(Path::new("relative"), "dxc", &b""[..], limits).is_err());
+        let open = |path: &Path| DiskCache::open(path, "dxc", &b""[..], NO_VALIDATOR, limits);
+        assert!(open(Path::new("relative")).is_err());
 
         let cache = dir.open();
         let key = cache.key(&ARGUMENTS, SOURCE);
@@ -638,7 +760,7 @@ mod tests {
         assert_eq!(cache.get(key), None);
 
         fs::write(&dir.0, b"a file").unwrap();
-        assert!(DiskCache::open(&dir.0, "dxc", &b""[..], limits).is_err());
+        assert!(open(&dir.0).is_err());
         cache.put(key, &container(64, 1));
         assert_eq!(cache.get(key), None);
         fs::remove_file(&dir.0).unwrap();
