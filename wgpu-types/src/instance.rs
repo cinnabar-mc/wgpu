@@ -253,6 +253,12 @@ bitflags::bitflags! {
         ///
         /// When `Self::from_env()` is used takes value from `WGPU_DEBUG_PRINTF` environment variable.
         const DEBUG_PRINTF = 1 << 8;
+
+        /// On macOS 14+, render opaque Immediate surfaces, windowed or fullscreen, into three
+        /// reusable textures and present the newest completed image, at most once per display
+        /// refresh, independently of drawable acquisition.
+        /// FIFO and transaction-based presentation keep their direct path.
+        const METAL_ASYNC_WINDOWED_PRESENTATION = 1 << 9;
     }
 }
 

@@ -21,12 +21,17 @@ end of the VS buffer table.
         TODO: Eventually all deprecated features should be abstracted and use new api when available."
 )]
 mod adapter;
+mod atomic_visibility;
 mod command;
 mod conv;
 mod device;
+#[cfg(target_os = "macos")]
+mod display_link;
 mod icb;
 mod icb_probe;
 mod library_from_metallib;
+#[cfg(target_os = "macos")]
+mod mailbox;
 mod surface;
 mod time;
 
@@ -136,6 +141,12 @@ impl OsFeatures {
     }
 }
 
+/// Whether FIFO surfaces on window-hosted layers configured on the main thread get drawables
+/// from a display link, which holds one prefetched drawable; size `maximum_frame_latency` for it.
+pub fn display_link_delivery_supported() -> bool {
+    cfg!(target_os = "macos") && available!(macos = 14.0)
+}
+
 #[derive(Debug)]
 pub struct Instance {
     flags: wgt::InstanceFlags,
@@ -143,7 +154,7 @@ pub struct Instance {
 
 impl Instance {
     pub fn create_surface_from_layer(&self, layer: &CAMetalLayer) -> Surface {
-        Surface::from_layer(layer)
+        Surface::from_layer(layer).with_flags(self.flags)
     }
 }
 
@@ -174,7 +185,7 @@ impl crate::Instance for Instance {
             _ => {
                 return Err(crate::InstanceError::new(format!(
                     "window handle {window_handle:?} is not a Metal-compatible handle"
-                )))
+                )));
             }
         };
 
@@ -184,7 +195,7 @@ impl crate::Instance for Instance {
             Retained::from_raw(layer.into_raw().cast::<CAMetalLayer>().as_ptr()).unwrap()
         };
 
-        Ok(Surface::new(layer))
+        Ok(Surface::new(layer).with_flags(self.flags))
     }
 
     unsafe fn enumerate_adapters(
@@ -417,6 +428,8 @@ struct AdapterShared {
     presentation_timer: time::PresentationTimer,
     instance_flags: wgt::InstanceFlags,
     use_debug_printf: atomic::AtomicBool,
+    /// Compiled on first use; see [`atomic_visibility`].
+    atomic_touch: OnceCell<Option<atomic_visibility::TouchPipelines>>,
 }
 
 #[cfg(send_sync)]
@@ -448,6 +461,7 @@ impl AdapterShared {
             presentation_timer: time::PresentationTimer::new(),
             instance_flags,
             use_debug_printf: atomic::AtomicBool::new(false),
+            atomic_touch: OnceCell::new(),
         }
     }
 
@@ -661,7 +675,7 @@ struct Relay {
 pub struct QueueShared {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     // Tracks command buffers created via `CommandEncoder::begin_encoding` that
-    // have not yet been submitted or discarded. Used to proactively fail
+    // have not been committed, including skipped empty buffers. Used to proactively fail
     // before hitting Metal's `maxCommandBufferCount`.
     //
     // (In a few places we call `.commandBuffer{,WithUnretainedReferences}` directly
@@ -692,6 +706,11 @@ pub struct Surface {
     /// Whether the hosting window has been visible at some point, see `acquire_texture`.
     #[cfg(target_os = "macos")]
     has_been_visible: atomic::AtomicBool,
+    #[cfg(target_os = "macos")]
+    display_link: Mutex<Option<display_link::DisplayLink>>,
+    #[cfg(target_os = "macos")]
+    mailbox: Mutex<Option<mailbox::Mailbox>>,
+    async_windowed: bool,
 }
 
 unsafe impl Send for Surface {}
@@ -700,10 +719,17 @@ unsafe impl Sync for Surface {}
 #[derive(Debug)]
 pub struct SurfaceTexture {
     texture: Texture,
-    // Useful for UI-intensive applications that are sensitive to
-    // window resizing.
-    drawable: Retained<ProtocolObject<dyn MTLDrawable>>,
-    present_with_transaction: bool,
+    output: SurfaceOutput,
+}
+
+#[derive(Debug)]
+enum SurfaceOutput {
+    Drawable {
+        drawable: Retained<ProtocolObject<dyn MTLDrawable>>,
+        present_with_transaction: bool,
+    },
+    #[cfg(target_os = "macos")]
+    Mailbox(mailbox::Frame),
 }
 
 impl crate::DynSurfaceTexture for SurfaceTexture {}
@@ -828,8 +854,14 @@ impl crate::Queue for Queue {
                 }
             };
 
-            for cmd_buffer in command_buffers {
-                cmd_buffer.raw.commit();
+            for (index, cmd_buffer) in command_buffers.iter().enumerate() {
+                // The last buffer carries the completion signal, even when it is empty.
+                if cmd_buffer.has_commands || index + 1 == command_buffers.len() {
+                    cmd_buffer.raw.commit();
+                } else {
+                    // Skipped buffers still occupy a native allocation slot until dropped.
+                    continue;
+                }
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
                 // set, so update the counter.
@@ -852,6 +884,16 @@ impl crate::Queue for Queue {
         texture: SurfaceTexture,
         _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
+        let (drawable, present_with_transaction) = match texture.output {
+            SurfaceOutput::Drawable {
+                drawable,
+                present_with_transaction,
+            } => (drawable, present_with_transaction),
+            #[cfg(target_os = "macos")]
+            SurfaceOutput::Mailbox(frame) => {
+                return autoreleasepool(|_| frame.submit(&self.shared.raw));
+            }
+        };
         autoreleasepool(|_| {
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
@@ -859,15 +901,15 @@ impl crate::Queue for Queue {
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
-            if !texture.present_with_transaction {
-                command_buffer.presentDrawable(&texture.drawable);
+            if !present_with_transaction {
+                command_buffer.presentDrawable(&drawable);
             }
 
             command_buffer.commit();
 
-            if texture.present_with_transaction {
+            if present_with_transaction {
                 command_buffer.waitUntilScheduled();
-                texture.drawable.present();
+                drawable.present();
             }
         });
         Ok(())
@@ -1173,6 +1215,9 @@ pub struct BindGroup {
 
     argument_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     resources_to_use: HashMap<NonNull<ProtocolObject<dyn MTLResource>>, UseResourceInfo>,
+    /// Textures bound with [`wgt::StorageTextureAccess::Atomic`]; see
+    /// [`atomic_visibility`].
+    atomic_textures: Vec<NonNull<ProtocolObject<dyn MTLTexture>>>,
 }
 
 impl crate::DynBindGroup for BindGroup {}
@@ -1416,6 +1461,10 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+
+    /// Textures the current pass bound for atomics, touched when it ends; see
+    /// [`atomic_visibility`].
+    atomic_textures: Vec<NonNull<ProtocolObject<dyn MTLTexture>>>,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must
@@ -1424,6 +1473,7 @@ pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    has_commands: atomic::AtomicBool,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,
@@ -1454,6 +1504,7 @@ unsafe impl Sync for CommandEncoder {}
 
 #[derive(Debug)]
 pub struct CommandBuffer {
+    has_commands: bool,
     raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     queue_shared: Arc<QueueShared>,
     /// Keeps ICBs and their argument buffers alive for the lifetime of this

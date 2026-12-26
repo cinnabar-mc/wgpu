@@ -791,6 +791,8 @@ impl super::CommandEncoder {
         if self.deferred_multi_draws.is_empty() {
             return;
         }
+        self.has_commands
+            .store(true, wgpu_sync::atomic::Ordering::Relaxed);
         // Requests are only queued when the encoder has a context.
         let Some(context) = self.icb.clone() else {
             return;

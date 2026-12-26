@@ -40,7 +40,18 @@ impl super::Surface {
             extent: RwLock::new(wgt::Extent3d::default()),
             #[cfg(target_os = "macos")]
             has_been_visible: wgpu_sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            display_link: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            mailbox: Mutex::new(None),
+            async_windowed: false,
         }
+    }
+
+    /// Applies instance-specific presentation policy before any surface configuration.
+    pub(super) fn with_flags(mut self, flags: wgt::InstanceFlags) -> Self {
+        self.async_windowed = flags.contains(wgt::InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION);
+        self
     }
 
     pub fn from_layer(layer: &CAMetalLayer) -> Self {
@@ -216,6 +227,18 @@ struct ColorSpaces {
     itur_bt2100_hlg: &'static CFString,
 }
 
+/// Reads a dynamically resolved CoreGraphics global.
+fn lookup_color_space(
+    lib: &libloading::Library,
+    name: &core::ffi::CStr,
+) -> Result<&'static CFString, crate::SurfaceError> {
+    // The symbol is the address of the global holding the `CFString`
+    // pointer, so an extra dereference is needed to read it.
+    let sym = unsafe { lib.get::<*const &'static CFString>(name.to_bytes_with_nul()) }
+        .map_err(|_| crate::SurfaceError::Other("error resolving symbol in CoreGraphics"))?;
+    Ok(unsafe { **sym })
+}
+
 static COLOR_SPACES: Lazy<Result<ColorSpaces, crate::SurfaceError>> = Lazy::new(|| {
     // Stable Rust doesn't support weak linkage, so objc2 doesn't
     // offer it. To avoid link errors on old OS versions, resolve
@@ -224,19 +247,9 @@ static COLOR_SPACES: Lazy<Result<ColorSpaces, crate::SurfaceError>> = Lazy::new(
         libloading::Library::new("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
             .map_err(|_| crate::SurfaceError::Other("error loading CoreGraphics"))?
     };
-    fn lookup(
-        lib: &libloading::Library,
-        name: &core::ffi::CStr,
-    ) -> Result<&'static CFString, crate::SurfaceError> {
-        // The symbol is the address of the global holding the `CFString`
-        // pointer, so an extra dereference is needed to read it.
-        let sym = unsafe { lib.get::<*const &'static CFString>(name.to_bytes_with_nul()) }
-            .map_err(|_| crate::SurfaceError::Other("error resolving symbol in CoreGraphics"))?;
-        Ok(unsafe { **sym })
-    }
-    let extended_display_p3 = lookup(&lib, c"kCGColorSpaceExtendedDisplayP3")?;
-    let itur_bt2100_pq = lookup(&lib, c"kCGColorSpaceITUR_2100_PQ")?;
-    let itur_bt2100_hlg = lookup(&lib, c"kCGColorSpaceITUR_2100_HLG")?;
+    let extended_display_p3 = lookup_color_space(&lib, c"kCGColorSpaceExtendedDisplayP3")?;
+    let itur_bt2100_pq = lookup_color_space(&lib, c"kCGColorSpaceITUR_2100_PQ")?;
+    let itur_bt2100_hlg = lookup_color_space(&lib, c"kCGColorSpaceITUR_2100_HLG")?;
     Ok(ColorSpaces {
         extended_display_p3,
         itur_bt2100_pq,
@@ -253,6 +266,12 @@ impl crate::Surface for super::Surface {
         config: &crate::SurfaceConfiguration,
     ) -> Result<(), crate::SurfaceError> {
         log::debug!("build swapchain {config:?}");
+
+        // Stop callbacks and release prefetched drawables before changing any layer property.
+        #[cfg(target_os = "macos")]
+        drop(self.display_link.lock().take());
+        #[cfg(target_os = "macos")]
+        drop(self.mailbox.lock().take());
 
         let caps = &device.shared.private_texture_format_caps;
         *self.swapchain_format.write() = Some(config.format);
@@ -326,7 +345,9 @@ impl crate::Surface for super::Surface {
                 // The ITUR_2100 color space constants require macOS 11.0/iOS 14.0;
                 // `surface_capabilities` only reports BT.2100 PQ/HLG on those OS versions.
                 if !available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
-                    unreachable!("BT.2100 PQ/HLG color spaces are only reported on macOS 11.0+/iOS 14.0+/tvOS 14.0+");
+                    unreachable!(
+                        "BT.2100 PQ/HLG color spaces are only reported on macOS 11.0+/iOS 14.0+/tvOS 14.0+"
+                    );
                 }
                 Some(if config.color_space == wgt::SurfaceColorSpace::Bt2100Pq {
                     COLOR_SPACES.as_ref().map_err(|e| e.clone())?.itur_bt2100_pq
@@ -352,10 +373,55 @@ impl crate::Surface for super::Surface {
             render_layer.setDisplaySyncEnabled(display_sync);
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(main) = objc2::MainThreadMarker::new().filter(|_| {
+            self.async_windowed
+                && !display_sync
+                && super::display_link_delivery_supported()
+                && !render_layer.presentsWithTransaction()
+                && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque
+        }) {
+            if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
+                render_layer.setFramebufferOnly(false);
+                *self.mailbox.lock() = super::mailbox::Mailbox::new(
+                    render_layer.clone(),
+                    &window,
+                    device_raw,
+                    config,
+                    main,
+                );
+                if self.mailbox.lock().is_none() {
+                    render_layer.setFramebufferOnly(framebuffer_only);
+                    log::warn!(
+                        "Metal asynchronous presentation unavailable; using direct drawables"
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(main) = objc2::MainThreadMarker::new()
+            .filter(|_| display_sync && super::display_link_delivery_supported())
+        {
+            // AppKit display properties are read on main; the worker only owns Metal callbacks.
+            if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
+                *self.display_link.lock() = super::display_link::DisplayLink::new(
+                    render_layer.clone(),
+                    &window,
+                    config.maximum_frame_latency,
+                    main,
+                );
+            }
+        }
+
         Ok(())
     }
 
     unsafe fn unconfigure(&self, _device: &super::Device) {
+        #[cfg(target_os = "macos")]
+        drop(self.display_link.lock().take());
+        #[cfg(target_os = "macos")]
+        drop(self.mailbox.lock().take());
         *self.swapchain_format.write() = None;
     }
 
@@ -394,41 +460,146 @@ impl crate::Surface for super::Surface {
             }
         }
 
-        let (drawable, texture) = match autoreleasepool(|_| {
+        #[cfg(target_os = "macos")]
+        if let Some(shared) = self
+            .mailbox
+            .lock()
+            .as_ref()
+            .map(|mailbox| mailbox.shared.clone())
+        {
+            let frame = shared
+                .acquire(_timeout)
+                .ok_or(crate::SurfaceError::Timeout)?;
+            return Ok(self.acquired(
+                frame.texture().clone(),
+                super::SurfaceOutput::Mailbox(frame),
+            ));
+        }
+
+        #[cfg(target_os = "macos")]
+        let clock = self
+            .display_link
+            .lock()
+            .as_ref()
+            .map(|clock| clock.receiver.clone());
+        #[cfg(target_os = "macos")]
+        let acquired = if let Some(clock) = clock {
+            clock.take(_timeout)
+        } else {
+            autoreleasepool(|_| {
+                render_layer
+                    .nextDrawable()
+                    .map(|drawable| drawable.to_owned())
+            })
+        };
+        #[cfg(not(target_os = "macos"))]
+        let acquired = autoreleasepool(|_| {
             render_layer
                 .nextDrawable()
-                .map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
-        }) {
+                .map(|drawable| drawable.to_owned())
+        });
+
+        let drawable = match acquired {
             Some(pair) => pair,
             None => return Err(crate::SurfaceError::Timeout),
         };
-
-        let swapchain_format = self.swapchain_format.read().unwrap();
-        let extent = self.extent.read();
-        let suf_texture = super::SurfaceTexture {
-            texture: super::Texture {
-                raw: texture,
-                plane1: None,
-                format: swapchain_format,
-                raw_type: MTLTextureType::Type2D,
-                array_layers: 1,
-                mip_levels: 1,
-                copy_size: crate::CopyExtent {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                },
-                _drop_guard: None,
+        Ok(self.acquired(
+            drawable.texture().to_owned(),
+            super::SurfaceOutput::Drawable {
+                drawable: ProtocolObject::from_retained(drawable),
+                present_with_transaction: render_layer.presentsWithTransaction(),
             },
-            drawable: ProtocolObject::from_retained(drawable),
-            present_with_transaction: render_layer.presentsWithTransaction(),
-        };
-
-        Ok(crate::AcquiredSurfaceTexture {
-            texture: suf_texture,
-            suboptimal: false,
-        })
+        ))
     }
 
     unsafe fn discard_texture(&self, _texture: super::SurfaceTexture) {}
+}
+
+impl super::Surface {
+    /// Wraps a direct drawable or a pooled image with the configured surface's exact format.
+    fn acquired(
+        &self,
+        raw: Retained<ProtocolObject<dyn objc2_metal::MTLTexture>>,
+        output: super::SurfaceOutput,
+    ) -> crate::AcquiredSurfaceTexture<super::Api> {
+        let extent = self.extent.read();
+        crate::AcquiredSurfaceTexture {
+            texture: super::SurfaceTexture {
+                texture: super::Texture {
+                    raw,
+                    plane1: None,
+                    format: self.swapchain_format.read().unwrap(),
+                    raw_type: MTLTextureType::Type2D,
+                    array_layers: 1,
+                    mip_levels: 1,
+                    copy_size: crate::CopyExtent {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    },
+                    _drop_guard: None,
+                },
+                output,
+            },
+            suboptimal: false,
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod color_space_tests {
+    use super::*;
+    use objc2_core_foundation::{CFGetTypeID, ConcreteType};
+
+    /// Dynamic lookups must return the CFString object stored in each global.
+    #[test]
+    fn resolved_color_spaces_are_valid_strings() {
+        if !available!(macos = 11.0) {
+            eprintln!("missing fixture: HDR color-space globals require macOS 11");
+            return;
+        }
+        let spaces = COLOR_SPACES.as_ref().unwrap();
+        let lib = unsafe {
+            libloading::Library::new(
+                "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            )
+        }
+        .unwrap();
+        for (name, symbol) in [
+            (
+                spaces.extended_display_p3,
+                c"kCGColorSpaceExtendedDisplayP3",
+            ),
+            (spaces.itur_bt2100_pq, c"kCGColorSpaceITUR_2100_PQ"),
+            (spaces.itur_bt2100_hlg, c"kCGColorSpaceITUR_2100_HLG"),
+        ] {
+            let native = unsafe {
+                let global = lib
+                    .get::<*const *const CFString>(symbol.to_bytes_with_nul())
+                    .unwrap();
+                (*global).read()
+            };
+            // Check the address before passing the object to CoreFoundation.
+            assert!(core::ptr::eq(name, native));
+            assert_eq!(CFGetTypeID(Some(name.as_ref())), CFString::type_id());
+            assert!(CGColorSpace::with_name(Some(name)).is_some());
+        }
+    }
+
+    /// An unavailable global must remain a recoverable surface error.
+    #[test]
+    fn missing_color_space_is_recoverable() {
+        let lib = unsafe {
+            libloading::Library::new(
+                "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            )
+        }
+        .unwrap();
+        assert!(matches!(
+            lookup_color_space(&lib, c"wgpuMissingColorSpaceForTest"),
+            Err(crate::SurfaceError::Other(
+                "error resolving symbol in CoreGraphics"
+            ))
+        ));
+    }
 }
