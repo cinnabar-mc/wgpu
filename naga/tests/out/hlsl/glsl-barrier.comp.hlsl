@@ -61,8 +61,10 @@ void main_1()
 [numthreads(64, 1, 1)]
 void main(uint gl_LocalInvocationIndex : SV_GroupIndex, uint3 gl_WorkGroupID : SV_GroupID)
 {
-    if (gl_LocalInvocationIndex == 0) {
-        values = (float[64])0;
+    [loop]
+    for (uint zero_flat_index = gl_LocalInvocationIndex; zero_flat_index < 64u; zero_flat_index += 64u) {
+        uint zero_index = zero_flat_index;
+        values[zero_index] = (float)0;
     }
     GroupMemoryBarrierWithGroupSync();
     gl_LocalInvocationIndex_1 = gl_LocalInvocationIndex;

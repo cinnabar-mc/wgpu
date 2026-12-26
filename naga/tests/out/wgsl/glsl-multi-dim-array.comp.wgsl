@@ -4,7 +4,7 @@ struct Output {
 }
 
 var<workgroup> shared_values: array<array<vec3<f32>, 9>, 4>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<storage, read_write> global: Output;
 
 fn sum(values: array<vec3<f32>, 9>) -> vec3<f32> {
@@ -50,7 +50,7 @@ fn main_1() {
     return;
 }
 
-@compute @workgroup_size(1, 1, 1) 
+@compute @workgroup_size(1, 1, 1)
 fn main() {
     main_1();
     return;

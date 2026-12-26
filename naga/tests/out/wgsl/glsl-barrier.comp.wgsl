@@ -3,7 +3,7 @@ struct Output {
 }
 
 var<workgroup> values: array<f32, 64>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<storage, read_write> global: Output;
 var<private> gl_LocalInvocationIndex_1: u32;
 var<private> gl_WorkGroupID_1: vec3<u32>;
@@ -57,7 +57,7 @@ fn main_1() {
     }
 }
 
-@compute @workgroup_size(64, 1, 1) 
+@compute @workgroup_size(64, 1, 1)
 fn main(@builtin(local_invocation_index) gl_LocalInvocationIndex: u32, @builtin(workgroup_id) gl_WorkGroupID: vec3<u32>) {
     gl_LocalInvocationIndex_1 = gl_LocalInvocationIndex;
     gl_WorkGroupID_1 = gl_WorkGroupID;

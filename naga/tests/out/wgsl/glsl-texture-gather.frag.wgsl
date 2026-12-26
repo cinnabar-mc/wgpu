@@ -4,21 +4,21 @@ struct FragmentOutput {
 
 const COMPONENT: i32 = 2i;
 
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var tex2d: texture_2d<f32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var tex2dArray: texture_2d_array<f32>;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var texCube: texture_cube<f32>;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var utex2d: texture_2d<u32>;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var depth2d: texture_depth_2d;
-@group(0) @binding(5) 
+@group(0) @binding(5)
 var depth2dArray: texture_depth_2d_array;
-@group(0) @binding(6) 
+@group(0) @binding(6)
 var samp: sampler;
-@group(0) @binding(7) 
+@group(0) @binding(7)
 var sampShadow: sampler_comparison;
 var<private> uv_1: vec2<f32>;
 var<private> offset_1: vec2<i32>;
@@ -114,7 +114,7 @@ fn main_1() {
     return;
 }
 
-@fragment 
+@fragment
 fn main(@location(0) uv: vec2<f32>, @location(1) @interpolate(flat) offset: vec2<i32>) -> FragmentOutput {
     uv_1 = uv;
     offset_1 = offset;

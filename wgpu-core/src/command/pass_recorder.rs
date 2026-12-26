@@ -228,17 +228,18 @@ impl PassRecorder {
         self.commands.is_empty()
     }
 
-    /// Multi-draws may queue work that must execute before the recorded pass.
-    pub(crate) fn has_multi_draws(&self) -> bool {
-        self.commands.iter().any(|command| match command {
-            Command::DrawIndirect(draw)
-            | Command::DrawIndexedIndirect(draw)
-            | Command::DrawMeshTasksIndirect(draw) => draw.draw_count > 1,
-            Command::DrawIndirectCount(_)
-            | Command::DrawIndexedIndirectCount(_)
-            | Command::DrawMeshTasksIndirectCount(_) => true,
-            _ => false,
-        })
+    /// Only Metal's fixed-count indirect draws can queue ICB generation during replay.
+    pub(crate) fn needs_icb_setup(&self, backend: wgt::Backend) -> bool {
+        backend == wgt::Backend::Metal
+            && self.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    Command::DrawIndirect(draw)
+                        | Command::DrawIndexedIndirect(draw)
+                        | Command::DrawMeshTasksIndirect(draw)
+                        if draw.draw_count >= hal::METAL_ICB_MIN_DRAW_COUNT
+                )
+            })
     }
 
     fn push_words(&mut self, words: &[u32]) -> Range<usize> {
@@ -960,5 +961,40 @@ impl hal::DynCommandEncoder for PassRecorder {
         _dependencies: &[&dyn hal::DynAccelerationStructure],
     ) {
         not_recorded("set_acceleration_structure_dependencies")
+    }
+}
+
+#[test]
+fn only_large_metal_multi_draws_need_icb_setup() {
+    #[derive(Debug)]
+    struct Buffer;
+    impl hal::DynResource for Buffer {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    impl DynBuffer for Buffer {}
+
+    let draw = |draw_count| IndirectDraw {
+        buffer: &Buffer,
+        offset: 0,
+        draw_count,
+    };
+    let threshold = hal::METAL_ICB_MIN_DRAW_COUNT;
+    for command in [
+        Command::DrawIndirect,
+        Command::DrawIndexedIndirect,
+        Command::DrawMeshTasksIndirect,
+    ] {
+        let mut recorder = PassRecorder::default();
+        recorder.commands.push(command(draw(threshold - 1)));
+        assert!(!recorder.needs_icb_setup(wgt::Backend::Metal));
+        recorder.commands.push(command(draw(threshold)));
+        assert!(recorder.needs_icb_setup(wgt::Backend::Metal));
+        assert!(!recorder.needs_icb_setup(wgt::Backend::Vulkan));
+        assert!(!recorder.needs_icb_setup(wgt::Backend::Dx12));
     }
 }

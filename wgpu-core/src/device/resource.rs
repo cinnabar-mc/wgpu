@@ -364,6 +364,7 @@ const _: () = {
             instance_flags,
             deferred_destroy,
             deferred_buffer_map_pending_closures,
+            staging_buffers,
             usage_scopes,
             indirect_validation,
             timestamp_normalizer,
@@ -397,6 +398,7 @@ const _: () = {
         _check_bound(instance_flags);
         _check_bound(deferred_destroy);
         _check_bound(deferred_buffer_map_pending_closures);
+        _check_bound(staging_buffers);
         _check_bound(usage_scopes);
         _check_bound(indirect_validation);
         _check_bound(timestamp_normalizer);

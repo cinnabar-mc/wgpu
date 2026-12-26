@@ -25,7 +25,7 @@ fn main_1() {
     return;
 }
 
-@fragment 
+@fragment
 fn main(@location(0) v_depth: f32) -> FragmentOutput {
     v_depth_1 = v_depth;
     main_1();

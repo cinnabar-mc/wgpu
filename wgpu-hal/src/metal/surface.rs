@@ -11,6 +11,8 @@ use objc2_core_graphics::CGColorSpace;
 use objc2_foundation::NSObjectProtocol;
 use objc2_metal::MTLTextureType;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+#[cfg(target_os = "macos")]
+use wgpu_sync::atomic;
 use wgpu_sync::{Lazy, Mutex, RwLock};
 
 use super::OsFeatures;
@@ -39,18 +41,27 @@ impl super::Surface {
             swapchain_format: RwLock::new(None),
             extent: RwLock::new(wgt::Extent3d::default()),
             #[cfg(target_os = "macos")]
-            has_been_visible: wgpu_sync::atomic::AtomicBool::new(false),
+            has_been_visible: atomic::AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             display_link: Mutex::new(None),
             #[cfg(target_os = "macos")]
             mailbox: Mutex::new(None),
+            #[cfg(target_os = "macos")]
             async_windowed: false,
         }
     }
 
     /// Applies instance-specific presentation policy before any surface configuration.
-    pub(super) fn with_flags(mut self, flags: wgt::InstanceFlags) -> Self {
-        self.async_windowed = flags.contains(wgt::InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION);
+    pub(super) fn with_flags(self, _flags: wgt::InstanceFlags) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                async_windowed: _flags
+                    .contains(wgt::InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION),
+                ..self
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         self
     }
 
@@ -445,7 +456,6 @@ impl crate::Surface for super::Surface {
             // before the window is shown, or right after, while AppKit hasn't updated the
             // occlusion state yet.
             use objc2::rc::Retained;
-            use wgpu_sync::atomic;
 
             // The CAMetalLayer is typically a sublayer; find the hosting window
             // and skip acquisition while it is occluded.
@@ -481,6 +491,8 @@ impl crate::Surface for super::Surface {
             .display_link
             .lock()
             .as_ref()
+            // The display link can stay silent until the window first appears.
+            .filter(|_| self.has_been_visible.load(atomic::Ordering::Relaxed))
             .map(|clock| clock.receiver.clone());
         #[cfg(target_os = "macos")]
         let acquired = if let Some(clock) = clock {

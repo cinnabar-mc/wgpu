@@ -1,5 +1,7 @@
 //! Tests of the sampler types that the GLSL backend declares for depth textures.
 
+#![cfg(all(feature = "wgsl-in", glsl_out))]
+
 use alloc::collections::BTreeSet;
 
 use naga::{

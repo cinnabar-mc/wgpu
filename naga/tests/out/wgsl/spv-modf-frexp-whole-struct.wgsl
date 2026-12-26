@@ -1,3 +1,5 @@
+enable wgpu_f64;
+
 struct Modf32_ {
     member: f32,
     member_1: f32,
@@ -35,7 +37,7 @@ fn function_() {
     return;
 }
 
-@compute @workgroup_size(1, 1, 1) 
+@compute @workgroup_size(1, 1, 1)
 fn main() {
     function_();
 }

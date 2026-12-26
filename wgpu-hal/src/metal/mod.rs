@@ -710,6 +710,7 @@ pub struct Surface {
     display_link: Mutex<Option<display_link::DisplayLink>>,
     #[cfg(target_os = "macos")]
     mailbox: Mutex<Option<mailbox::Mailbox>>,
+    #[cfg(target_os = "macos")]
     async_windowed: bool,
 }
 

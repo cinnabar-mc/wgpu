@@ -22,16 +22,7 @@ use objc2_metal::{
     MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 
-/// Minimum `draw_count` for which lowering a fixed-count multi-draw to an
-/// indirect command buffer pays off.
-///
-/// Measured with a paced frame loop (three frames in flight, ICBs from the
-/// pool) on A10X, A12, A14, A18 Pro and M4 Max: below this the per-draw
-/// indirect loop is cheaper on both the CPU and the GPU on every one of them,
-/// and from here the ICB path's CPU cost stays flat while the loop's grows
-/// with every draw. The CPU crossover sits between 256 and 1024 draws
-/// depending on the device.
-const ICB_MIN_DRAW_COUNT: u32 = 512;
+use crate::METAL_ICB_MIN_DRAW_COUNT;
 
 /// `maxVertexBufferBindCount` for ICB descriptors that inherit the encoder's
 /// buffers.
@@ -441,7 +432,7 @@ impl IcbContext {
             }
         }
         log::debug!(
-            "Metal will run multi-draws of {ICB_MIN_DRAW_COUNT} or more draws through \
+            "Metal will run multi-draws of {METAL_ICB_MIN_DRAW_COUNT} or more draws through \
              indirect command buffers (mesh tasks: {})",
             pipelines.mesh.is_some(),
         );
@@ -630,7 +621,9 @@ impl super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) -> bool {
-        if draw_count < ICB_MIN_DRAW_COUNT {
+        // With three frames in flight and pooled ICBs, the CPU crossover
+        // on A10X, A12, A14, A18 Pro and M4 Max was between 256 and 1024 draws.
+        if draw_count < METAL_ICB_MIN_DRAW_COUNT {
             return false;
         }
         // Both are fixed when the device and the pipeline are created; see

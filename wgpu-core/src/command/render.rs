@@ -2685,9 +2685,9 @@ pub(super) fn encode_render_pass(
 
     let tracker = &mut parent_state.tracker;
     let encoder = &mut parent_state.raw_encoder;
-    let multi_draw = recorder.has_multi_draws();
-    if multi_draw {
-        // Metal queues ICB generation during replay. Insert its setup before this pass.
+    // Metal's ICB setup must run before its consuming pass. Keep other passes' barriers inline.
+    let needs_icb_setup = recorder.needs_icb_setup(device.backend());
+    if needs_icb_setup {
         encoder.close_if_open().map_pass_err(pass_scope)?;
         let pass = encoder.open_if_closed().map_pass_err(pass_scope)?;
         // SAFETY: The trackers and snatch guard retain every recorded resource.
@@ -2726,7 +2726,7 @@ pub(super) fn encode_render_pass(
             .map_pass_err(pass_scope)?;
     }
 
-    if multi_draw {
+    if needs_icb_setup {
         // SAFETY: This buffer runs after validation and before the multi-draw pass.
         unsafe { raw.encode_deferred_multi_draws() };
         encoder.close_and_swap().map_pass_err(pass_scope)?;

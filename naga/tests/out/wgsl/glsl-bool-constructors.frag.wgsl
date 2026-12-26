@@ -44,7 +44,7 @@ fn main_1() {
     return;
 }
 
-@fragment 
+@fragment
 fn main(@location(0) @interpolate(flat) x: i32) -> FragmentOutput {
     x_1 = x;
     main_1();

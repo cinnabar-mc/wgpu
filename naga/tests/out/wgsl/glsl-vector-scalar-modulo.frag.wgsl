@@ -32,7 +32,7 @@ fn main_1() {
     return;
 }
 
-@fragment 
+@fragment
 fn main(@location(0) @interpolate(flat) v: vec2<i32>, @location(1) @interpolate(flat) u: u32) -> FragmentOutput {
     v_1 = v;
     u_1 = u;

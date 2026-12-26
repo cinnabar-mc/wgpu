@@ -10,7 +10,7 @@ uint spvUDot_uint_uint_uint(uint arg0, uint arg1, spirv_literal uint packedForma
 
 vec2 _8()
 {
-    vec2 _15 = fma(vec2(2.0), vec2(0.5), vec2(0.5));
+    precise vec2 _15 = fma(vec2(2.0), vec2(0.5), vec2(0.5));
     return _15;
 }
 

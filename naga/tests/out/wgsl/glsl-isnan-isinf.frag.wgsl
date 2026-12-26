@@ -27,7 +27,7 @@ fn main_1() {
     return;
 }
 
-@fragment 
+@fragment
 fn main(@location(0) v: vec4<f32>) -> FragmentOutput {
     v_1 = v;
     main_1();

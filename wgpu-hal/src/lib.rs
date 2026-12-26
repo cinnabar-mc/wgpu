@@ -324,6 +324,9 @@ pub const MAX_BIND_GROUPS: usize = 8;
 pub const MAX_VERTEX_BUFFERS: usize = 16;
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
 pub const MAX_MIP_LEVELS: u32 = 16;
+/// Minimum fixed draw count for Metal's
+/// [indirect command buffers](CommandEncoder::encode_deferred_multi_draws).
+pub const METAL_ICB_MIN_DRAW_COUNT: u32 = 512;
 /// Size of a single occlusion/timestamp query, when copied into a buffer, in bytes.
 /// cbindgen:ignore
 pub const QUERY_SIZE: wgt::BufferAddress = 8;
@@ -1870,21 +1873,16 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
     /// Record any deferred setup work for indirect multi-draws of the most
     /// recently ended render pass into the current command buffer.
     ///
-    /// Some backends lower [`draw_indirect`]-family calls with `draw_count > 1`
-    /// to GPU-generated command lists (e.g. Metal indirect command buffers).
-    /// The generation work must execute *before* the render pass that consumes
-    /// it, but the pass contents are only known once the pass has been
-    /// recorded, so such backends queue the generation work at draw-record time
-    /// and encode it when this method is called.
-    ///
-    /// The default implementation does nothing; backends that don't defer any
-    /// multi-draw work don't need to override it.
+    /// Metal can lower fixed-count [`draw_indirect`]-family calls with at least
+    /// [`METAL_ICB_MIN_DRAW_COUNT`] draws to GPU-generated indirect command buffers.
+    /// Metal queues this work while recording the draws, but must execute it
+    /// before the render pass. Other backends have no deferred work.
     ///
     /// # Safety
     ///
     /// - Must be called outside of a render, compute, or ray-tracing pass.
-    /// - Between the [`end_render_pass`] for a pass that recorded indirect
-    ///   multi-draws and the submission of that pass's command buffer, this
+    /// - Between the [`end_render_pass`] for a pass that can defer work as
+    ///   described above and the submission of that pass's command buffer, this
     ///   method must be called on this [`CommandEncoder`], while recording a
     ///   command buffer that the queue will execute *before* the pass's
     ///   command buffer. One call covers every pass ended since the previous

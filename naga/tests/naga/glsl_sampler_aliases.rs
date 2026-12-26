@@ -1,5 +1,7 @@
 //! Tests of textures that the GLSL backend combines with more than one sampler.
 
+#![cfg(all(feature = "wgsl-in", glsl_out))]
+
 use naga::{
     back::glsl,
     proc::BoundsCheckPolicies,

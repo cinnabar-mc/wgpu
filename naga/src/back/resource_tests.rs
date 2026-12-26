@@ -1,6 +1,11 @@
 //! Writer coverage for validated resource arguments and their access qualifiers.
 
-use alloc::{format, string::String};
+#![cfg(any(msl_out, glsl_out, hlsl_out, spv_out, wgsl_out))]
+
+#[cfg(any(msl_out, glsl_out))]
+use alloc::format;
+#[cfg(any(glsl_out, hlsl_out))]
+use alloc::string::String;
 
 #[test]
 fn resource_parameters_emit_with_native_access() {

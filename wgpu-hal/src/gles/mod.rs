@@ -7,10 +7,10 @@ Linux and Android via EGL, and Windows via WGL by default or ANGLE/EGL with
 
 ## Texture views
 
-Desktop GL 4.3 gives each linear/sRGB reinterpretation its own texture view
-covering only the view's subresources. Other views share the original texture
-name and keep its subresource coordinates, so their sampled layer subsets remain
-unsupported.
+Native texture views handle linear/sRGB reinterpretation. With immutable,
+single-sampled storage, they also let sampled and storage bindings change the
+texture target or select a subset of layers. Other views share the original
+texture name and subresource coordinates.
 
 ## Binding model
 

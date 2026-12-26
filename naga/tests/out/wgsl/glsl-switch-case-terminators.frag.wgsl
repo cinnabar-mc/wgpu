@@ -70,7 +70,7 @@ fn main_1() {
     }
 }
 
-@fragment 
+@fragment
 fn main(@location(0) @interpolate(flat) sel: i32) -> FragmentOutput {
     sel_1 = sel;
     main_1();

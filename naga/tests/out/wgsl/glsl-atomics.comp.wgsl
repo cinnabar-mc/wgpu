@@ -3,9 +3,9 @@ struct Counts {
     hist: array<atomic<u32>>,
 }
 
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<storage, read_write> global: Counts;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var marks: texture_storage_2d<r32uint,atomic>;
 var<workgroup> lightCount: atomic<i32>;
 var<workgroup> lightHashMap: array<atomic<u32>, 128>;
@@ -66,7 +66,7 @@ fn main_1() {
     }
 }
 
-@compute @workgroup_size(64, 1, 1) 
+@compute @workgroup_size(64, 1, 1)
 fn main(@builtin(local_invocation_index) gl_LocalInvocationIndex: u32) {
     gl_LocalInvocationIndex_1 = gl_LocalInvocationIndex;
     main_1();
