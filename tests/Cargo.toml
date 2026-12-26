@@ -84,6 +84,7 @@ serde_json.workspace = true
 winit.workspace = true
 approx.workspace = true
 glam.workspace = true
+glow.workspace = true
 half = { workspace = true, features = ["bytemuck", "std"] }
 itertools.workspace = true
 image.workspace = true

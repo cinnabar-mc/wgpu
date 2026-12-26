@@ -4999,6 +4999,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "ordered-float",
+ "parking_lot",
  "profiling",
  "range-alloc",
  "raw-window-handle",
@@ -5052,6 +5053,7 @@ dependencies = [
  "cfg-if",
  "lock_api",
  "once_cell",
+ "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
 ]
@@ -5072,6 +5074,7 @@ dependencies = [
  "exhaust",
  "futures-lite",
  "glam",
+ "glow",
  "half",
  "image",
  "itertools 0.15.0",

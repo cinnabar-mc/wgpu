@@ -36,7 +36,7 @@ fn get_2d_target(target: u32, array_layer: u32) -> u32 {
     ];
 
     match target {
-        glow::TEXTURE_2D => target,
+        glow::TEXTURE_2D | glow::TEXTURE_2D_MULTISAMPLE => target,
         glow::TEXTURE_CUBE_MAP => CUBEMAP_FACES[array_layer as usize],
         _ => unreachable!(),
     }
@@ -1500,6 +1500,9 @@ impl super::Queue {
                     unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
                 }
             }
+            C::SetTextureCount(ref location, count) => unsafe {
+                gl.uniform_1_u32(Some(location), count);
+            },
             C::SetProgram(program) => {
                 unsafe { gl.use_program(Some(program)) };
             }
@@ -1617,6 +1620,10 @@ impl super::Queue {
             C::BindSampler(texture_index, sampler) => {
                 unsafe { gl.bind_sampler(texture_index, sampler) };
             }
+            C::BindTextureAlias(slot, target, raw) => unsafe {
+                gl.active_texture(glow::TEXTURE0 + slot);
+                gl.bind_texture(target, Some(raw));
+            },
             C::BindTexture {
                 slot,
                 texture,

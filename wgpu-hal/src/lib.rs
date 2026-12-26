@@ -2132,6 +2132,9 @@ bitflags!(
         const COPY_SRC = 1 << 15;
         /// Format can be copied to.
         const COPY_DST = 1 << 16;
+
+        /// This format cannot change color encoding through a view even with VIEW_FORMATS.
+        const NO_SRGB_VIEW = 1 << 17;
     }
 );
 

@@ -7,9 +7,10 @@ Linux and Android via EGL, and Windows via WGL by default or ANGLE/EGL with
 
 ## Texture views
 
-GLES3 doesn't really have separate texture view objects. We have to remember the
-original texture and the sub-range into it. Problem is, however, that there is
-no way to expose a subset of array layers or mip levels of a sampled texture.
+Desktop GL 4.3 gives each linear/sRGB reinterpretation its own texture view
+covering only the view's subresources. Other views share the original texture
+name and keep its subresource coordinates, so their sampled layer subsets remain
+unsupported.
 
 ## Binding model
 
@@ -20,10 +21,9 @@ Each sampled texture is exposed to the shader as a combined texture-sampler bind
 When building the pipeline layout, we linearize binding entries based on the groups
 (uniform/storage buffers, uniform/storage textures), and record the mapping into
 `BindGroupLayoutInfo`.
-When a pipeline gets created, and we track all the texture-sampler associations
-from the static use in the shader.
-We only support at most one sampler used with each texture so far. The linear index
-of this sampler is stored per texture slot in `SamplerBindMap` array.
+The first sampler used with each texture is stored in `SamplerBindMap`.
+Additional global texture-sampler pairs use units above the logical texture
+slots. Each of those units shares the texture and binds its own sampler.
 
 The texture-sampler pairs get potentially invalidated in 2 places:
   - when a new pipeline is set, we update the linear indices of associated samplers
@@ -108,6 +108,8 @@ pub use self::web::{AdapterContext, Instance, Surface};
 
 #[cfg(all(windows, not(webgl), not(windows_angle)))]
 mod wgl;
+#[cfg(any(all(windows, not(webgl), not(windows_angle)), all(test, native)))]
+mod wgl_lock;
 #[cfg(all(windows, not(webgl), not(windows_angle)))]
 pub use self::wgl::{AdapterContext, AdapterContextLock, Instance, Surface};
 
@@ -290,7 +292,12 @@ pub struct TextureFormatDesc {
     pub data_type: u32,
 }
 
+#[cfg(native)]
+type GlTextureView = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
+
 struct AdapterShared {
+    #[cfg(native)]
+    texture_view: Option<GlTextureView>,
     context: AdapterContext,
     private_caps: PrivateCapabilities,
     features: wgt::Features,
@@ -311,6 +318,8 @@ struct AdapterShared {
 impl fmt::Debug for AdapterShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            #[cfg(native)]
+                texture_view: _,
             context: _, // may or may not implement Debug depending on platform
             private_caps,
             features,
@@ -473,6 +482,7 @@ impl TextureInner {
 #[derive(Debug)]
 pub struct Texture {
     pub inner: TextureInner,
+    pub sample_count: u32,
     pub mip_level_count: u32,
     pub array_layer_count: u32,
     pub format: wgt::TextureFormat,
@@ -505,6 +515,7 @@ impl Texture {
         Self {
             inner: TextureInner::DefaultRenderbuffer,
             drop_guard: None,
+            sample_count: 1,
             mip_level_count: 1,
             array_layer_count: 1,
             format,
@@ -523,10 +534,21 @@ impl Texture {
 
     /// Returns the GL texture bind target for a texture descriptor.
     fn get_info_from_desc(desc: &TextureDescriptor) -> u32 {
-        Self::target_for_view_dimension(
+        if desc.sample_count > 1 {
+            return glow::TEXTURE_2D_MULTISAMPLE;
+        }
+        // Native texture views can reinterpret array storage as cubes or individual layers.
+        let dimension =
             desc.texture_binding_view_dimension
-                .expect("GLES requires a texture binding view dimension"),
-        )
+                .unwrap_or_else(|| match desc.dimension {
+                    wgt::TextureDimension::D1 => wgt::TextureViewDimension::D1,
+                    wgt::TextureDimension::D2 if desc.array_layer_count() > 1 => {
+                        wgt::TextureViewDimension::D2Array
+                    }
+                    wgt::TextureDimension::D2 => wgt::TextureViewDimension::D2,
+                    wgt::TextureDimension::D3 => wgt::TextureViewDimension::D3,
+                });
+        Self::target_for_view_dimension(dimension)
     }
 
     /// GL bind target corresponding to a view dimension.
@@ -546,6 +568,8 @@ impl Texture {
 
 #[derive(Clone, Debug)]
 pub struct TextureView {
+    sample_count: u32,
+    owns_texture: bool,
     inner: TextureInner,
     aspects: crate::FormatAspects,
     mip_levels: Range<u32>,
@@ -618,6 +642,7 @@ enum RawBinding {
         target: BindTarget,
         aspects: crate::FormatAspects,
         mip_levels: Range<u32>,
+        query_count: u32,
         //TODO: array layers
     },
     Image(ImageBinding),
@@ -705,6 +730,8 @@ type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 struct PipelineInner {
     program: glow::Program,
     sampler_map: SamplerBindMap,
+    sampler_aliases: Vec<(u8, u8)>,
+    texture_queries: Vec<(u8, glow::UniformLocation)>,
     first_instance_location: Option<glow::UniformLocation>,
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
     clip_distance_count: u32,
@@ -1024,6 +1051,7 @@ enum Command {
         buffer_desc: VertexBufferDesc,
     },
     SetProgram(glow::Program),
+    SetTextureCount(glow::UniformLocation, u32),
     SetPrimitive(PrimitiveState),
     SetBlendConstant([f32; 4]),
     SetColorTarget {
@@ -1038,6 +1066,7 @@ enum Command {
         size: i32,
     },
     BindSampler(u32, Option<glow::Sampler>),
+    BindTextureAlias(u32, BindTarget, glow::Texture),
     BindTexture {
         slot: u32,
         texture: glow::Texture,

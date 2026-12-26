@@ -383,10 +383,34 @@ impl super::Adapter {
         let supports_cube_array = supported((3, 2), (4, 0))
             || (supported((3, 1), (4, 0)) && extensions.contains("GL_EXT_texture_cube_map_array"));
 
+        #[cfg(native)]
+        let texture_view = load_texture_view(
+            full_ver,
+            es_ver,
+            |extension| extensions.contains(extension),
+            |name| {
+                #[cfg(all(windows, not(windows_angle)))]
+                let ptr = super::wgl::load_gl_func(name, None);
+                #[cfg(any(not(windows), windows_angle))]
+                let ptr =
+                    context.egl_instance()?.get_proc_address(name)? as *const core::ffi::c_void;
+                // SAFETY: Core, OES and EXT texture views share the same ABI.
+                (!matches!(ptr as usize, 0..=3 | usize::MAX)).then(|| unsafe {
+                    core::mem::transmute::<*const core::ffi::c_void, super::GlTextureView>(ptr)
+                })
+            },
+        );
+
         let mut downlevel_flags = wgt::DownlevelFlags::empty()
             | wgt::DownlevelFlags::COMPARISON_SAMPLERS
             | wgt::DownlevelFlags::MSL2_1
             | wgt::DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES;
+        #[cfg(native)]
+        downlevel_flags.set(
+            wgt::DownlevelFlags::VIEW_FORMATS
+                | wgt::DownlevelFlags::ARBITRARY_BINDING_VIEW_DIMENSIONS,
+            texture_view.is_some(),
+        );
         downlevel_flags.set(
             wgt::DownlevelFlags::CUBE_ARRAY_TEXTURES,
             supports_cube_array,
@@ -992,6 +1016,8 @@ impl super::Adapter {
             adapter: super::Adapter {
                 shared: Arc::new(super::AdapterShared {
                     context,
+                    #[cfg(native)]
+                    texture_view,
                     private_caps,
                     workarounds,
                     features,
@@ -1231,8 +1257,10 @@ impl crate::Adapter for super::Adapter {
         };
 
         let bcn_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_BC, filterable);
-        let etc2_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ETC2, filterable);
-        let astc_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ASTC, filterable);
+        let mut mobile_compression = filterable;
+        mobile_compression.set(Tfc::NO_SRGB_VIEW, !self.shared.es);
+        let etc2_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ETC2, mobile_compression);
+        let astc_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ASTC, mobile_compression);
         let astc_hdr_features = feature_fn(wgt::Features::TEXTURE_COMPRESSION_ASTC_HDR, filterable);
 
         let private_caps_fn = |f, caps| {
@@ -1482,9 +1510,58 @@ unsafe impl Sync for super::Adapter {}
 #[cfg(send_sync)]
 unsafe impl Send for super::Adapter {}
 
+#[cfg(native)]
+fn load_texture_view<T>(
+    desktop: Option<(u8, u8)>,
+    es: Option<(u8, u8)>,
+    supports: impl Fn(&str) -> bool,
+    load: impl Fn(&'static str) -> Option<T>,
+) -> Option<T> {
+    if desktop >= Some((4, 3)) {
+        return load("glTextureView");
+    }
+    if es < Some((3, 2)) {
+        return None;
+    }
+    [
+        ("GL_OES_texture_view", "glTextureViewOES"),
+        ("GL_EXT_texture_view", "glTextureViewEXT"),
+    ]
+    .into_iter()
+    .filter(|(extension, _)| supports(extension))
+    .find_map(|(_, name)| load(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::Adapter;
+
+    #[cfg(native)]
+    #[test]
+    fn texture_view_entry_points_match_the_current_context() {
+        let lookup = |desktop, es, extension: &str| {
+            super::load_texture_view(desktop, es, |name| name == extension, Some)
+        };
+        assert_eq!(lookup(Some((4, 3)), None, ""), Some("glTextureView"));
+        assert_eq!(lookup(Some((4, 2)), None, ""), None);
+        assert_eq!(lookup(None, Some((3, 2)), ""), None);
+        assert_eq!(lookup(None, Some((3, 1)), "GL_OES_texture_view"), None);
+        for (extension, entry) in [
+            ("GL_OES_texture_view", "glTextureViewOES"),
+            ("GL_EXT_texture_view", "glTextureViewEXT"),
+        ] {
+            assert_eq!(lookup(None, Some((3, 2)), extension), Some(entry));
+        }
+        assert_eq!(
+            super::load_texture_view(
+                None,
+                Some((3, 2)),
+                |_| true,
+                |name| (name == "glTextureViewEXT").then_some(1)
+            ),
+            Some(1)
+        );
+    }
 
     #[test]
     fn test_version_parse() {

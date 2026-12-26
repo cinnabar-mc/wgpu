@@ -2323,6 +2323,20 @@ impl Texture {
                     view: resolved_format,
                 });
             }
+            if resolved_format != self.desc.format
+                && unsafe {
+                    device
+                        .adapter
+                        .raw
+                        .adapter
+                        .texture_format_capabilities(self.desc.format)
+                }
+                .contains(hal::TextureFormatCapabilities::NO_SRGB_VIEW)
+            {
+                return Err(CreateTextureViewError::UnsupportedViewFormats(
+                    self.desc.format,
+                ));
+            }
         } else {
             let aspect_format = self.desc.format.aspect_specific_format(desc.range.aspect);
             match aspect_format {
@@ -3126,6 +3140,8 @@ pub enum CreateTextureViewError {
         texture: wgt::TextureFormat,
         view: wgt::TextureFormat,
     },
+    #[error("Texture format {0:?} does not support alternate view formats on this adapter")]
+    UnsupportedViewFormats(wgt::TextureFormat),
     #[error(
         "The texture view (`{view:?}`) from transient texture (`{texture:?}`) must have the same usage"
     )]
@@ -3179,6 +3195,7 @@ impl WebGpuError for CreateTextureViewError {
             | Self::InvalidArrayLayerCount { .. }
             | Self::InvalidAspect { .. }
             | Self::FormatReinterpretation { .. }
+            | Self::UnsupportedViewFormats(_)
             | Self::DestroyedResource(_)
             | Self::TextureViewFormatNotRenderable(_)
             | Self::TextureViewFormatNotStorage(_)

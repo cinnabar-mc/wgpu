@@ -1536,6 +1536,7 @@ impl crate::Surface for Surface {
                 raw: sc.renderbuffer,
             },
             drop_guard: None,
+            sample_count: 1,
             array_layer_count: 1,
             mip_level_count: 1,
             format: sc.format,
