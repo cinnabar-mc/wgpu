@@ -52,7 +52,7 @@ pub(crate) fn supports_allow_tearing(factory: &DxgiFactory) -> bool {
             log::warn!("Unable to check for tearing support: {err}");
             false
         }
-        Ok(()) => true,
+        Ok(()) => allow_tearing.as_bool(),
     }
 }
 
