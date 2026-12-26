@@ -107,6 +107,7 @@ macro_rules! define_lock_ranks {
 define_lock_ranks! {
     // Non-leaf ranks, in topological order.
     rank INSTANCE_DEVICES "InstanceDevices" followed by {
+        STAGING_BUFFER_POOL,
         DEVICE_SNATCHABLE_LOCK,
         DEVICE_COMMAND_INDICES,
         QUEUE_PENDING_WRITES,
@@ -137,8 +138,10 @@ define_lock_ranks! {
         DEVICE_DEFERRED_DESTROY,
         DEVICE_LOST_CLOSURE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        STAGING_BUFFER_POOL,
     }
     rank DEVICE_SNATCHABLE_LOCK "Device::snatchable_lock" followed by {
+        COMMAND_ALLOCATOR_FREE_PASS_RECORDERS,
         BUFFER_MAP_STATE,
         COMMAND_BUFFER_DATA,
         DEVICE_COMMAND_INDICES,
@@ -159,8 +162,10 @@ define_lock_ranks! {
         TEXTURE_CLEAR_MODE,
         TEXTURE_INITIALIZATION_STATUS,
         TEXTURE_VIEWS,
+        STAGING_BUFFER_POOL,
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
+        STAGING_BUFFER_POOL,
         COMMAND_BUFFER_DATA,
         BUFFER_MAP_STATE,
         BUFFER_POOL,
@@ -183,6 +188,7 @@ define_lock_ranks! {
         TLAS_REQUIRED_INTERSECTION_TYPES,
     }
     rank COMMAND_BUFFER_DATA "CommandBuffer::data" followed by {
+        COMMAND_ALLOCATOR_FREE_PASS_RECORDERS,
         BUFFER_MAP_STATE,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BLAS_COMPACTION_STATE,
@@ -190,6 +196,7 @@ define_lock_ranks! {
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        STAGING_BUFFER_POOL,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
         BUFFER_MAP_STATE,
@@ -198,6 +205,7 @@ define_lock_ranks! {
         BUFFER_INITIALIZATION_STATUS,
         TEXTURE_INITIALIZATION_STATUS,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        STAGING_BUFFER_POOL,
     }
     rank DEVICE_TRACKERS "Device::trackers" followed by {
         BUFFER_BIND_GROUPS,
@@ -219,6 +227,7 @@ define_lock_ranks! {
         DEVICE_TRACE,
         RESOURCE_POOL_INNER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
+        STAGING_BUFFER_POOL,
         TEXTURE_CLEAR_MODE,
     }
     rank BLAS_COMPACTION_STATE "Blas::compaction_state" followed by {
@@ -244,6 +253,7 @@ define_lock_ranks! {
     rank BUFFER_BIND_GROUPS "Buffer::bind_groups" followed by { }
     rank BUFFER_INITIALIZATION_STATUS "Buffer::initialization_status" followed by { }
     rank BUFFER_POOL "BufferPool::buffers" followed by { }
+    rank COMMAND_ALLOCATOR_FREE_PASS_RECORDERS "CommandAllocator::free_pass_recorders" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_LOST_CLOSURE "Device::device_lost_closure" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
@@ -251,6 +261,7 @@ define_lock_ranks! {
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }
     rank RESOURCE_POOL_INNER "ResourcePool::inner" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
+    rank STAGING_BUFFER_POOL "Device::staging_buffers" followed by { }
     rank TEXTURE_BIND_GROUPS "Texture::bind_groups" followed by { }
     rank TEXTURE_CLEAR_MODE "Texture::clear_mode" followed by { }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by { }
