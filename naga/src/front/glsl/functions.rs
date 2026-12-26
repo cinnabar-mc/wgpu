@@ -2061,17 +2061,17 @@ fn same_overload_signature(
                     (
                         &TypeInner::Image {
                             dim: a,
-                            arrayed: aa,
+                            arrayed: a_arrayed,
                             class: crate::ImageClass::Storage { format: af, .. },
                         },
                         &TypeInner::Image {
                             dim: b,
-                            arrayed: ba,
+                            arrayed: b_arrayed,
                             class: crate::ImageClass::Storage { format: bf, .. },
                         },
                     ) => {
                         a == b
-                            && aa == ba
+                            && a_arrayed == b_arrayed
                             && (af == bf
                                 || (generic_formats && Scalar::from(af) == Scalar::from(bf)))
                     }

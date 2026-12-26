@@ -405,8 +405,10 @@ impl Drop for NativeSwapchain {
         // Like the fence and semaphores, the kept views are destroyed only after the wait in
         // `release_resources`; the device keeps them until its next one.
         self.device.retire_swapchain_views(&self.images);
-        unsafe {
-            self.functor.destroy_swapchain(self.raw, None);
+        if self.raw != vk::SwapchainKHR::null() {
+            unsafe {
+                self.functor.destroy_swapchain(self.raw, None);
+            }
         }
     }
 }

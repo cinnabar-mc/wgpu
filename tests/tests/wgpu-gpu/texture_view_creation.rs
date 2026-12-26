@@ -11,7 +11,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         COPY_ONLY_VIEW_CREATION,
         ETC2_VIEW_FORMATS,
         ASTC_VIEW_FORMATS,
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(wasm_test, target_arch = "wasm32")))]
         IMPORTED_FORMAT_LAYER_VIEW,
     ]);
 }
@@ -193,7 +193,7 @@ static ASTC_VIEW_FORMATS: GpuTestConfiguration = GpuTestConfiguration::new()
 
 /// Layers of an imported array whose GL internal format differs from the one wgpu uses for the
 /// described format can be rendered and sampled.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(wasm_test, target_arch = "wasm32")))]
 #[apply(gpu_test!)]
 static IMPORTED_FORMAT_LAYER_VIEW: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(

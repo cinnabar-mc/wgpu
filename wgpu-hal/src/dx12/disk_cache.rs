@@ -382,7 +382,7 @@ mod tests {
 
     use super::*;
 
-    const ARGUMENTS: [&[u8]; 5] = [b"-E", b"main", b"-T", b"vs_6_0", b"-Ges"];
+    const ARGUMENTS: [&[u8]; 5] = [b"-E", b"main", b"-T", b"vs_6_0", b"-O3"];
     const SOURCE: &str = "float4 main() : SV_Position { return 0; }";
     const NO_VALIDATOR: Option<&[u8]> = None;
 
@@ -489,7 +489,7 @@ mod tests {
             with(4, b"-Od"),
             cache.key(&ARGUMENTS[..4], SOURCE),
             // The same bytes split differently between arguments.
-            cache.key(&[b"-Em", b"ain", b"-T", b"vs_6_0", b"-Ges"], SOURCE),
+            cache.key(&[b"-Em", b"ain", b"-T", b"vs_6_0", b"-O3"], SOURCE),
             dir.open_with("fxc", b"compiler", limits)
                 .key(&ARGUMENTS, SOURCE),
             dir.open_with("dxc", b"compiles", limits)
