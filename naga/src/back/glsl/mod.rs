@@ -50,6 +50,7 @@ pub use writer::Writer;
 
 use alloc::{
     borrow::ToOwned,
+    collections::BTreeSet,
     format,
     string::{String, ToString},
     vec,
@@ -120,7 +121,7 @@ impl crate::AtomicFunction {
             Self::Min => "Min",
             Self::Max => "Max",
             Self::Exchange { compare: None } => "Exchange",
-            Self::Exchange { compare: Some(_) } => "", //TODO
+            Self::Exchange { compare: Some(_) } => "CompSwap",
         }
     }
 }
@@ -142,6 +143,11 @@ impl crate::AddressSpace {
             }
         }
     }
+}
+
+/// Name of the count uniform associated with a reflected texture.
+pub fn texture_query_name(texture: &str) -> String {
+    format!("{texture}_count")
 }
 
 bitflags::bitflags! {
@@ -169,6 +175,10 @@ bitflags::bitflags! {
         /// The variable gl_PointSize is intended for a shader to write the size of the point to be rasterized. It is measured in pixels.
         /// If gl_PointSize is not written to, its value is undefined in subsequent pipe stages.
         const FORCE_POINT_SIZE = 0x20;
+        /// Provide mip or sample counts for global textures through per-view uniforms.
+        const TEXTURE_QUERY_UNIFORMS = 0x40;
+        /// Reflect additional combined uniforms for direct global texture and sampler pairs.
+        const SAMPLER_ALIASES = 0x80;
     }
 }
 
@@ -217,6 +227,11 @@ pub struct PipelineOptions {
     pub entry_point: String,
     /// How many views to render to, if doing multiview rendering.
     pub multiview: Option<core::num::NonZeroU32>,
+    /// Bindings of the depth textures that any stage of the pipeline fetches, from [`depth_loads`].
+    ///
+    /// The fetches of the entry point itself are always included.
+    #[cfg_attr(feature = "deserialize", serde(default))]
+    pub depth_loads: BTreeSet<crate::ResourceBinding>,
 }
 
 #[derive(Debug)]
@@ -475,6 +490,148 @@ fn is_value_init_supported(module: &crate::Module, ty: Handle<crate::Type>) -> b
             .iter()
             .all(|member| is_value_init_supported(module, member.ty)),
         _ => false,
+    }
+}
+
+/// Returns the bindings of the single-sample depth textures that an entry point fetches.
+///
+/// GLSL only fetches through a non-shadow sampler type, and every stage of a pipeline has to
+/// declare a texture with the same type. Pass the union over all stages to each of them in
+/// [`PipelineOptions::depth_loads`].
+pub fn depth_loads(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+    entry_point_index: usize,
+) -> BTreeSet<crate::ResourceBinding> {
+    depth_texture_uses(module, info, entry_point_index).0
+}
+
+/// Returns the bindings of the single-sample depth textures that an entry point fetches, then
+/// of those it needs a shadow sampler type for, because it samples them or passes them to a
+/// function.
+fn depth_texture_uses(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+    entry_point_index: usize,
+) -> (
+    BTreeSet<crate::ResourceBinding>,
+    BTreeSet<crate::ResourceBinding>,
+) {
+    let mut loads = BTreeSet::new();
+    let mut shadow_uses = BTreeSet::new();
+    let binding = |global: Handle<crate::GlobalVariable>| {
+        let global = &module.global_variables[global];
+        match module.types[global.ty].inner {
+            TypeInner::Image {
+                class: crate::ImageClass::Depth { multi: false },
+                ..
+            } => global.binding,
+            _ => None,
+        }
+    };
+    let ep_info = info.get_entry_point(entry_point_index);
+    let functions = module
+        .functions
+        .iter()
+        .map(|(handle, function)| (function, &info[handle]))
+        .filter(|&(_, fun_info)| {
+            ep_info.dominates_global_use(fun_info)
+                && fun_info.available_stages.contains(ep_info.available_stages)
+        })
+        .chain([(&module.entry_points[entry_point_index].function, ep_info)]);
+    for (function, fun_info) in functions {
+        let global_binding = |expr: Handle<crate::Expression>| match function.expressions[expr] {
+            crate::Expression::GlobalVariable(global) => binding(global),
+            _ => None,
+        };
+        for (_, expr) in function.expressions.iter() {
+            if let crate::Expression::ImageLoad { image, .. } = *expr {
+                loads.extend(global_binding(image));
+            }
+        }
+        let mut calls = Vec::new();
+        collect_calls(&function.body, &mut calls);
+        let arguments = calls.iter().flat_map(|&(_, arguments)| arguments);
+        shadow_uses.extend(arguments.copied().filter_map(global_binding));
+        shadow_uses.extend(
+            fun_info
+                .sampling_set
+                .iter()
+                .filter_map(|key| binding(key.image)),
+        );
+    }
+    (loads, shadow_uses)
+}
+
+/// Maps each global texture that an entry point samples through function arguments to the
+/// sampler it is combined with.
+///
+/// Only functions that the entry point can call count. GLSL passes a texture and its sampler as
+/// one argument, so a texture that needs several samplers this way is an error.
+fn argument_samplers(
+    module: &crate::Module,
+    info: &valid::ModuleInfo,
+    entry_point_index: usize,
+) -> Result<crate::FastHashMap<Handle<crate::GlobalVariable>, Handle<crate::GlobalVariable>>, Error>
+{
+    let mut samplers = crate::FastHashMap::default();
+    let mut reached = crate::FastHashSet::default();
+    let mut pending = vec![&module.entry_points[entry_point_index].function];
+    while let Some(function) = pending.pop() {
+        let mut calls = Vec::new();
+        collect_calls(&function.body, &mut calls);
+        for (callee, arguments) in calls {
+            for pair in info[callee].sampling_through_arguments(arguments, &function.expressions) {
+                let previous = samplers.insert(pair.image, pair.sampler);
+                if previous.is_some_and(|sampler| sampler != pair.sampler) {
+                    return Err(Error::ImageMultipleSamplers);
+                }
+            }
+            if reached.insert(callee) {
+                pending.push(&module.functions[callee]);
+            }
+        }
+    }
+    Ok(samplers)
+}
+
+/// Appends the callee and arguments of every function call in `block` and its nested blocks to
+/// `calls`.
+fn collect_calls<'a>(
+    block: &'a crate::Block,
+    calls: &mut Vec<(Handle<crate::Function>, &'a [Handle<crate::Expression>])>,
+) {
+    for statement in block.iter() {
+        match *statement {
+            crate::Statement::Call {
+                function,
+                ref arguments,
+                ..
+            } => calls.push((function, arguments)),
+            crate::Statement::Block(ref block) => collect_calls(block, calls),
+            crate::Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                collect_calls(accept, calls);
+                collect_calls(reject, calls);
+            }
+            crate::Statement::Switch { ref cases, .. } => {
+                for case in cases {
+                    collect_calls(&case.body, calls);
+                }
+            }
+            crate::Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                collect_calls(body, calls);
+                collect_calls(continuing, calls);
+            }
+            _ => {}
+        }
     }
 }
 

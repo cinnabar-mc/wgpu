@@ -312,13 +312,29 @@ impl<'a> Context<'a> {
         self.symbol_table.add(name, var)
     }
 
-    /// Add function argument to current scope
+    /// Adds a native argument and retains its declared source parameter restrictions.
     pub fn add_function_arg(
         &mut self,
         name_meta: Option<(String, Span)>,
         ty: Handle<Type>,
-        qualifier: ParameterQualifier,
+        type_meta: Span,
+        info: ParameterInfo,
     ) -> Result<()> {
+        if info.storage_access.is_some() || info.restrict {
+            let access = info.storage_access.unwrap_or(crate::StorageAccess::empty());
+            if !matches!(self.module.types[ty].inner,
+                TypeInner::Image { class: crate::ImageClass::Storage { access: native, .. }, .. }
+                if native.contains(access))
+            {
+                return Err(Error {
+                    kind: ErrorKind::SemanticError(
+                        "Image parameter memory qualifiers require compatible native access".into(),
+                    ),
+                    meta: type_meta,
+                });
+            }
+        }
+        let qualifier = info.qualifier;
         let index = self.arguments.len();
         let mut arg = FunctionArgument {
             name: name_meta.as_ref().map(|&(ref name, _)| name.clone()),
@@ -348,10 +364,7 @@ impl<'a> Context<'a> {
 
         self.arguments.push(arg);
 
-        self.parameters_info.push(ParameterInfo {
-            qualifier,
-            depth: false,
-        });
+        self.parameters_info.push(info);
 
         if let Some((name, meta)) = name_meta {
             let expr = self.add_expression(Expression::FunctionArgument(index as u32), meta)?;
@@ -466,7 +479,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Handle<Expression>, Span)> {
         let (maybe_expr, meta) = self.lower_inner(stmt, frontend, expr, pos)?;
 
-        let expr = match maybe_expr {
+        let mut expr = match maybe_expr {
             Some(e) => e,
             None => {
                 return Err(Error {
@@ -476,15 +489,22 @@ impl<'a> Context<'a> {
             }
         };
 
+        if pos == ExprPos::Rhs {
+            super::value_layout::normalize_value_layout(self, &mut expr, meta)?;
+        }
+
         Ok((expr, meta))
     }
 
     fn lower_store(
         &mut self,
         pointer: Handle<Expression>,
-        value: Handle<Expression>,
+        mut value: Handle<Expression>,
         meta: Span,
     ) -> Result<()> {
+        if let TypeInner::Pointer { base, .. } = *self.resolve_type(pointer, meta)? {
+            super::value_layout::convert_value_layout(self, &mut value, base, meta)?;
+        }
         if let Expression::Swizzle {
             size,
             mut vector,
@@ -559,11 +579,15 @@ impl<'a> Context<'a> {
                     // Don't try to generate `AccessIndex` if in a LHS position, since it
                     // wouldn't produce a pointer.
                     ExprPos::Lhs => None,
-                    _ => self
-                        .module
-                        .to_ctx()
-                        .get_const_val_from(index, &self.expressions)
-                        .ok(),
+                    _ => {
+                        // Constant expressions live in the module's arena.
+                        let arena = if self.is_const {
+                            &self.module.global_expressions
+                        } else {
+                            &self.expressions
+                        };
+                        self.module.to_ctx().get_const_val_from(index, arena).ok()
+                    }
                 };
 
                 let base = self
@@ -594,7 +618,9 @@ impl<'a> Context<'a> {
                 pointer
             }
             HirExprKind::Select { base, ref field } => {
-                let base = self.lower_expect_inner(stmt, frontend, base, pos)?.0;
+                let base = self
+                    .lower_expect_inner(stmt, frontend, base, pos.maybe_access_base(true))?
+                    .0;
 
                 frontend.field_selection(self, pos, base, field, meta)?
             }
@@ -790,6 +816,7 @@ impl<'a> Context<'a> {
                         BinaryOperator::Add
                         | BinaryOperator::Subtract
                         | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
                         | BinaryOperator::And
                         | BinaryOperator::ExclusiveOr
                         | BinaryOperator::InclusiveOr
@@ -813,6 +840,7 @@ impl<'a> Context<'a> {
                         BinaryOperator::Add
                         | BinaryOperator::Subtract
                         | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
                         | BinaryOperator::And
                         | BinaryOperator::ExclusiveOr
                         | BinaryOperator::InclusiveOr => {
@@ -1034,6 +1062,15 @@ impl<'a> Context<'a> {
 
                     var.expr
                 }
+                // A constant expression indexes the constant itself; `var.expr`
+                // lives in a function's arena.
+                ExprPos::AccessBase { .. } if self.is_const => {
+                    let (constant, _) = var.constant.ok_or_else(|| Error {
+                        kind: crate::proc::ConstantEvaluatorError::Load.into(),
+                        meta,
+                    })?;
+                    self.add_expression(Expression::Constant(constant), meta)?
+                }
                 ExprPos::AccessBase { constant_index } => {
                     // If the index isn't constant all accesses backed by a constant base need
                     // to be done through a proxy local variable, since constants have a non
@@ -1099,6 +1136,54 @@ impl<'a> Context<'a> {
                 condition,
                 accept,
                 reject,
+            } if ExprPos::Lhs != pos && self.is_const => {
+                // In a constant expression the condition is known, so the
+                // conditional is the selected operand, converted to the type
+                // both operands share. A runtime `if` can't exist here.
+                let (condition, condition_meta) =
+                    self.lower_expect_inner(stmt, frontend, condition, ExprPos::Rhs)?;
+                let (mut accept, accept_meta) =
+                    self.lower_expect_inner(stmt, frontend, accept, ExprPos::Rhs)?;
+                let (mut reject, reject_meta) =
+                    self.lower_expect_inner(stmt, frontend, reject, ExprPos::Rhs)?;
+                self.binary_implicit_conversion(
+                    &mut accept,
+                    accept_meta,
+                    &mut reject,
+                    reject_meta,
+                )?;
+                self.typifier_grow(accept, accept_meta)?;
+                self.typifier_grow(reject, reject_meta)?;
+                if !crate::proc::compare_types(
+                    self.get_type_resolution(accept),
+                    self.get_type_resolution(reject),
+                    &self.module.types,
+                ) {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError(
+                            "Incompatible constant conditional operand types".into(),
+                        ),
+                        meta,
+                    });
+                }
+                match self[condition] {
+                    Expression::Literal(Literal::Bool(true)) => accept,
+                    Expression::Literal(Literal::Bool(false)) => reject,
+                    _ => {
+                        return Err(Error {
+                            kind: ErrorKind::SemanticError(
+                                "Condition of a constant conditional must be a constant bool"
+                                    .into(),
+                            ),
+                            meta: condition_meta,
+                        })
+                    }
+                }
+            }
+            HirExprKind::Conditional {
+                condition,
+                accept,
+                reject,
             } if ExprPos::Lhs != pos => {
                 // Given an expression `a ? b : c`, we need to produce a Naga
                 // statement roughly like:
@@ -1122,13 +1207,13 @@ impl<'a> Context<'a> {
                 let (mut accept_body, (mut accept, accept_meta)) =
                     self.new_body_with_ret(|ctx| {
                         // Lower the `true` branch
-                        ctx.lower_expect_inner(stmt, frontend, accept, pos)
+                        ctx.lower_expect_inner(stmt, frontend, accept, ExprPos::Rhs)
                     })?;
 
                 let (mut reject_body, (mut reject, reject_meta)) =
                     self.new_body_with_ret(|ctx| {
                         // Lower the `false` branch
-                        ctx.lower_expect_inner(stmt, frontend, reject, pos)
+                        ctx.lower_expect_inner(stmt, frontend, reject, ExprPos::Rhs)
                     })?;
 
                 // We need to do some custom implicit conversions since the two target expressions
@@ -1330,8 +1415,18 @@ impl<'a> Context<'a> {
                                 meta,
                             });
                         }
-                        let lowered_array = self.lower_expect_inner(stmt, frontend, object, pos)?.0;
-                        let array_type = self.resolve_type(lowered_array, meta)?;
+                        let lowered_array = self
+                            .lower_expect_inner(
+                                stmt,
+                                frontend,
+                                object,
+                                pos.maybe_access_base(true),
+                            )?
+                            .0;
+                        let array_type = match *self.resolve_type(lowered_array, meta)? {
+                            TypeInner::Pointer { base, .. } => &self.module.types[base].inner,
+                            ref ty => ty,
+                        };
 
                         match *array_type {
                             TypeInner::Array {
@@ -1366,16 +1461,11 @@ impl<'a> Context<'a> {
                 }
             }
             HirExprKind::Sequence { ref exprs } if pos != ExprPos::Lhs => {
-                let mut last_handle = None;
-                for expr in exprs.iter() {
-                    let (handle, _) =
-                        self.lower_expect_inner(stmt, frontend, *expr, ExprPos::Rhs)?;
-                    last_handle = Some(handle);
+                let mut result = None;
+                for expr in exprs {
+                    result = self.lower_inner(stmt, frontend, *expr, ExprPos::Rhs)?.0;
                 }
-                match last_handle {
-                    Some(handle) => handle,
-                    None => unreachable!(),
-                }
+                return Ok((result, meta));
             }
             _ => {
                 return Err(Error {

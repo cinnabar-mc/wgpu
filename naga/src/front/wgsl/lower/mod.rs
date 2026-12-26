@@ -3442,6 +3442,8 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
                             _ => unreachable!(),
                         },
                         value,
+                        // WGSL's `textureAtomic*` functions return nothing.
+                        result: None,
                     };
                     rctx.block.push(stmt, function_span);
                     return Ok(None);

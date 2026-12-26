@@ -166,6 +166,172 @@ fn populate_atomic_result() {
     assert!(try_variant(Variant::None).is_err());
 }
 
+/// An `ImageAtomic` result must be a non-comparison `AtomicResult` of the
+/// image's 32-bit texel type.
+#[test]
+fn image_atomic_result() {
+    use naga::{Statement, Type, TypeInner};
+
+    /// Parses `source` and gives its first image atomic an `AtomicResult` of
+    /// type `scalar`, then validates it.
+    fn validate(
+        source: &str,
+        scalar: Scalar,
+        comparison: bool,
+    ) -> Result<ModuleInfo, naga::WithSpan<naga::valid::ValidationError>> {
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        let ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Scalar(scalar),
+            },
+            naga::Span::default(),
+        );
+        let fun = &mut module.entry_points[0].function;
+        let handle = fun.expressions.append(
+            Expression::AtomicResult { ty, comparison },
+            naga::Span::default(),
+        );
+        let atomic = fun
+            .body
+            .iter_mut()
+            .find_map(|statement| match *statement {
+                Statement::ImageAtomic { ref mut result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        *atomic = Some(handle);
+        valid::Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)
+    }
+
+    const ADD_32: &str = "
+        @group(0) @binding(0) var image: texture_storage_2d<r32uint, atomic>;
+        @compute @workgroup_size(1) fn main() { textureAtomicAdd(image, vec2(0), 1u); }
+    ";
+    const MAX_64: &str = "
+        @group(0) @binding(0) var image: texture_storage_2d<r64uint, atomic>;
+        @compute @workgroup_size(1) fn main() { textureAtomicMax(image, vec2(0), 1lu); }
+    ";
+
+    // `AtomicError` isn't public, so match its variant by name.
+    let atomic_error = |scalar, comparison| {
+        let error = validate(ADD_32, scalar, comparison)
+            .unwrap_err()
+            .into_inner();
+        let valid::ValidationError::EntryPoint {
+            source: valid::EntryPointError::Function(valid::FunctionError::InvalidAtomic(error)),
+            ..
+        } = error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        format!("{error:?}")
+    };
+
+    validate(ADD_32, Scalar::U32, false).expect("module should validate");
+    assert!(atomic_error(Scalar::I32, false).starts_with("ResultTypeMismatch"));
+    assert!(atomic_error(Scalar::U32, true).starts_with("ResultExpressionExchange"));
+    assert!(matches!(
+        validate(MAX_64, Scalar::U64, false)
+            .unwrap_err()
+            .into_inner(),
+        valid::ValidationError::EntryPoint {
+            source: valid::EntryPointError::Function(valid::FunctionError::WideImageAtomicResult(
+                _
+            )),
+            ..
+        }
+    ));
+}
+
+/// 32-bit image atomics may exchange or compare-exchange texels. Like buffer
+/// exchanges, they must return a value, and the comparator must have the
+/// texel's type.
+#[test]
+fn image_atomic_exchange() {
+    use naga::{AtomicFunction, Literal, Statement, Type, TypeInner};
+
+    /// Parses `source`, turns its first image atomic into an exchange with
+    /// `compare` (`None`, the atomic's own value, or an `i32` literal), gives
+    /// it a `u32` result when `with_result` is set, then validates it.
+    fn validate(
+        source: &str,
+        compare: Option<bool>,
+        with_result: bool,
+    ) -> Result<ModuleInfo, naga::WithSpan<naga::valid::ValidationError>> {
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        let ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Scalar(Scalar::U32),
+            },
+            naga::Span::default(),
+        );
+        let fun = &mut module.entry_points[0].function;
+        let result = fun.expressions.append(
+            Expression::AtomicResult {
+                ty,
+                comparison: false,
+            },
+            naga::Span::default(),
+        );
+        let signed = fun
+            .expressions
+            .append(Expression::Literal(Literal::I32(0)), naga::Span::default());
+        let statement = fun
+            .body
+            .iter_mut()
+            .find(|statement| matches!(**statement, Statement::ImageAtomic { .. }))
+            .unwrap();
+        let Statement::ImageAtomic {
+            ref mut fun,
+            value,
+            result: ref mut slot,
+            ..
+        } = *statement
+        else {
+            unreachable!();
+        };
+        *fun = AtomicFunction::Exchange {
+            compare: compare.map(|same_type| if same_type { value } else { signed }),
+        };
+        if with_result {
+            *slot = Some(result);
+        }
+        valid::Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)
+    }
+
+    const ADD_32: &str = "
+        @group(0) @binding(0) var image: texture_storage_2d<r32uint, atomic>;
+        @compute @workgroup_size(1) fn main() { textureAtomicAdd(image, vec2(0), 1u); }
+    ";
+    const MAX_64: &str = "
+        @group(0) @binding(0) var image: texture_storage_2d<r64uint, atomic>;
+        @compute @workgroup_size(1) fn main() { textureAtomicMax(image, vec2(0), 1lu); }
+    ";
+
+    let function_error = |source, compare, with_result| {
+        let error = validate(source, compare, with_result)
+            .unwrap_err()
+            .into_inner();
+        let valid::ValidationError::EntryPoint {
+            source: valid::EntryPointError::Function(error),
+            ..
+        } = error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        format!("{error:?}")
+    };
+
+    validate(ADD_32, None, true).expect("exchange should validate");
+    validate(ADD_32, Some(true), true).expect("compare-exchange should validate");
+    assert!(function_error(ADD_32, None, false).contains("MissingReturnValue"));
+    assert!(function_error(ADD_32, Some(true), false).contains("MissingReturnValue"));
+    assert!(function_error(ADD_32, Some(false), true).starts_with("InvalidImageAtomicValue"));
+    assert!(function_error(MAX_64, None, false).starts_with("InvalidImageAtomicFunction"));
+}
+
 #[test]
 fn populate_call_result() {
     use naga::{Module, Type, TypeInner};
@@ -819,6 +985,7 @@ fn no_flat_first_in_glsl() {
         shader_stage: naga::ShaderStage::Fragment,
         entry_point: entry_point.to_owned(),
         multiview: None,
+        depth_loads: Default::default(),
     };
     let mut glsl_writer = naga::back::glsl::Writer::new(
         String::new(),
@@ -865,6 +1032,7 @@ fn no_linear_interpolation_in_glsl_es() {
         shader_stage: naga::ShaderStage::Fragment,
         entry_point: entry_point.to_owned(),
         multiview: None,
+        depth_loads: Default::default(),
     };
     let err = naga::back::glsl::Writer::new(
         String::new(),

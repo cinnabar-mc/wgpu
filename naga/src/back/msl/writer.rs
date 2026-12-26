@@ -39,9 +39,15 @@ use crate::{
 const ATOMIC_REFERENCE: &str = "&";
 
 pub(crate) const ATOMIC_COMP_EXCH_FUNCTION: &str = "naga_atomic_compare_exchange_weak_explicit";
+/// Attempts an image compare-exchange makes before it gives up retrying Metal's
+/// weak `atomic_compare_exchange_weak`. Real spurious failures stop long before
+/// this; the bound keeps fragment helper lanes, whose atomics return undefined
+/// values, from looping forever.
+const IMAGE_COMPARE_EXCHANGE_ATTEMPTS: u32 = 256;
 pub(crate) const MODF_FUNCTION: &str = "naga_modf";
 pub(crate) const FREXP_FUNCTION: &str = "naga_frexp";
 pub(crate) const ABS_FUNCTION: &str = "naga_abs";
+pub(crate) const INVERSE_FUNCTION: &str = "naga_inverse";
 pub(crate) const DIV_FUNCTION: &str = "naga_div";
 pub(crate) const DOT_FUNCTION_PREFIX: &str = "naga_dot";
 pub(crate) const MOD_FUNCTION: &str = "naga_mod";
@@ -187,7 +193,6 @@ pub(super) struct TypeContext<'a> {
     pub handle: Handle<crate::Type>,
     pub gctx: proc::GlobalCtx<'a>,
     pub names: &'a FastHashMap<NameKey, String>,
-    pub access: crate::StorageAccess,
     pub first_time: bool,
 }
 
@@ -322,22 +327,21 @@ impl Display for TypeContext<'_> {
                         };
                         ("depth", msaa_str, scalar, access)
                     }
-                    crate::ImageClass::Storage { format, .. } => {
-                        let access = if self
-                            .access
+                    crate::ImageClass::Storage { format, access } => {
+                        let access = if access
                             .contains(crate::StorageAccess::LOAD | crate::StorageAccess::STORE)
                         {
                             "read_write"
-                        } else if self.access.contains(crate::StorageAccess::STORE) {
+                        } else if access.contains(crate::StorageAccess::STORE) {
                             "write"
-                        } else if self.access.contains(crate::StorageAccess::LOAD) {
+                        } else if access.contains(crate::StorageAccess::LOAD) {
                             "read"
                         } else {
                             log::warn!(
                                 "Storage access for {:?} (name '{}'): {:?}",
                                 self.handle,
                                 ty.name.as_deref().unwrap_or_default(),
-                                self.access
+                                access
                             );
                             unreachable!("module is not valid");
                         };
@@ -418,30 +422,10 @@ impl TypedGlobalVariable<'_> {
         let var = &self.module.global_variables[self.handle];
         let name = &self.names[&NameKey::GlobalVariable(self.handle)];
 
-        let storage_access = match var.space {
-            crate::AddressSpace::Storage { access } => access,
-            _ => match self.module.types[var.ty].inner {
-                crate::TypeInner::Image {
-                    class: crate::ImageClass::Storage { access, .. },
-                    ..
-                } => access,
-                crate::TypeInner::BindingArray { base, .. } => {
-                    match self.module.types[base].inner {
-                        crate::TypeInner::Image {
-                            class: crate::ImageClass::Storage { access, .. },
-                            ..
-                        } => access,
-                        _ => crate::StorageAccess::default(),
-                    }
-                }
-                _ => crate::StorageAccess::default(),
-            },
-        };
         let ty_name = TypeContext {
             handle: var.ty,
             gctx: self.module.to_ctx(),
             names: self.names,
-            access: storage_access,
             first_time: false,
         };
 
@@ -1230,7 +1214,6 @@ impl<W: Write> Writer<W> {
                 handle: ty,
                 gctx: context.module.to_ctx(),
                 names: &self.names,
-                access: crate::StorageAccess::empty(),
                 first_time: false,
             };
             write!(
@@ -1658,6 +1641,7 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn put_image_atomic(
         &mut self,
         level: back::Level,
@@ -1665,21 +1649,66 @@ impl<W: Write> Writer<W> {
         address: &TexelAddress,
         fun: crate::AtomicFunction,
         value: Handle<crate::Expression>,
+        result: Option<Handle<crate::Expression>>,
         context: &StatementContext,
     ) -> BackendResult {
         write!(self.out, "{level}")?;
-        self.put_expression(image, &context.expression, false)?;
-        let op = if context.expression.resolve_type(value).scalar_width() == Some(8) {
-            fun.to_msl_64_bit()?
+        let value_scalar = context.expression.resolve_type(value).scalar();
+        let wide = value_scalar.is_some_and(|scalar| scalar.width == 8);
+        let mut result_name = None;
+        if let Some(result) = result {
+            // Metal's 64-bit texture `atomic_min`/`atomic_max` return nothing.
+            if wide {
+                return Err(Error::FeatureNotImplemented(
+                    "result of a 64-bit image atomic".to_string(),
+                ));
+            }
+            let name = Baked(result).to_string();
+            self.start_baking_expression(result, &context.expression, &name)?;
+            self.named_expressions.insert(result, name.clone());
+            result_name = Some(name);
+        }
+        if let crate::AtomicFunction::Exchange { compare: Some(cmp) } = fun {
+            let (Some(name), Some(scalar)) = (result_name, value_scalar) else {
+                return Err(Error::GenericValidation(
+                    "image compare-exchange without a scalar result".to_string(),
+                ));
+            };
+            // Metal's texture compare-exchange is weak: it can fail spuriously,
+            // and on failure it stores the texel in `expected`. Retry until it
+            // succeeds or the texel differs from `cmp`.
+            self.put_expression(cmp, &context.expression, true)?;
+            writeln!(self.out, ";")?;
+            let expected = format!("{name}_expected");
+            let attempt = format!("{name}_attempt");
+            let mut texel_ty = String::new();
+            put_numeric_type(&mut texel_ty, scalar, &[crate::VectorSize::Quad])?;
+            writeln!(
+                self.out,
+                "{level}{texel_ty} {expected} = {texel_ty}({name});"
+            )?;
+            write!(self.out, "{level}for (uint {attempt} = 1u; !")?;
+            self.put_texture_atomic_call(image, address, "compare_exchange_weak", context)?;
+            write!(self.out, "&{expected}, ")?;
+            self.put_expression(value, &context.expression, true)?;
+            writeln!(
+                self.out,
+                ") && {expected}.x == {name} && {attempt} < {IMAGE_COMPARE_EXCHANGE_ATTEMPTS}u; \
+                 ++{attempt}) {{}}"
+            )?;
+            writeln!(self.out, "{level}{name} = {expected}.x;")?;
         } else {
-            fun.to_msl()
-        };
-        write!(self.out, ".atomic_{op}(")?;
-        // coordinates in IR are int, but Metal expects uint
-        self.put_cast_to_uint_scalar_or_vector(address.coordinate, &context.expression)?;
-        write!(self.out, ", ")?;
-        self.put_expression(value, &context.expression, true)?;
-        writeln!(self.out, ");")?;
+            let op = if wide {
+                fun.to_msl_64_bit()?
+            } else {
+                fun.to_msl()
+            };
+            self.put_texture_atomic_call(image, address, op, context)?;
+            self.put_expression(value, &context.expression, true)?;
+            // Texture atomics return the original texel as a 4-component vector.
+            let component = if result.is_some() { ".x" } else { "" };
+            writeln!(self.out, "){component};")?;
+        }
 
         // Workaround for Apple Metal TBDR driver bug: fragment shader atomic
         // texture writes randomly drop unless followed by a standard texture
@@ -1710,6 +1739,27 @@ impl<W: Write> Writer<W> {
         }
         writeln!(self.out, "); }}")?;
 
+        Ok(())
+    }
+
+    /// Writes `image.atomic_{op}(coordinate, [array_index, ]`, leaving the
+    /// call open for its remaining arguments.
+    fn put_texture_atomic_call(
+        &mut self,
+        image: Handle<crate::Expression>,
+        address: &TexelAddress,
+        op: &str,
+        context: &StatementContext,
+    ) -> BackendResult {
+        self.put_expression(image, &context.expression, false)?;
+        write!(self.out, ".atomic_{op}(")?;
+        // coordinates in IR are int, but Metal expects uint
+        self.put_cast_to_uint_scalar_or_vector(address.coordinate, &context.expression)?;
+        write!(self.out, ", ")?;
+        if let Some(array_index) = address.array_index {
+            self.put_expression(array_index, &context.expression, true)?;
+            write!(self.out, ", ")?;
+        }
         Ok(())
     }
 
@@ -2129,7 +2179,6 @@ impl<W: Write> Writer<W> {
                     handle: ty,
                     gctx: module.to_ctx(),
                     names: &self.names,
-                    access: crate::StorageAccess::empty(),
                     first_time: false,
                 };
                 write!(self.out, "{ty_name} {{}}")?;
@@ -2139,7 +2188,6 @@ impl<W: Write> Writer<W> {
                     handle: ty,
                     gctx: module.to_ctx(),
                     names: &self.names,
-                    access: crate::StorageAccess::empty(),
                     first_time: false,
                 };
                 write!(self.out, "{ty_name}")?;
@@ -2862,7 +2910,7 @@ impl<W: Write> Writer<W> {
                     Mf::SmoothStep => "smoothstep",
                     Mf::Sqrt => "sqrt",
                     Mf::InverseSqrt => "rsqrt",
-                    Mf::Inverse => return Err(Error::UnsupportedCall(format!("{fun:?}"))),
+                    Mf::Inverse => INVERSE_FUNCTION,
                     Mf::Transpose => "transpose",
                     Mf::Determinant => "determinant",
                     Mf::QuantizeToF16 => "",
@@ -3049,7 +3097,7 @@ impl<W: Write> Writer<W> {
                         self.put_expression(arg, context, false)?;
                         write!(self.out, ") * 57.295779513082322865)")?;
                     }
-                    Mf::Modf | Mf::Frexp => {
+                    Mf::Modf | Mf::Frexp | Mf::Inverse => {
                         write!(self.out, "{fun_name}")?;
                         self.put_call_parameters(iter::once(arg), context)?;
                     }
@@ -3981,7 +4029,6 @@ impl<W: Write> Writer<W> {
                     handle: ty_handle,
                     gctx: context.module.to_ctx(),
                     names: &self.names,
-                    access: crate::StorageAccess::empty(),
                     first_time: false,
                 };
                 write!(self.out, "{ty_name}")?;
@@ -4549,6 +4596,7 @@ impl<W: Write> Writer<W> {
                     array_index,
                     fun,
                     value,
+                    result,
                 } => {
                     let address = TexelAddress {
                         coordinate,
@@ -4556,7 +4604,7 @@ impl<W: Write> Writer<W> {
                         sample: None,
                         level: None,
                     };
-                    self.put_image_atomic(level, image, &address, fun, value, context)?
+                    self.put_image_atomic(level, image, &address, fun, value, result, context)?
                 }
                 crate::Statement::WorkGroupUniformLoad { pointer, result } => {
                     self.write_barrier(crate::Barrier::WORK_GROUP, level)?;
@@ -5045,7 +5093,6 @@ impl<W: Write> Writer<W> {
                         handle: base,
                         gctx: module.to_ctx(),
                         names: &self.names,
-                        access: crate::StorageAccess::empty(),
                         first_time: false,
                     };
 
@@ -5100,7 +5147,6 @@ impl<W: Write> Writer<W> {
                                     handle: member.ty,
                                     gctx: module.to_ctx(),
                                     names: &self.names,
-                                    access: crate::StorageAccess::empty(),
                                     first_time: false,
                                 };
                                 writeln!(
@@ -5139,7 +5185,6 @@ impl<W: Write> Writer<W> {
                         handle,
                         gctx: module.to_ctx(),
                         names: &self.names,
-                        access: crate::StorageAccess::empty(),
                         first_time: true,
                     };
                     writeln!(self.out, "typedef {ty_name} {name};")?;
@@ -5238,7 +5283,6 @@ template <typename A>
                 handle: constant.ty,
                 gctx: module.to_ctx(),
                 names: &self.names,
-                access: crate::StorageAccess::empty(),
                 first_time: false,
             };
             let name = &self.names[&NameKey::Constant(handle)];
@@ -6564,6 +6608,33 @@ template <typename A>
                 _ => {}
             },
 
+            // MSL has no matrix inverse function.
+            crate::MathFunction::Inverse => {
+                let crate::TypeInner::Matrix {
+                    columns, scalar, ..
+                } = *arg_ty
+                else {
+                    return Ok(());
+                };
+                let wrapped = WrappedFunction::Math {
+                    fun,
+                    arg_ty: (Some(columns), scalar),
+                };
+                if !self.wrapped_functions.insert(wrapped) {
+                    return Ok(());
+                }
+
+                let mut matrix_ty = String::new();
+                put_numeric_type(&mut matrix_ty, scalar, &[columns, columns])?;
+                back::inverse::write_inverse_function(
+                    &mut self.out,
+                    INVERSE_FUNCTION,
+                    columns,
+                    &matrix_ty,
+                    scalar.to_msl_name(),
+                )?;
+            }
+
             _ => {}
         }
         Ok(())
@@ -7312,7 +7383,6 @@ template <typename A>
                         handle: result.ty,
                         gctx: module.to_ctx(),
                         names: &self.names,
-                        access: crate::StorageAccess::empty(),
                         first_time: false,
                     };
                     write!(self.out, "{ty_name}")?;
@@ -7329,13 +7399,6 @@ template <typename A>
                     handle: arg.ty,
                     gctx: module.to_ctx(),
                     names: &self.names,
-                    access: match module.types[arg.ty].inner {
-                        crate::TypeInner::Image {
-                            class: crate::ImageClass::Storage { access, .. },
-                            ..
-                        } => access,
-                        _ => crate::StorageAccess::empty(),
-                    },
                     first_time: false,
                 };
                 let separator = separate(
@@ -7643,7 +7706,6 @@ template <typename A>
                         handle: ty,
                         gctx: module.to_ctx(),
                         names: &self.names,
-                        access: crate::StorageAccess::empty(),
                         first_time: false,
                     };
                     let resolved = options.resolve_local_binding(binding, in_mode)?;
@@ -7730,7 +7792,6 @@ template <typename A>
                             handle: ty,
                             gctx: module.to_ctx(),
                             names: &self.names,
-                            access: crate::StorageAccess::empty(),
                             first_time: true,
                         };
                         let binding = binding.ok_or_else(|| {
@@ -7904,7 +7965,6 @@ template <typename A>
                     handle: ty,
                     gctx: module.to_ctx(),
                     names: &self.names,
-                    access: crate::StorageAccess::empty(),
                     first_time: false,
                 };
 
@@ -8262,7 +8322,6 @@ template <typename A>
                         handle: module.global_variables[handle].ty,
                         gctx: module.to_ctx(),
                         names: &self.names,
-                        access: crate::StorageAccess::empty(),
                         first_time: false,
                     };
                     writeln!(
@@ -8594,7 +8653,6 @@ template <typename A>
                                 handle: arg.ty,
                                 gctx: module.to_ctx(),
                                 names: &self.names,
-                                access: crate::StorageAccess::empty(),
                                 first_time: false,
                             };
                             writeln!(

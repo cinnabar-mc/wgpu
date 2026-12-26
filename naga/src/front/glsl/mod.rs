@@ -13,6 +13,7 @@ To begin, take a look at the documentation for the [`Frontend`].
 */
 
 pub use ast::{Precision, Profile};
+pub use configuration::{Configuration, FunctionAlias, OpaqueType};
 pub use error::{Error, ErrorKind, ExpectedToken, ParseErrors};
 pub use token::TokenValue;
 
@@ -24,19 +25,26 @@ use parser::ParsingContext;
 
 mod ast;
 mod builtins;
+mod configuration;
 mod context;
 mod error;
 mod functions;
 mod lex;
 mod offset;
+#[cfg(test)]
+mod parameter_tests;
 mod parser;
 #[cfg(test)]
 mod parser_tests;
 mod token;
 mod types;
+mod value_layout;
 mod variables;
 
 type Result<T> = core::result::Result<T, Error>;
+
+const ATOMIC_AGGREGATE_ACCESS_ERROR: &str =
+    "Whole-value accesses to atomic structs and arrays are not supported";
 
 /// Per-shader options passed to [`parse`](Frontend::parse).
 ///
@@ -166,6 +174,9 @@ impl Default for ShaderMetadata {
 #[derive(Debug, Default)]
 pub struct Frontend {
     meta: ShaderMetadata,
+    configuration: Configuration,
+    function_aliases: FastHashMap<String, usize>,
+    logical_types: FastHashMap<String, String>,
 
     lookup_function: FastHashMap<String, FunctionDeclaration>,
     lookup_type: FastHashMap<String, Handle<Type>>,
@@ -177,6 +188,13 @@ pub struct Frontend {
     layouter: Layouter,
 
     errors: Vec<Error>,
+
+    /// Globals and struct fields accessed with `atomic*` functions, whose
+    /// scalar types become atomic once parsing is done.
+    atomic_upgrades: crate::front::atomic_upgrade::Upgrades,
+
+    /// Images whose native access was upgraded by an image atomic operation.
+    atomic_images: crate::arena::HandleSet<crate::GlobalVariable>,
 }
 
 impl Frontend {
@@ -185,9 +203,13 @@ impl Frontend {
 
         self.lookup_function.clear();
         self.lookup_type.clear();
+        self.logical_types.clear();
+        self.function_aliases.clear();
         self.global_variables.clear();
         self.entry_args.clear();
         self.layouter.clear();
+        self.atomic_upgrades = Default::default();
+        self.atomic_images.clear();
     }
 
     /// Parses a shader either outputting a shader [`Module`] or a list of
@@ -199,7 +221,18 @@ impl Frontend {
         options: &Options,
         source: &str,
     ) -> core::result::Result<Module, ParseErrors> {
+        self.parse_with_configuration(options, source, &Configuration::default())
+    }
+
+    /// Parses GLSL with caller-owned opaque types and independent builtin families.
+    pub fn parse_with_configuration(
+        &mut self,
+        options: &Options,
+        source: &str,
+        configuration: &Configuration,
+    ) -> core::result::Result<Module, ParseErrors> {
         self.reset(options.stage);
+        self.configuration = configuration.clone();
 
         let lexer = lex::Lexer::new(source, &options.defines);
         let mut ctx = ParsingContext::new(lexer);

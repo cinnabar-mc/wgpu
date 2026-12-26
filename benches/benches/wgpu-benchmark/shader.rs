@@ -484,6 +484,7 @@ pub fn backends(ctx: BenchmarkContext) -> anyhow::Result<Vec<SubBenchResult>> {
                         shader_stage: ep.stage,
                         entry_point: ep.name.clone(),
                         multiview: None,
+                        depth_loads: Default::default(),
                     };
 
                     if let Ok(mut writer) = naga::back::glsl::Writer::new(

@@ -658,6 +658,7 @@ impl super::Device {
         let source = 'outer: {
             use naga::back::glsl;
             let pipeline_options = glsl::PipelineOptions {
+                depth_loads: Default::default(),
                 shader_stage: naga_stage,
                 entry_point: stage.entry_point.to_owned(),
                 multiview: context

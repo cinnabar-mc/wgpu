@@ -9,9 +9,10 @@ use super::{
     Error, ErrorKind, Frontend, Result,
 };
 use crate::{
-    BinaryOperator, DerivativeAxis as Axis, DerivativeControl as Ctrl, Expression, Handle,
-    ImageClass, ImageDimension as Dim, ImageQuery, MathFunction, Module, RelationalFunction,
-    SampleLevel, Scalar, ScalarKind as Sk, Span, Type, TypeInner, UnaryOperator, VectorSize,
+    AtomicFunction, Barrier, BinaryOperator, DerivativeAxis as Axis, DerivativeControl as Ctrl,
+    Expression, Handle, ImageClass, ImageDimension as Dim, ImageQuery, MathFunction, Module,
+    RelationalFunction, SampleLevel, Scalar, ScalarKind as Sk, Span, SwizzleComponent, Type,
+    TypeInner, UnaryOperator, VectorSize,
 };
 
 impl crate::ScalarKind {
@@ -40,6 +41,8 @@ impl Module {
             ));
             parameters_info.push(ParameterInfo {
                 qualifier: ParameterQualifier::In,
+                storage_access: None,
+                restrict: false,
                 depth: false,
             });
         }
@@ -265,6 +268,51 @@ pub fn inject_builtin(
 
             texture_args_generator(TextureArgsOptions::SHADOW | variations.into(), f)
         }
+        "textureGather" | "textureGatherOffset" => {
+            // textureGather(gsampler2D[Array]/Cube[Array], P, [int comp])
+            // textureGather(sampler2D[Array]/Cube[Array]Shadow, P, float refZ)
+            // textureGatherOffset(gsampler2D[Array], P, ivec2 offset, [int comp])
+            // textureGatherOffset(sampler2D[Array]Shadow, P, float refZ, ivec2 offset)
+            let offset = name == "textureGatherOffset";
+            let f = |kind, dim, arrayed, multi, shadow| {
+                if multi || !matches!(dim, Dim::D2 | Dim::Cube) || (offset && dim == Dim::Cube) {
+                    return;
+                }
+
+                let class = match shadow {
+                    true => ImageClass::Depth { multi },
+                    false => ImageClass::Sampled { kind, multi },
+                };
+                let image = TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class,
+                };
+                let num_coords = image_dims_to_coords_size(dim) + arrayed as usize;
+
+                let mut args = vec![image, make_coords_arg(num_coords, Sk::Float)];
+                if shadow {
+                    args.push(TypeInner::Scalar(Scalar::F32));
+                }
+                if offset {
+                    args.push(make_coords_arg(2, Sk::Sint));
+                }
+
+                let builtin = MacroCall::TextureGather { offset, shadow };
+                if !shadow {
+                    let mut args = args.clone();
+                    args.push(TypeInner::Scalar(Scalar::I32));
+                    declaration
+                        .overloads
+                        .push(module.add_builtin(args, builtin));
+                }
+                declaration
+                    .overloads
+                    .push(module.add_builtin(args, builtin));
+            };
+
+            texture_args_generator(TextureArgsOptions::SHADOW | variations.into(), f)
+        }
         "textureSize" => {
             let f = |kind, dim, arrayed, multi, shadow| {
                 let class = match shadow {
@@ -454,7 +502,62 @@ pub fn inject_builtin(
             // Don't generate shadow nor multisampled images since they aren't supported
             texture_args_generator(variations.into(), f)
         }
+        "imageAtomicAdd"
+        | "imageAtomicMin"
+        | "imageAtomicMax"
+        | "imageAtomicAnd"
+        | "imageAtomicOr"
+        | "imageAtomicXor"
+        | "imageAtomicExchange"
+        | "imageAtomicCompSwap" => {
+            let fun = atomic_function(&name["imageAtomic".len()..]);
+            let compare = name == "imageAtomicCompSwap";
+            let f = |kind: Sk, dim, arrayed, _, _| {
+                // Atomics need 32-bit integer texels, and naga has no cube storage images
+                if dim == Dim::Cube || kind == Sk::Float {
+                    return;
+                }
+
+                let image = TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class: ImageClass::Storage {
+                        format: kind.dummy_storage_format(),
+                        access: crate::StorageAccess::LOAD | crate::StorageAccess::STORE,
+                    },
+                };
+                let coord_size = image_dims_to_coords_size(dim) + arrayed as usize;
+                let texel = TypeInner::Scalar(Scalar { kind, width: 4 });
+                let mut args = vec![image, make_coords_arg(coord_size, Sk::Sint), texel.clone()];
+                if compare {
+                    // `imageAtomicCompSwap(image, P, compare, data)`
+                    args.push(texel);
+                }
+
+                // Like GLSL's, these return the texel's original value.
+                declaration
+                    .overloads
+                    .push(module.add_builtin(args, MacroCall::ImageAtomic(fun)))
+            };
+
+            texture_args_generator(variations.into(), f)
+        }
         _ => {}
+    }
+}
+
+/// The operation of an `atomic*` or `imageAtomic*` built-in, given its name
+/// without that prefix (`Add`, `Or`, …). `CompSwap` maps to an exchange whose
+/// comparator the call fills in.
+fn atomic_function(operation: &str) -> AtomicFunction {
+    match operation {
+        "Add" => AtomicFunction::Add,
+        "Min" => AtomicFunction::Min,
+        "Max" => AtomicFunction::Max,
+        "And" => AtomicFunction::And,
+        "Or" => AtomicFunction::InclusiveOr,
+        "Xor" => AtomicFunction::ExclusiveOr,
+        _ => AtomicFunction::Exchange { compare: None },
     }
 }
 
@@ -478,32 +581,35 @@ fn inject_standard_builtins(
         match sampler {
             "sampler1D" | "sampler1DArray" | "sampler2D" | "sampler2DArray" | "sampler2DMS"
             | "sampler2DMSArray" | "sampler3D" | "samplerCube" | "samplerCubeArray" => {
-                declaration.overloads.push(module.add_builtin(
-                    vec![
-                        TypeInner::Image {
-                            dim: match sampler {
-                                "sampler1D" | "sampler1DArray" => Dim::D1,
-                                "sampler2D" | "sampler2DArray" | "sampler2DMS"
-                                | "sampler2DMSArray" => Dim::D2,
-                                "sampler3D" => Dim::D3,
-                                _ => Dim::Cube,
-                            },
-                            arrayed: matches!(
-                                sampler,
-                                "sampler1DArray"
-                                    | "sampler2DArray"
-                                    | "sampler2DMSArray"
-                                    | "samplerCubeArray"
-                            ),
-                            class: ImageClass::Sampled {
-                                kind,
-                                multi: matches!(sampler, "sampler2DMS" | "sampler2DMSArray"),
-                            },
-                        },
-                        TypeInner::Sampler { comparison: false },
-                    ],
-                    MacroCall::Sampler,
-                ));
+                let image = TypeInner::Image {
+                    dim: match sampler {
+                        "sampler1D" | "sampler1DArray" => Dim::D1,
+                        "sampler2D" | "sampler2DArray" | "sampler2DMS" | "sampler2DMSArray" => {
+                            Dim::D2
+                        }
+                        "sampler3D" => Dim::D3,
+                        _ => Dim::Cube,
+                    },
+                    arrayed: matches!(
+                        sampler,
+                        "sampler1DArray"
+                            | "sampler2DArray"
+                            | "sampler2DMSArray"
+                            | "samplerCubeArray"
+                    ),
+                    class: ImageClass::Sampled {
+                        kind,
+                        multi: matches!(sampler, "sampler2DMS" | "sampler2DMSArray"),
+                    },
+                };
+                for image in
+                    core::iter::once(image.clone()).chain(super::types::image_depth_type(&image))
+                {
+                    declaration.overloads.push(module.add_builtin(
+                        vec![image, TypeInner::Sampler { comparison: false }],
+                        MacroCall::Sampler,
+                    ));
+                }
                 return;
             }
             _ => (),
@@ -528,19 +634,16 @@ fn inject_standard_builtins(
                 "sampler1DArrayShadow" | "sampler2DArrayShadow" | "samplerCubeArrayShadow"
             );
 
-            for i in 0..2 {
-                let ty = TypeInner::Image {
-                    dim,
-                    arrayed,
-                    class: match i {
-                        0 => ImageClass::Sampled {
-                            kind: Sk::Float,
-                            multi: false,
-                        },
-                        _ => ImageClass::Depth { multi: false },
-                    },
-                };
-
+            let image = TypeInner::Image {
+                dim,
+                arrayed,
+                class: ImageClass::Sampled {
+                    kind: Sk::Float,
+                    multi: false,
+                },
+            };
+            for ty in core::iter::once(image.clone()).chain(super::types::image_depth_type(&image))
+            {
                 declaration.overloads.push(module.add_builtin(
                     vec![ty, TypeInner::Sampler { comparison: true }],
                     MacroCall::SamplerShadow,
@@ -1050,6 +1153,38 @@ fn inject_standard_builtins(
                     .push(module.add_builtin(args, MacroCall::Clamp(size)))
             }
         }
+        "memoryBarrier"
+        | "memoryBarrierShared"
+        | "memoryBarrierBuffer"
+        | "memoryBarrierImage"
+        | "memoryBarrierAtomicCounter"
+        | "groupMemoryBarrier" => {
+            let barrier = match name {
+                "memoryBarrierShared" => Barrier::WORK_GROUP,
+                "memoryBarrierBuffer" | "memoryBarrierAtomicCounter" => Barrier::STORAGE,
+                "memoryBarrierImage" => Barrier::TEXTURE | Barrier::STORAGE,
+                _ => Barrier::STORAGE | Barrier::WORK_GROUP | Barrier::TEXTURE,
+            };
+            let mut overload = module.add_builtin(Vec::new(), MacroCall::MemoryBarrier(barrier));
+            overload.void = true;
+            declaration.overloads.push(overload)
+        }
+        "atomicAdd" | "atomicMin" | "atomicMax" | "atomicAnd" | "atomicOr" | "atomicXor"
+        | "atomicExchange" | "atomicCompSwap" => {
+            let (macro_call, count) = match name {
+                "atomicCompSwap" => (MacroCall::AtomicCompSwap, 3),
+                _ => (
+                    MacroCall::Atomic(atomic_function(&name["atomic".len()..])),
+                    2,
+                ),
+            };
+            for scalar in [Scalar::I32, Scalar::U32] {
+                let mut overload =
+                    module.add_builtin(vec![TypeInner::Scalar(scalar); count], macro_call);
+                overload.parameters_info[0].qualifier = ParameterQualifier::InOut;
+                declaration.overloads.push(overload)
+            }
+        }
         "barrier" => declaration
             .overloads
             .push(module.add_builtin(Vec::new(), MacroCall::Barrier)),
@@ -1407,8 +1542,36 @@ fn inject_common_builtin(
                 declaration.overloads.push(module.add_builtin(args, fun))
             }
         }
-        // TODO: https://github.com/gfx-rs/naga/issues/2526
-        // "modf" | "frexp" => { ... }
+        "modf" | "frexp" => {
+            // bits layout
+            // bit 0 through 1 - dims
+            for bits in 0..0b100 {
+                let size = match bits {
+                    0b00 => None,
+                    0b01 => Some(VectorSize::Bi),
+                    0b10 => Some(VectorSize::Tri),
+                    _ => Some(VectorSize::Quad),
+                };
+                let ty = |scalar| match size {
+                    Some(size) => TypeInner::Vector { size, scalar },
+                    None => TypeInner::Scalar(scalar),
+                };
+
+                let (fun, out_scalar) = match name {
+                    "modf" => (MathFunction::Modf, float_scalar),
+                    "frexp" => (MathFunction::Frexp, Scalar::I32),
+                    _ => unreachable!(),
+                };
+
+                let mut overload = module.add_builtin(
+                    vec![ty(float_scalar), ty(out_scalar)],
+                    MacroCall::MathFunctionWithOut(fun),
+                );
+                overload.parameters_info[1].qualifier = ParameterQualifier::Out;
+
+                declaration.overloads.push(overload)
+            }
+        }
         "cross" => {
             let args = vec![
                 TypeInner::Vector {
@@ -1566,6 +1729,10 @@ pub enum MacroCall {
         shadow: bool,
         level_type: TextureLevelType,
     },
+    TextureGather {
+        offset: bool,
+        shadow: bool,
+    },
     TextureSize {
         arrayed: bool,
     },
@@ -1575,6 +1742,10 @@ pub enum MacroCall {
     },
     ImageStore,
     MathFunction(MathFunction),
+    /// A math function (`Modf` or `Frexp`) whose result is a predeclared
+    /// struct: the first member is returned and the second member is stored
+    /// to the last, `out`, argument.
+    MathFunctionWithOut(MathFunction),
     FindLsbUint,
     FindMsbUint,
     SubgroupBallotFindLsb,
@@ -1591,6 +1762,17 @@ pub enum MacroCall {
     BitCast(Sk),
     Derivate(Axis, Ctrl),
     Barrier,
+    /// `memoryBarrier*()` and `groupMemoryBarrier()`.
+    MemoryBarrier(Barrier),
+    /// `atomic*(inout mem, data)`. The memory argument is passed as a pointer
+    /// into a buffer or `shared` variable, whose type is upgraded to atomic.
+    Atomic(AtomicFunction),
+    /// `atomicCompSwap(inout mem, compare, data)`.
+    AtomicCompSwap,
+    /// `imageAtomic*(image, coord, data)` or
+    /// `imageAtomicCompSwap(image, coord, compare, data)`, which return the
+    /// texel's original value.
+    ImageAtomic(AtomicFunction),
     /// SmoothStep needs a separate variant because it might need it's inputs
     /// to be splatted depending on the overload
     SmoothStep {
@@ -1602,6 +1784,7 @@ pub enum MacroCall {
 impl MacroCall {
     /// Adds the necessary expressions and statements to the passed body and
     /// finally returns the final expression with the correct result
+    #[allow(clippy::large_stack_frames)] // TODO(https://github.com/gfx-rs/wgpu/issues/9456)
     pub fn call(
         &self,
         frontend: &mut Frontend,
@@ -1724,13 +1907,153 @@ impl MacroCall {
 
                 // Now go back and look for optional bias arg (if available)
                 if let TextureLevelType::None = level_type {
-                    level = args
-                        .get(num_args)
-                        .copied()
-                        .map_or(SampleLevel::Auto, SampleLevel::Bias);
+                    level = if frontend.meta.stage == crate::ShaderStage::Fragment {
+                        args.get(num_args)
+                            .copied()
+                            .map_or(SampleLevel::Auto, SampleLevel::Bias)
+                    } else if args.get(num_args).is_some() {
+                        return Err(Error {
+                            kind: ErrorKind::SemanticError(
+                                "Texture bias is only supported in fragment shaders".into(),
+                            ),
+                            meta,
+                        });
+                    } else {
+                        SampleLevel::Zero
+                    };
                 }
 
                 texture_call(ctx, args[0], level, comps, texture_offset, meta)?
+            }
+
+            MacroCall::TextureGather { offset, shadow } => {
+                let Some(sampler) = ctx.samplers.get(&args[0]).copied() else {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError("Bad call".into()),
+                        meta,
+                    });
+                };
+                let (size, arrayed) = match *ctx.resolve_type(args[0], meta)? {
+                    TypeInner::Image {
+                        dim: Dim::Cube,
+                        arrayed,
+                        ..
+                    } => (VectorSize::Tri, arrayed),
+                    TypeInner::Image { arrayed, .. } => (VectorSize::Bi, arrayed),
+                    _ => unreachable!(),
+                };
+
+                // The array layer, if any, is the last coordinate component
+                let (mut coordinate, array_index) = if arrayed {
+                    let coordinate = ctx.vector_resize(size, args[1], Span::default())?;
+                    let mut array_index = ctx.add_expression(
+                        Expression::AccessIndex {
+                            base: args[1],
+                            index: size as u32,
+                        },
+                        Span::default(),
+                    )?;
+                    let half = ctx.add_expression(
+                        Expression::Literal(crate::Literal::F32(0.5)),
+                        Span::default(),
+                    )?;
+                    array_index = ctx.add_expression(
+                        Expression::Binary {
+                            op: BinaryOperator::Add,
+                            left: array_index,
+                            right: half,
+                        },
+                        Span::default(),
+                    )?;
+                    array_index = ctx.add_expression(
+                        Expression::Math {
+                            fun: MathFunction::Floor,
+                            arg: array_index,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                        Span::default(),
+                    )?;
+                    ctx.conversion(&mut array_index, meta, Scalar::I32)?;
+                    (coordinate, Some(array_index))
+                } else {
+                    (args[1], None)
+                };
+
+                let mut extra_args = args[2..].iter().copied();
+                let depth_ref = if shadow { extra_args.next() } else { None };
+                let mut texel_offset = if offset { extra_args.next() } else { None };
+                if let Some(offset) = texel_offset {
+                    if !ctx.local_expression_kind_tracker.is_const(offset) {
+                        // Gather uses level zero, so normalize the offset by its texel size.
+                        let zero =
+                            ctx.add_expression(Expression::Literal(crate::Literal::I32(0)), meta)?;
+                        let mut dimensions = ctx.add_expression(
+                            Expression::ImageQuery {
+                                image: args[0],
+                                query: ImageQuery::Size { level: Some(zero) },
+                            },
+                            meta,
+                        )?;
+                        ctx.conversion(&mut dimensions, meta, Scalar::F32)?;
+                        let mut offset = offset;
+                        ctx.conversion(&mut offset, meta, Scalar::F32)?;
+                        let normalized_offset = ctx.add_expression(
+                            Expression::Binary {
+                                op: BinaryOperator::Divide,
+                                left: offset,
+                                right: dimensions,
+                            },
+                            meta,
+                        )?;
+                        coordinate = ctx.add_expression(
+                            Expression::Binary {
+                                op: BinaryOperator::Add,
+                                left: coordinate,
+                                right: normalized_offset,
+                            },
+                            meta,
+                        )?;
+                        texel_offset = None;
+                    }
+                }
+
+                // The component to gather must be a constant expression in 0..=3
+                let component = match extra_args.next() {
+                    None => SwizzleComponent::X,
+                    Some(comp) => match ctx
+                        .module
+                        .to_ctx()
+                        .get_const_val_from::<u32, _>(comp, &ctx.expressions)
+                    {
+                        Ok(index @ 0..=3) => SwizzleComponent::XYZW[index as usize],
+                        _ => {
+                            return Err(Error {
+                                kind: ErrorKind::SemanticError(
+                                    "textureGather component must be a constant expression in the range [0, 3]"
+                                        .into(),
+                                ),
+                                meta,
+                            })
+                        }
+                    },
+                };
+
+                ctx.add_expression(
+                    Expression::ImageSample {
+                        image: args[0],
+                        sampler,
+                        gather: Some(component),
+                        coordinate,
+                        array_index,
+                        offset: texel_offset,
+                        level: SampleLevel::Zero,
+                        depth_ref,
+                        clamp_to_edge: false,
+                    },
+                    meta,
+                )?
             }
 
             MacroCall::TextureSize { arrayed } => {
@@ -1856,6 +2179,54 @@ impl MacroCall {
                 },
                 Span::default(),
             )?,
+            MacroCall::MathFunctionWithOut(fun) => {
+                let (size, scalar) = match *ctx.resolve_type(args[0], meta)? {
+                    TypeInner::Scalar(scalar) => (None, scalar),
+                    TypeInner::Vector { size, scalar } => (Some(size), scalar),
+                    _ => unreachable!(),
+                };
+                ctx.module.generate_predeclared_type(match fun {
+                    MathFunction::Modf => crate::PredeclaredType::ModfResult { size, scalar },
+                    MathFunction::Frexp => crate::PredeclaredType::FrexpResult { size, scalar },
+                    _ => unreachable!(),
+                });
+
+                let result = ctx.add_expression(
+                    Expression::Math {
+                        fun,
+                        arg: args[0],
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                    Span::default(),
+                )?;
+                let mut out_value = ctx.add_expression(
+                    Expression::AccessIndex {
+                        base: result,
+                        index: 1,
+                    },
+                    Span::default(),
+                )?;
+                if fun == MathFunction::Frexp {
+                    ctx.forced_conversion(&mut out_value, meta, Scalar::I32)?;
+                }
+                ctx.emit_restart();
+                ctx.body.push(
+                    crate::Statement::Store {
+                        pointer: args[1],
+                        value: out_value,
+                    },
+                    meta,
+                );
+                ctx.add_expression(
+                    Expression::AccessIndex {
+                        base: result,
+                        index: 0,
+                    },
+                    Span::default(),
+                )?
+            }
             mc @ (MacroCall::FindLsbUint | MacroCall::FindMsbUint) => {
                 let fun = match mc {
                     MacroCall::FindLsbUint => MathFunction::FirstTrailingBit,
@@ -2080,12 +2451,187 @@ impl MacroCall {
                 },
                 Span::default(),
             )?,
-            MacroCall::Barrier => {
+            MacroCall::MemoryBarrier(barrier) => {
+                if !frontend.meta.stage.compute_like() {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError(
+                            "GLSL memory barriers are only supported in compute shaders".into(),
+                        ),
+                        meta,
+                    });
+                }
                 ctx.emit_restart();
+                ctx.body
+                    .push(crate::Statement::MemoryBarrier(barrier), meta);
+                return Ok(None);
+            }
+            MacroCall::Atomic(fun) => {
+                frontend.record_atomic_access(ctx, args[0], meta)?;
+                let ty = ctx.resolve_type_handle(args[1], meta)?;
+                ctx.emit_end();
+                let result = ctx.add_expression(
+                    Expression::AtomicResult {
+                        ty,
+                        comparison: false,
+                    },
+                    meta,
+                )?;
                 ctx.body.push(
-                    crate::Statement::ControlBarrier(crate::Barrier::all()),
+                    crate::Statement::Atomic {
+                        pointer: args[0],
+                        fun,
+                        value: args[1],
+                        result: Some(result),
+                    },
                     meta,
                 );
+                ctx.emit_start();
+                result
+            }
+            MacroCall::AtomicCompSwap => {
+                frontend.record_atomic_access(ctx, args[0], meta)?;
+                let TypeInner::Scalar(scalar) = *ctx.resolve_type(args[1], meta)? else {
+                    unreachable!("atomicCompSwap overloads take scalars");
+                };
+                let ty = ctx.module.generate_predeclared_type(
+                    crate::PredeclaredType::AtomicCompareExchangeWeakResult(scalar),
+                );
+                let scalar_ty = ctx.resolve_type_handle(args[1], meta)?;
+                let local = ctx.locals.append(
+                    crate::LocalVariable {
+                        name: None,
+                        ty: scalar_ty,
+                        init: None,
+                    },
+                    meta,
+                );
+                let pointer = ctx.add_expression(Expression::LocalVariable(local), meta)?;
+                ctx.emit_end();
+                let outer_body = core::mem::take(&mut ctx.body);
+                let result = ctx.add_expression(
+                    Expression::AtomicResult {
+                        ty,
+                        comparison: true,
+                    },
+                    meta,
+                )?;
+                ctx.body.push(
+                    crate::Statement::Atomic {
+                        pointer: args[0],
+                        fun: AtomicFunction::Exchange {
+                            compare: Some(args[1]),
+                        },
+                        value: args[2],
+                        result: Some(result),
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                let old_value = ctx.add_expression(
+                    Expression::AccessIndex {
+                        base: result,
+                        index: 0,
+                    },
+                    meta,
+                )?;
+                let exchanged = ctx.add_expression(
+                    Expression::AccessIndex {
+                        base: result,
+                        index: 1,
+                    },
+                    meta,
+                )?;
+                let mismatch = ctx.add_expression(
+                    Expression::Binary {
+                        op: BinaryOperator::NotEqual,
+                        left: old_value,
+                        right: args[1],
+                    },
+                    meta,
+                )?;
+                let done = ctx.add_expression(
+                    Expression::Binary {
+                        op: BinaryOperator::LogicalOr,
+                        left: exchanged,
+                        right: mismatch,
+                    },
+                    meta,
+                )?;
+                ctx.emit_end();
+                ctx.body.push(
+                    crate::Statement::Store {
+                        pointer,
+                        value: old_value,
+                    },
+                    meta,
+                );
+                // Only retry when the comparison matched but the weak exchange failed.
+                ctx.body.push(
+                    crate::Statement::If {
+                        condition: done,
+                        accept: crate::Block::from_vec(vec![crate::Statement::Break]),
+                        reject: crate::Block::new(),
+                    },
+                    meta,
+                );
+                let body = core::mem::replace(&mut ctx.body, outer_body);
+                ctx.body.push(
+                    crate::Statement::Loop {
+                        body,
+                        continuing: crate::Block::new(),
+                        break_if: None,
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                ctx.add_expression(Expression::Load { pointer }, meta)?
+            }
+            MacroCall::ImageAtomic(fun) => {
+                frontend.allow_image_atomics(ctx, args[0], meta)?;
+                let comps = frontend.coordinate_components(ctx, args[0], args[1], None, meta)?;
+                let (fun, value) = match args[2..] {
+                    [value] => (fun, value),
+                    // Naga's image compare-exchange is strong, like GLSL's.
+                    [compare, value] => (
+                        AtomicFunction::Exchange {
+                            compare: Some(compare),
+                        },
+                        value,
+                    ),
+                    _ => unreachable!("imageAtomic overloads take one or two values"),
+                };
+                let ty = ctx.resolve_type_handle(value, meta)?;
+                ctx.emit_end();
+                let result = ctx.add_expression(
+                    Expression::AtomicResult {
+                        ty,
+                        comparison: false,
+                    },
+                    meta,
+                )?;
+                ctx.body.push(
+                    crate::Statement::ImageAtomic {
+                        image: args[0],
+                        coordinate: comps.coordinate,
+                        array_index: comps.array_index,
+                        fun,
+                        value,
+                        result: Some(result),
+                    },
+                    meta,
+                );
+                ctx.emit_start();
+                result
+            }
+            MacroCall::Barrier => {
+                // GLSL's `barrier()` synchronizes the invocations of a workgroup and
+                // orders accesses to `shared` variables, like glslang's
+                // `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`.
+                // `Barrier::all()` would also request a subgroup barrier, which needs
+                // the `SUBGROUP_BARRIER` capability.
+                ctx.emit_restart();
+                ctx.body
+                    .push(crate::Statement::ControlBarrier(Barrier::WORK_GROUP), meta);
                 return Ok(None);
             }
             MacroCall::SmoothStep { splatted } => {
@@ -2153,6 +2699,101 @@ struct CoordComponents {
     depth_ref: Option<Handle<Expression>>,
     array_index: Option<Handle<Expression>>,
     used_extra: bool,
+}
+
+impl Frontend {
+    /// Notes the global variable and struct fields that `pointer`, the memory
+    /// argument of an `atomic*` call, points into, so that their scalar types
+    /// are upgraded to atomics after parsing. Returns the type `pointer` points to.
+    fn record_atomic_access(
+        &mut self,
+        ctx: &Context,
+        pointer: Handle<Expression>,
+        meta: Span,
+    ) -> Result<Handle<Type>> {
+        let unsupported = |what: &str| Error {
+            kind: ErrorKind::SemanticError(
+                alloc::format!("atomic operations need a buffer or shared scalar, not {what}")
+                    .into(),
+            ),
+            meta,
+        };
+        match ctx.expressions[pointer] {
+            Expression::Access { base, .. } => {
+                let ty = self.record_atomic_access(ctx, base, meta)?;
+                match ctx.module.types[ty].inner {
+                    TypeInner::Array { base, .. } => Ok(base),
+                    _ => Err(unsupported("a vector or matrix component")),
+                }
+            }
+            Expression::AccessIndex { base, index } => {
+                let ty = self.record_atomic_access(ctx, base, meta)?;
+                match ctx.module.types[ty].inner {
+                    TypeInner::Struct { ref members, .. } => {
+                        self.atomic_upgrades.insert_field(ty, index as usize);
+                        Ok(members[index as usize].ty)
+                    }
+                    TypeInner::Array { base, .. } => Ok(base),
+                    _ => Err(unsupported("a vector or matrix component")),
+                }
+            }
+            Expression::GlobalVariable(global) => {
+                let var = &ctx.module.global_variables[global];
+                match var.space {
+                    crate::AddressSpace::Storage { .. } | crate::AddressSpace::WorkGroup => {
+                        self.atomic_upgrades.insert_global(global);
+                        Ok(var.ty)
+                    }
+                    _ => Err(unsupported("a variable in this address space")),
+                }
+            }
+            _ => Err(unsupported("a local value")),
+        }
+    }
+
+    /// Adds atomic access to the storage image `image`, the global variable
+    /// an `imageAtomic*` call operates on.
+    fn allow_image_atomics(
+        &mut self,
+        ctx: &mut Context,
+        image: Handle<Expression>,
+        meta: Span,
+    ) -> Result<()> {
+        let Expression::GlobalVariable(global) = ctx.expressions[image] else {
+            return Err(Error {
+                kind: ErrorKind::SemanticError(
+                    "image atomic operations need a global image".into(),
+                ),
+                meta,
+            });
+        };
+        let ty = &ctx.module.types[ctx.module.global_variables[global].ty];
+        let TypeInner::Image {
+            dim,
+            arrayed,
+            class: ImageClass::Storage { format, access },
+        } = ty.inner
+        else {
+            unreachable!("imageAtomic overloads take storage images");
+        };
+        if access.contains(crate::StorageAccess::ATOMIC) {
+            return Ok(());
+        }
+        let atomic = Type {
+            name: ty.name.clone(),
+            inner: TypeInner::Image {
+                dim,
+                arrayed,
+                class: ImageClass::Storage {
+                    format,
+                    access: access | crate::StorageAccess::ATOMIC,
+                },
+            },
+        };
+        ctx.module.global_variables[global].ty = ctx.module.types.insert(atomic, meta);
+        self.atomic_images.insert(global);
+        Ok(())
+    }
 }
 
 impl Frontend {
@@ -2255,8 +2896,7 @@ impl Frontend {
     }
 }
 
-/// Helper function to cast a expression holding a sampled image to a
-/// depth image.
+/// Converts image storage to depth while preserving its source type identity.
 pub fn sampled_to_depth(
     ctx: &mut Context,
     image: Handle<Expression>,
@@ -2269,7 +2909,6 @@ pub fn sampled_to_depth(
         Expression::FunctionArgument(i) => {
             // Mark the function argument as carrying a depth texture
             ctx.parameters_info[i as usize].depth = true;
-            // NOTE: We need to later also change the parameter type
             &mut ctx.arguments[i as usize].ty
         }
         _ => {
@@ -2281,47 +2920,9 @@ pub fn sampled_to_depth(
         }
     };
 
-    match ctx.module.types[*ty].inner {
-        // Update the image class to depth in case it already isn't
-        TypeInner::Image {
-            class,
-            dim,
-            arrayed,
-        } => match class {
-            ImageClass::Sampled { multi, .. } => {
-                *ty = ctx.module.types.insert(
-                    Type {
-                        name: None,
-                        inner: TypeInner::Image {
-                            dim,
-                            arrayed,
-                            class: ImageClass::Depth { multi },
-                        },
-                    },
-                    Span::default(),
-                )
-            }
-            ImageClass::Depth { .. } => {}
-            // Other image classes aren't allowed to be transformed to depth
-            ImageClass::Storage { .. } => errors.push(Error {
-                kind: ErrorKind::SemanticError("Not a texture".into()),
-                meta,
-            }),
-            ImageClass::External => unreachable!(),
-        },
-        _ => errors.push(Error {
-            kind: ErrorKind::SemanticError("Not a texture".into()),
-            meta,
-        }),
-    };
-
-    // Copy the handle to allow borrowing the `ctx` again
-    let ty = *ty;
-
-    // If the image was passed through a function argument we also need to change
-    // the corresponding parameter
-    if let Expression::FunctionArgument(i) = ctx[image] {
-        ctx.parameters[i as usize] = ty;
+    match super::types::promote_depth_type(&mut ctx.module.types, *ty, meta) {
+        Ok(depth) => *ty = depth,
+        Err(error) => errors.push(error),
     }
 }
 
