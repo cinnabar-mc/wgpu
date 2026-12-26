@@ -42,6 +42,32 @@ Bottom level categories:
 
 ## Unreleased
 
+### Changes
+
+#### General
+
+- Cinnabar reports device loss during polling, recovers from staging and bind group allocation failures, and reuses staging buffers and pass recordings.
+
+#### naga
+
+- Support shader-pack GLSL overloads, opaque types, layout conversions, constant expressions, atomics, barriers and texture operations across shader backends.
+
+#### Vulkan
+
+- Share framebuffers, retain swapchain views on their owning device and work around shader compiler faults on Mali, PowerVR and Adreno.
+
+#### Metal
+
+- Pace FIFO with a display link, optionally present the newest completed Immediate frame asynchronously, and make texture atomics visible across passes.
+
+#### DX12
+
+- Cache compiled FXC and dynamic DXC shaders in `WGPU_DX12_SHADER_CACHE_DIR` and check DXGI tearing support before offering Immediate presentation.
+
+#### GLES / OpenGL
+
+- Support native texture views and distinct samplers, wait for busy WGL contexts and probe Adreno without requesting robust access.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes
