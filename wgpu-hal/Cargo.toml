@@ -152,6 +152,7 @@ dx12 = [
     "dep:ordered-float",
     "dep:profiling",
     "dep:range-alloc",
+    "dep:sha2",
     "dep:windows-core",
     "gpu-allocator/d3d12",
     "naga/hlsl-out",
@@ -168,6 +169,7 @@ dx12 = [
     "windows/Win32_Security",
     "windows/Win32_System_Diagnostics_Debug",
     "windows/Win32_System_Kernel",
+    "windows/Win32_System_LibraryLoader",
     "windows/Win32_System_Performance",
     "windows/Win32_System_Threading",
     "windows/Win32_UI_WindowsAndMessaging",
@@ -284,6 +286,7 @@ windows-result = { workspace = true, optional = true }
 # Backend: Dx12
 bit-set = { workspace = true, optional = true }
 range-alloc = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 # backend: GLES
 glutin_wgl_sys = { workspace = true, optional = true }
 
@@ -363,4 +366,5 @@ cfg_aliases.workspace = true
 env_logger.workspace = true
 glam.workspace = true # for ray-traced-triangle example
 naga = { workspace = true, features = ["wgsl-in", "termcolor"] }
+sha2.workspace = true # for the DX12 disk cache tests, which run on every native platform
 winit.workspace = true # for "halmark" example

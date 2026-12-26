@@ -250,6 +250,10 @@ extern crate std;
 /// DirectX12 API internals.
 #[cfg(dx12)]
 pub mod dx12;
+// Runs the platform-independent cache tests where the DX12 backend is not built.
+#[cfg(all(test, native, not(dx12)))]
+#[path = "dx12/disk_cache.rs"]
+mod dx12_disk_cache;
 /// GLES API internals.
 #[cfg(gles)]
 pub mod gles;

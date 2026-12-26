@@ -82,6 +82,7 @@ mod command;
 mod conv;
 mod descriptor;
 mod device;
+mod disk_cache;
 mod instance;
 mod pipeline_desc;
 mod sampler;
