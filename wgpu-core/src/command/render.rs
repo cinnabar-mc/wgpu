@@ -18,7 +18,9 @@ use crate::{
         draw::validate_mesh_draw_multiview,
         memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState, TextureSurfaceDiscard},
         pass::{self, flush_bindings_helper, ImmediateState},
-        pass_base, pass_try,
+        pass_base,
+        pass_recorder::PassRecorder,
+        pass_try,
         query::{
             end_occlusion_query, end_pipeline_statistics_query, record_pass_timestamp_writes,
             validate_and_begin_occlusion_query, validate_and_begin_pipeline_statistics_query,
@@ -2263,8 +2265,10 @@ impl RenderPass {
     }
 }
 
+/// Record a pass to discover its barriers before replay. Multi-draw setup needs a separate buffer.
 pub(super) fn encode_render_pass(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
+    recorder: &mut PassRecorder,
     mut base: BasePass<ArcRenderCommand, Infallible>,
     color_attachments: ColorAttachments<Arc<TextureView>>,
     mut depth_stencil_attachment: Option<
@@ -2280,17 +2284,8 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    debug_assert!(recorder.is_empty());
+    let raw_encoder: &mut dyn hal::DynCommandEncoder = recorder;
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2685,63 +2680,62 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
-    let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
-
-    {
-        let transit = encoder
-            .open_pass(hal_label(
-                Some("(wgpu internal) Pre Pass"),
-                device.instance_flags,
-            ))
+    let encoder = &mut parent_state.raw_encoder;
+    // Metal's ICB setup must run before its consuming pass. Keep other passes' barriers inline.
+    let needs_icb_setup = recorder.needs_icb_setup(device.backend());
+    if needs_icb_setup {
+        encoder.close_if_open().map_pass_err(pass_scope)?;
+        let pass = encoder.open_if_closed().map_pass_err(pass_scope)?;
+        // SAFETY: The trackers and snatch guard retain every recorded resource.
+        unsafe { recorder.replay(pass) }
+            .map_err(|e| device.handle_hal_error(e))
             .map_pass_err(pass_scope)?;
+        encoder.close().map_pass_err(pass_scope)?;
+    }
+    let raw = encoder.open_if_closed().map_pass_err(pass_scope)?;
 
-        // If this pass reads any surfaces that were discarded by a previous
-        // pass in the same command buffer, initialize them.
-        fixup_discarded_surfaces(
-            pending_discard_init_fixups.into_iter(),
-            transit,
-            &mut tracker.textures,
-            device,
-            parent_state.snatch_guard,
-        );
+    fixup_discarded_surfaces(
+        pending_discard_init_fixups.into_iter(),
+        raw,
+        &mut tracker.textures,
+        device,
+        parent_state.snatch_guard,
+    );
 
-        pending_query_resets
-            .reset_queries(transit, parent_state.snatch_guard)
+    pending_query_resets
+        .reset_queries(raw, parent_state.snatch_guard)
+        .map_pass_err(pass_scope)?;
+
+    CommandEncoder::insert_barriers_from_scope(raw, tracker, &scope, parent_state.snatch_guard);
+
+    if let Some(indirect_validation) = &device.indirect_validation {
+        indirect_validation
+            .draw
+            .inject_validation_pass(
+                device,
+                parent_state.snatch_guard,
+                parent_state.indirect_draw_validation_resources,
+                parent_state.temp_resources,
+                raw,
+                indirect_draw_validation_batcher,
+            )
             .map_pass_err(pass_scope)?;
-
-        CommandEncoder::insert_barriers_from_scope(
-            transit,
-            tracker,
-            &scope,
-            parent_state.snatch_guard,
-        );
-
-        if let Some(ref indirect_validation) = device.indirect_validation {
-            indirect_validation
-                .draw
-                .inject_validation_pass(
-                    device,
-                    parent_state.snatch_guard,
-                    parent_state.indirect_draw_validation_resources,
-                    parent_state.temp_resources,
-                    transit,
-                    indirect_draw_validation_batcher,
-                )
-                .map_pass_err(pass_scope)?;
-        }
-
-        // Backends may have deferred setup work for the pass's indirect
-        // multi-draws (e.g. Metal indirect-command-buffer generation); encode
-        // it after indirect validation so it reads validated draw arguments.
-        unsafe { transit.encode_deferred_multi_draws() };
     }
 
-    encoder.close_and_swap().map_pass_err(pass_scope)?;
+    if needs_icb_setup {
+        // SAFETY: This buffer runs after validation and before the multi-draw pass.
+        unsafe { raw.encode_deferred_multi_draws() };
+        encoder.close_and_swap().map_pass_err(pass_scope)?;
+    } else {
+        // SAFETY: The trackers and snatch guard retain every recorded resource.
+        unsafe { recorder.replay(raw) }
+            .map_err(|e| device.handle_hal_error(e))
+            .map_pass_err(pass_scope)?;
+    }
 
     Ok(())
 }
@@ -3286,94 +3280,32 @@ fn multi_draw_indirect(
     }
 
     if validate_indirect {
-        struct DrawData {
-            buffer_index: usize,
-            offset: u64,
-            count: u32,
-        }
-
-        struct DrawContext<'a> {
-            raw_encoder: &'a mut dyn hal::DynCommandEncoder,
-            device: &'a Device,
-
-            indirect_draw_validation_resources: &'a mut crate::indirect_validation::DrawResources,
-            indirect_draw_validation_batcher: &'a mut crate::indirect_validation::DrawBatcher,
-
-            indirect_buffer: Arc<Buffer>,
-            family: DrawCommandFamily,
-            vertex_or_index_limit: u64,
-            instance_limit: u64,
-        }
-
-        impl<'a> DrawContext<'a> {
-            fn add(&mut self, offset: u64) -> Result<DrawData, DeviceError> {
-                let (dst_resource_index, dst_offset) = self.indirect_draw_validation_batcher.add(
-                    self.indirect_draw_validation_resources,
-                    self.device,
-                    &self.indirect_buffer,
-                    offset,
-                    self.family,
-                    self.vertex_or_index_limit,
-                    self.instance_limit,
-                )?;
-                Ok(DrawData {
-                    buffer_index: dst_resource_index,
-                    offset: dst_offset,
-                    count: 1,
-                })
-            }
-            fn draw(&mut self, draw_data: DrawData) {
-                let dst_buffer = self
-                    .indirect_draw_validation_resources
-                    .get_dst_buffer(draw_data.buffer_index);
-                draw(
-                    self.raw_encoder,
-                    self.family,
-                    dst_buffer,
-                    draw_data.offset,
-                    draw_data.count,
-                );
-            }
-        }
-
-        let mut draw_ctx = DrawContext {
-            raw_encoder: state.pass.base.raw_encoder,
-            device: state.pass.base.device,
-            indirect_draw_validation_resources: state.pass.base.indirect_draw_validation_resources,
-            indirect_draw_validation_batcher,
-            indirect_buffer,
-            family,
-            vertex_or_index_limit: if family == DrawCommandFamily::DrawIndexed {
-                state.index.limit
-            } else {
-                state.vertex.limits.vertex_limit
-            },
-            instance_limit: state.vertex.limits.instance_limit,
+        let vertex_or_index_limit = if family == DrawCommandFamily::DrawIndexed {
+            state.index.limit
+        } else {
+            state.vertex.limits.vertex_limit
         };
-
-        let mut current_draw_data = draw_ctx.add(offset)?;
-
-        for i in 1..count {
-            let draw_data = draw_ctx.add(offset + stride * i as u64)?;
-
-            if draw_data.buffer_index == current_draw_data.buffer_index {
-                #[cfg(debug_assertions)]
-                {
-                    let dst_stride =
-                        get_dst_stride_of_indirect_args(state.pass.base.device.backend(), family);
-                    debug_assert_eq!(
-                        draw_data.offset,
-                        current_draw_data.offset + dst_stride * current_draw_data.count as u64
-                    );
-                }
-                current_draw_data.count += 1;
-            } else {
-                draw_ctx.draw(current_draw_data);
-                current_draw_data = draw_data;
-            }
-        }
-
-        draw_ctx.draw(current_draw_data);
+        let instance_limit = state.vertex.limits.instance_limit;
+        let raw_encoder = &mut *state.pass.base.raw_encoder;
+        indirect_draw_validation_batcher.add_range(
+            state.pass.base.indirect_draw_validation_resources,
+            state.pass.base.device,
+            &indirect_buffer,
+            offset,
+            count,
+            family,
+            vertex_or_index_limit,
+            instance_limit,
+            |resources, buffer_index, dst_offset, run| {
+                draw(
+                    raw_encoder,
+                    family,
+                    resources.get_dst_buffer(buffer_index),
+                    dst_offset,
+                    run,
+                );
+            },
+        )?;
     } else {
         draw(
             state.pass.base.raw_encoder,

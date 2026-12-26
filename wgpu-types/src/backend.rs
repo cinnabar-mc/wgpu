@@ -554,6 +554,11 @@ impl Dx12AgilitySDK {
 /// Configuration for the DX12 backend.
 ///
 /// Part of [`BackendOptions`].
+///
+/// When the `WGPU_DX12_SHADER_CACHE_DIR` environment variable holds an absolute path as the
+/// instance is created, shaders compiled by FXC or [dynamic DXC](Dx12Compiler::DynamicDxc) are
+/// kept in that directory across runs. Their bytecode is handed to the driver, so only trusted
+/// users should be able to write there.
 #[derive(Clone, Debug, Eq, PartialEq, ConstDefault!)]
 pub struct Dx12BackendOptions {
     /// Which DX12 shader compiler to use.

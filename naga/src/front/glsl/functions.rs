@@ -1,4 +1,5 @@
 use alloc::{
+    borrow::Cow,
     format,
     string::{String, ToString},
     vec,
@@ -8,16 +9,17 @@ use core::iter;
 
 use super::{
     ast::*,
-    builtins::{inject_builtin, sampled_to_depth},
+    builtins::{inject_builtin, sampled_to_depth, MacroCall},
     context::{Context, ExprPos, StmtContext},
     error::{Error, ErrorKind},
     types::scalar_components,
+    value_layout::convert_value_layout,
     Frontend, Result,
 };
 use crate::{
-    front::glsl::types::type_power, proc::ensure_block_returns, AddressSpace, Block, EntryPoint,
-    Expression, Function, FunctionArgument, FunctionResult, Handle, Literal, LocalVariable, Scalar,
-    ScalarKind, Span, Statement, StructMember, Type, TypeInner,
+    front::glsl::types::type_power, proc::ensure_block_returns_value, AddressSpace, Block,
+    EntryPoint, Expression, Function, FunctionArgument, FunctionResult, Handle, Literal,
+    LocalVariable, Scalar, ScalarKind, Span, Statement, StructMember, Type, TypeInner,
 };
 
 /// Struct detailing a store operation that must happen after a function call
@@ -67,7 +69,7 @@ impl Frontend {
     ) -> Result<Handle<Expression>> {
         let expr_type = ctx.resolve_type(value, expr_meta)?;
 
-        let vector_size = match *expr_type {
+        let mut vector_size = match *expr_type {
             TypeInner::Vector { size, .. } => Some(size),
             _ => None,
         };
@@ -81,6 +83,31 @@ impl Frontend {
                     width: 4,
                     ..result_scalar
                 };
+
+                // Shape the condition like the result: the first component of a
+                // vector for a scalar result, or a resized vector for a vector one.
+                let result_size = match ctx.module.types[ty].inner {
+                    TypeInner::Vector { size, .. } => Some(size),
+                    _ => None,
+                };
+                match (vector_size, result_size) {
+                    (Some(_), None) => {
+                        value = ctx.add_expression(
+                            Expression::AccessIndex {
+                                base: value,
+                                index: 0,
+                            },
+                            expr_meta,
+                        )?;
+                        vector_size = None;
+                    }
+                    (Some(size), Some(result_size)) if size != result_size => {
+                        value = ctx.vector_resize(result_size, value, expr_meta)?;
+                        vector_size = Some(result_size);
+                    }
+                    _ => {}
+                }
+
                 let l0 = Literal::zero(result_scalar).unwrap();
                 let l1 = Literal::one(result_scalar).unwrap();
                 let mut reject = ctx.add_expression(Expression::Literal(l0), expr_meta)?;
@@ -89,7 +116,7 @@ impl Frontend {
                 ctx.implicit_splat(&mut reject, meta, vector_size)?;
                 ctx.implicit_splat(&mut accept, meta, vector_size)?;
 
-                let h = ctx.add_expression(
+                let mut h = ctx.add_expression(
                     Expression::Select {
                         accept,
                         reject,
@@ -97,6 +124,11 @@ impl Frontend {
                     },
                     expr_meta,
                 )?;
+
+                // A scalar bool splats to every component of a vector result.
+                if let (None, Some(size)) = (vector_size, result_size) {
+                    h = ctx.add_expression(Expression::Splat { size, value: h }, meta)?;
+                }
 
                 return Ok(h);
             }
@@ -345,6 +377,9 @@ impl Frontend {
                     }
                 }
             }
+            TypeInner::Vector { .. } => {
+                return self.constructor_many(ctx, ty, vec![(value, expr_meta)], meta);
+            }
             _ => {
                 components = iter::repeat_n(value, columns as usize).collect();
             }
@@ -484,7 +519,12 @@ impl Frontend {
             TypeInner::Struct { ref members, .. } => Some(
                 members
                     .iter()
-                    .map(|member| scalar_components(&ctx.module.types[member.ty].inner))
+                    .map(|member| {
+                        (
+                            member.ty,
+                            scalar_components(&ctx.module.types[member.ty].inner),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             ),
             _ => {
@@ -496,12 +536,13 @@ impl Frontend {
         };
 
         if let Some(struct_member_data) = struct_member_data {
-            for ((mut arg, meta), scalar_components) in
+            for ((mut arg, meta), (member_ty, scalar_components)) in
                 args.iter().copied().zip(struct_member_data.iter().copied())
             {
                 if let Some(scalar) = scalar_components {
                     ctx.implicit_conversion(&mut arg, meta, scalar)?;
                 }
+                convert_value_layout(ctx, &mut arg, member_ty, meta)?;
 
                 components.push(arg)
             }
@@ -529,23 +570,26 @@ impl Frontend {
         let mut variations =
             builtin_required_variations(args.iter().map(|&(expr, _)| ctx.get_type(expr)));
 
+        let builtin_alias = self.builtin_alias(&name);
+        let builtin_name = builtin_alias
+            .map_or(name.as_str(), |alias| alias.builtin.as_str())
+            .to_string();
+        let result_splat = builtin_alias.and_then(|alias| alias.result_splat);
+
         // Initiate the declaration if it wasn't previously initialized and inject builtins
         let declaration = self.lookup_function.entry(name.clone()).or_insert_with(|| {
             variations |= BuiltinVariations::STANDARD;
             Default::default()
         });
-        inject_builtin(declaration, ctx.module, &name, variations);
+        inject_builtin(declaration, ctx.module, &builtin_name, variations);
 
         // Borrow again but without mutability, at this point a declaration is guaranteed
         let declaration = self.lookup_function.get(&name).unwrap();
 
         // Possibly contains the overload to be used in the call
-        let mut maybe_overload = None;
-        // The conversions needed for the best analyzed overload, this is initialized all to
-        // `NONE` to make sure that conversions always pass the first time without ambiguity
-        let mut old_conversions = vec![Conversion::None; args.len()];
-        // Tracks whether the comparison between overloads lead to an ambiguity
-        let mut ambiguous = false;
+        let mut maybe_overload: Option<CallCandidate<'_>> = None;
+        // Every viable overload with the conversions each argument needs to call it
+        let mut candidates: Vec<CallCandidate<'_>> = Vec::new();
 
         // Iterate over all the available overloads to select either an exact match or a
         // overload which has suitable implicit conversions
@@ -560,32 +604,32 @@ impl Frontend {
 
             // Stores whether the current overload matches exactly the function call
             let mut exact = true;
-            // State of the selection
-            // If None we still don't know what is the best overload
-            // If Some(true) the new overload is better
-            // If Some(false) the old overload is better
-            let mut superior = None;
-            // Store the conversions for the current overload so that later they can replace the
-            // conversions used for querying the best overload
-            let mut new_conversions = vec![Conversion::None; args.len()];
+            let mut native_match = true;
+            // The conversions each argument needs to call the current overload
+            let mut conversions = Vec::with_capacity(args.len());
 
-            // Loop through the overload parameters and check if the current overload is better
-            // compared to the previous best overload.
             for (i, overload_parameter) in overload.parameters.iter().enumerate() {
                 let call_argument = &args[i];
                 let parameter_info = &overload.parameters_info[i];
 
-                // If the image is used in the overload as a depth texture convert it
-                // before comparing, otherwise exact matches wouldn't be reported
-                if parameter_info.depth {
-                    sampled_to_depth(ctx, call_argument.0, call_argument.1, &mut self.errors);
-                    ctx.invalidate_expression(call_argument.0, call_argument.1)?
+                if !overload.internal
+                    && ctx
+                        .get_type_resolution(call_argument.0)
+                        .handle()
+                        .is_some_and(|call_type| {
+                            !self.same_logical_type(ctx.module, *overload_parameter, call_type)
+                        })
+                {
+                    continue 'outer;
                 }
 
-                ctx.typifier_grow(call_argument.0, call_argument.1)?;
-
-                let overload_param_ty = &ctx.module.types[*overload_parameter].inner;
-                let call_arg_ty = ctx.get_type(call_argument.0);
+                let Some((overload_param_ty, call_arg_ty)) =
+                    overload_argument_types(ctx.module, overload, i, ctx.get_type(call_argument.0))
+                else {
+                    continue 'outer;
+                };
+                let overload_param_ty = overload_param_ty.as_ref();
+                let call_arg_ty = call_arg_ty.as_ref();
 
                 log::trace!(
                     "Testing parameter {i}\n\tOverload = {overload_param_ty:?}\n\tCall = {call_arg_ty:?}"
@@ -627,27 +671,15 @@ impl Frontend {
                         continue 'outer;
                     }
 
-                    // While storage access mismatch is an error it isn't one that causes
-                    // the overload matching to fail so we defer the error and consider
-                    // that the images match exactly
-                    if !call_access.contains(overload_access) {
-                        self.errors.push(Error {
-                            kind: ErrorKind::SemanticError(
-                                format!(
-                                    "'{name}': image needs {overload_access:?} access but only {call_access:?} was provided"
-                                )
-                                .into(),
-                            ),
-                            meta,
-                        });
-                    }
+                    native_match &= overload.internal || overload_access == call_access;
 
+                    // Access is diagnosed only after the complete overload is selected.
                     // The images satisfy the conditions to be considered as an exact match
-                    new_conversions[i] = Conversion::Exact;
+                    conversions.push(Conversion::Exact);
                     continue;
-                } else if overload_param_ty == call_arg_ty {
+                } else if same_value_type(ctx.module, overload_param_ty, call_arg_ty) {
                     // If the types match there's no need to check for conversions so continue
-                    new_conversions[i] = Conversion::Exact;
+                    conversions.push(Conversion::Exact);
                     continue;
                 }
 
@@ -676,98 +708,77 @@ impl Frontend {
                     conversion(overload_param_ty, call_arg_ty)
                 };
 
-                let conversion = match maybe_conversion {
-                    Some(info) => info,
+                match maybe_conversion {
+                    Some(conversion) => conversions.push(conversion),
                     None => continue 'outer,
-                };
+                }
 
                 // At this point a conversion will be needed so the overload no longer
                 // exactly matches the call arguments
                 exact = false;
-
-                // Compare the conversions needed for this overload parameter to that of the
-                // last overload analyzed respective parameter, the value is:
-                // - `true` when the new overload argument has a better conversion
-                // - `false` when the old overload argument has a better conversion
-                let best_arg = match (conversion, old_conversions[i]) {
-                    // An exact match is always better, we don't need to check this for the
-                    // current overload since it was checked earlier
-                    (_, Conversion::Exact) => false,
-                    // No overload was yet analyzed so this one is the best yet
-                    (_, Conversion::None) => true,
-                    // A conversion from a float to a double is the best possible conversion
-                    (Conversion::FloatToDouble, _) => true,
-                    (_, Conversion::FloatToDouble) => false,
-                    // A conversion from a float to an integer is preferred than one
-                    // from double to an integer
-                    (Conversion::IntToFloat, Conversion::IntToDouble) => true,
-                    (Conversion::IntToDouble, Conversion::IntToFloat) => false,
-                    // This case handles things like no conversion and exact which were already
-                    // treated and other cases which no conversion is better than the other
-                    _ => continue,
-                };
-
-                // Check if the best parameter corresponds to the current selected overload
-                // to pass to the next comparison, if this isn't true mark it as ambiguous
-                match best_arg {
-                    true => match superior {
-                        Some(false) => ambiguous = true,
-                        _ => {
-                            superior = Some(true);
-                            new_conversions[i] = conversion
-                        }
-                    },
-                    false => match superior {
-                        Some(true) => ambiguous = true,
-                        _ => superior = Some(false),
-                    },
-                }
             }
 
-            // The overload matches exactly the function call so there's no ambiguity (since
-            // repeated overload aren't allowed) and the current overload is selected, no
-            // further querying is needed.
+            // Registered physical variants may coexist with a generic native candidate.
+            // Preserve the matching source definition when it overrides that candidate.
+            let candidate = CallCandidate {
+                overload,
+                conversions,
+                native_match,
+            };
             if exact {
-                maybe_overload = Some(overload);
-                ambiguous = false;
-                break;
-            }
-
-            match superior {
-                // New overload is better keep it
-                Some(true) => {
-                    maybe_overload = Some(overload);
-                    // Replace the conversions
-                    old_conversions = new_conversions;
+                if maybe_overload
+                    .as_ref()
+                    .is_none_or(|previous| candidate.prefers(previous, ctx, &args))
+                {
+                    maybe_overload = Some(candidate);
                 }
-                // Old overload is better do nothing
-                Some(false) => {}
-                // No overload was better than the other this can be caused
-                // when all conversions are ambiguous in which the overloads themselves are
-                // ambiguous.
-                None => {
-                    ambiguous = true;
-                    // Assign the new overload, this helps ensures that in this case of
-                    // ambiguity the parsing won't end immediately and allow for further
-                    // collection of errors.
-                    maybe_overload = Some(overload);
-                }
+                candidates.clear();
+            } else if maybe_overload.is_none() {
+                candidates.push(candidate);
             }
         }
 
-        if ambiguous {
-            self.errors.push(Error {
-                kind: ErrorKind::SemanticError(
-                    format!("Ambiguous best function for '{name}'").into(),
-                ),
-                meta,
-            })
+        // Without an exact match, the GLSL rules (4.60 § 6.1) select the overload
+        // that is better than every other viable overload: one that needs a better
+        // conversion for at least one argument and a worse one for none.
+        if !candidates.is_empty() {
+            let best = candidates.iter().position(|candidate| {
+                candidates.iter().all(|other| {
+                    core::ptr::eq(candidate, other)
+                        || is_better_overload(&candidate.conversions, &other.conversions)
+                        || (candidate.conversions == other.conversions
+                            && candidate.prefers(other, ctx, &args))
+                })
+            });
+
+            if best.is_none() {
+                self.errors.push(Error {
+                    kind: ErrorKind::SemanticError(
+                        format!("Ambiguous best function for '{name}'").into(),
+                    ),
+                    meta,
+                })
+            }
+
+            // In case of ambiguity still pick an overload so that parsing continues and
+            // further errors are collected.
+            maybe_overload = Some(candidates.swap_remove(best.unwrap_or(0)));
         }
 
-        let overload = maybe_overload.ok_or_else(|| Error {
+        let candidate = maybe_overload.ok_or_else(|| Error {
             kind: ErrorKind::SemanticError(format!("Unknown function '{name}'").into()),
             meta,
         })?;
+
+        if !candidate.native_match {
+            self.errors.push(Error {
+                kind: ErrorKind::SemanticError(
+                    "Image argument has no matching native parameter variant".into(),
+                ),
+                meta,
+            });
+        }
+        let overload = candidate.overload;
 
         let parameters_info = overload.parameters_info.clone();
         let parameters = overload.parameters.clone();
@@ -784,7 +795,63 @@ impl Frontend {
             .zip(raw_args)
             .zip(&parameters)
         {
+            if parameter_info.depth
+                && matches!(
+                    *ctx.get_type(call_argument.0),
+                    TypeInner::Image {
+                        class: crate::ImageClass::Sampled { .. },
+                        ..
+                    }
+                )
+            {
+                sampled_to_depth(ctx, call_argument.0, call_argument.1, &mut self.errors);
+                ctx.invalidate_expression(call_argument.0, call_argument.1)?;
+                ctx.typifier_grow(call_argument.0, call_argument.1)?;
+            }
+            if let (
+                &TypeInner::Image {
+                    class:
+                        crate::ImageClass::Storage {
+                            access: required, ..
+                        },
+                    ..
+                },
+                &TypeInner::Image {
+                    class:
+                        crate::ImageClass::Storage {
+                            access: provided, ..
+                        },
+                    ..
+                },
+            ) = (
+                &ctx.module.types[*parameter].inner,
+                ctx.get_type(call_argument.0),
+            ) {
+                let required = parameter_info.storage_access.unwrap_or(required);
+                let provided = ctx.image_access(call_argument.0).unwrap_or(provided);
+                if !provided.contains(required) {
+                    self.errors.push(Error {
+                        kind: ErrorKind::SemanticError(format!("'{name}': image needs {required:?} access but only {provided:?} was provided").into()),
+                        meta,
+                    });
+                }
+            }
             if parameter_info.qualifier.is_lhs() {
+                if let FunctionKind::Macro(MacroCall::Atomic(_) | MacroCall::AtomicCompSwap) = kind
+                {
+                    // Reuse the evaluated address, including any index side effects.
+                    let Expression::Load { pointer } = ctx.expressions[call_argument.0] else {
+                        return Err(Error {
+                            kind: ErrorKind::SemanticError(
+                                super::ATOMIC_AGGREGATE_ACCESS_ERROR.into(),
+                            ),
+                            meta: call_argument.1,
+                        });
+                    };
+                    arguments.push(pointer);
+                    continue;
+                }
+
                 // Reprocess argument in LHS position
                 let (handle, meta) = ctx.lower_expect_inner(stmt, self, *expr, ExprPos::Lhs)?;
 
@@ -794,7 +861,6 @@ impl Frontend {
                     *parameter,
                     parameter_info,
                     handle,
-                    call_argument,
                     &mut proxy_writes,
                     &mut arguments,
                 )?;
@@ -811,10 +877,11 @@ impl Frontend {
                 ctx.implicit_conversion(&mut handle, meta, scalar)?;
             }
 
+            convert_value_layout(ctx, &mut handle, *parameter, meta)?;
             arguments.push(handle)
         }
 
-        match kind {
+        let result = match kind {
             FunctionKind::Call(function) => {
                 ctx.emit_end();
 
@@ -835,34 +902,49 @@ impl Frontend {
 
                 ctx.emit_start();
 
-                // Write back all the variables that were scheduled to their original place
-                for proxy_write in proxy_writes {
-                    let mut value = ctx.add_expression(
-                        Expression::Load {
-                            pointer: proxy_write.value,
-                        },
-                        meta,
-                    )?;
-
-                    if let Some(scalar) = proxy_write.convert {
-                        ctx.conversion(&mut value, meta, scalar)?;
-                    }
-
-                    ctx.emit_restart();
-
-                    ctx.body.push(
-                        Statement::Store {
-                            pointer: proxy_write.target,
-                            value,
-                        },
-                        meta,
-                    );
-                }
-
-                Ok(result)
+                result
             }
-            FunctionKind::Macro(builtin) => builtin.call(self, ctx, arguments.as_mut_slice(), meta),
+            // Builtins with `out` parameters (`modf`, `frexp`) store to their
+            // arguments, which may also need proxy writes.
+            FunctionKind::Macro(builtin) => {
+                let result = builtin.call(self, ctx, arguments.as_mut_slice(), meta)?;
+                match (result, result_splat) {
+                    (Some(value), Some(size)) => {
+                        Some(ctx.add_expression(Expression::Splat { size, value }, meta)?)
+                    }
+                    _ => result,
+                }
+            }
+        };
+
+        // Write back all the variables that were scheduled to their original place
+        for proxy_write in proxy_writes {
+            let mut value = ctx.add_expression(
+                Expression::Load {
+                    pointer: proxy_write.value,
+                },
+                meta,
+            )?;
+
+            if let Some(scalar) = proxy_write.convert {
+                ctx.conversion(&mut value, meta, scalar)?;
+            }
+
+            if let TypeInner::Pointer { base, .. } = *ctx.resolve_type(proxy_write.target, meta)? {
+                convert_value_layout(ctx, &mut value, base, meta)?;
+            }
+            ctx.emit_restart();
+
+            ctx.body.push(
+                Statement::Store {
+                    pointer: proxy_write.target,
+                    value,
+                },
+                meta,
+            );
         }
+
+        Ok(result)
     }
 
     /// Processes a function call argument that appears in place of an output
@@ -875,10 +957,17 @@ impl Frontend {
         parameter_ty: Handle<Type>,
         parameter_info: &ParameterInfo,
         original: Handle<Expression>,
-        call_argument: &(Handle<Expression>, Span),
         proxy_writes: &mut Vec<ProxyWrite>,
         arguments: &mut Vec<Handle<Expression>>,
     ) -> Result<()> {
+        // Only pointers to whole variables can be passed directly: WGSL can't take
+        // the address of a vector component and only accepts pointers to whole
+        // variables as arguments, and SPIR-V's logical addressing model requires
+        // pointer arguments to be memory object declarations.
+        let is_whole_variable = matches!(
+            ctx.expressions[original],
+            Expression::LocalVariable(_) | Expression::FunctionArgument(_)
+        );
         let original_ty = ctx.resolve_type(original, meta)?;
         let original_pointer_space = original_ty.pointer_space();
 
@@ -896,13 +985,16 @@ impl Frontend {
             )),
             // If the argument is a pointer whose address space isn't `Function`, an
             // indirection through a local variable is needed to align the address
-            // spaces of the call argument and the overload parameter.
-            TypeInner::Pointer { base, space } if space != AddressSpace::Function => Some(base),
-            TypeInner::ValuePointer {
-                size,
-                scalar,
-                space,
-            } if space != AddressSpace::Function => {
+            // spaces of the call argument and the overload parameter. The same
+            // applies to pointers into part of a variable.
+            TypeInner::Pointer { base, space }
+                if space != AddressSpace::Function || !is_whole_variable =>
+            {
+                Some(base)
+            }
+            // Pointers to vector components or matrix columns always point
+            // into part of a variable.
+            TypeInner::ValuePointer { size, scalar, .. } => {
                 let inner = match size {
                     Some(size) => TypeInner::Vector { size, scalar },
                     None => TypeInner::Scalar(scalar),
@@ -919,16 +1011,16 @@ impl Frontend {
 
         // Since the original expression might be a pointer and we want a value
         // for the proxy writes, we might need to load the pointer.
-        let value = if original_pointer_space.is_some() {
+        let mut value = if original_pointer_space.is_some() {
             ctx.add_expression(Expression::Load { pointer: original }, Span::default())?
         } else {
             original
         };
 
-        ctx.typifier_grow(call_argument.0, call_argument.1)?;
+        ctx.typifier_grow(value, meta)?;
 
         let overload_param_ty = &ctx.module.types[parameter_ty].inner;
-        let call_arg_ty = ctx.get_type(call_argument.0);
+        let call_arg_ty = ctx.get_type(value);
         let needs_conversion = call_arg_ty != overload_param_ty;
 
         let arg_scalar_comps = scalar_components(call_arg_ty);
@@ -956,6 +1048,8 @@ impl Frontend {
             // If the argument is also copied in we must store the value of the
             // original variable to the spill variable.
             if let ParameterQualifier::InOut = parameter_info.qualifier {
+                convert_value_layout(ctx, &mut value, ty, meta)?;
+                ctx.emit_restart();
                 ctx.body.push(
                     Statement::Store {
                         pointer: spill_expr,
@@ -1030,7 +1124,21 @@ impl Frontend {
         result: Option<FunctionResult>,
         meta: Span,
     ) {
-        ensure_block_returns(&mut ctx.body);
+        // GLSL leaves the value undefined when control reaches the end of a
+        // function with a return type; return the zero value there.
+        let result_ty = result.as_ref().map(|result| result.ty);
+        let mut zero = None;
+        ensure_block_returns_value(&mut ctx.body, &mut || {
+            let ty = result_ty?;
+            Some(*zero.get_or_insert_with(|| {
+                let expr = ctx
+                    .expressions
+                    .append(Expression::ZeroValue(ty), Default::default());
+                ctx.local_expression_kind_tracker
+                    .insert(expr, crate::proc::ExpressionKind::Const);
+                expr
+            }))
+        });
 
         let void = result.is_none();
 
@@ -1041,12 +1149,18 @@ impl Frontend {
                 .map(|&arg| &ctx.module.types[arg].inner),
         );
 
+        let builtin_alias = self.builtin_alias(&name);
+        let builtin_name = builtin_alias
+            .map_or(name.as_str(), |alias| alias.builtin.as_str())
+            .to_string();
+
         // Initiate the declaration if it wasn't previously initialized and inject builtins
+        let logical_types = &self.logical_types;
         let declaration = self.lookup_function.entry(name.clone()).or_insert_with(|| {
             variations |= BuiltinVariations::STANDARD;
             Default::default()
         });
-        inject_builtin(declaration, ctx.module, &name, variations);
+        inject_builtin(declaration, ctx.module, &builtin_name, variations);
 
         let Context {
             expressions,
@@ -1071,7 +1185,7 @@ impl Frontend {
         };
 
         'outer: for decl in declaration.overloads.iter_mut() {
-            if parameters.len() != decl.parameters.len() {
+            if decl.internal || parameters.len() != decl.parameters.len() {
                 continue;
             }
 
@@ -1079,7 +1193,14 @@ impl Frontend {
                 let new_inner = &module.types[*new_parameter].inner;
                 let old_inner = &module.types[*old_parameter].inner;
 
-                if new_inner != old_inner {
+                if new_inner != old_inner
+                    || !super::configuration::same_logical_type(
+                        logical_types,
+                        module,
+                        *new_parameter,
+                        *old_parameter,
+                    )
+                {
                     continue 'outer;
                 }
             }
@@ -1090,16 +1211,24 @@ impl Frontend {
                     meta,
                 });
             }
+            if let Err(error) =
+                check_source_declaration(decl, &function, &parameters_info, module, meta)
+            {
+                return self.errors.push(error);
+            }
 
             decl.defined = true;
+            decl.parameters = parameters;
             decl.parameters_info = parameters_info;
             match decl.kind {
-                FunctionKind::Call(handle) => *module.functions.get_mut(handle) = function,
+                FunctionKind::Call(handle) => {
+                    *module.functions.get_mut(handle) = function;
+                }
                 FunctionKind::Macro(_) => {
                     let handle = module.functions.append(function, meta);
-                    decl.kind = FunctionKind::Call(handle)
+                    decl.kind = FunctionKind::Call(handle);
                 }
-            }
+            };
             return;
         }
 
@@ -1112,6 +1241,84 @@ impl Frontend {
             internal: false,
             void,
         });
+    }
+
+    /// Unifies native image views across selected calls, including pending global calls.
+    pub(crate) fn resolve_depth_calls(&mut self, ctx: &mut Context) -> Result<()> {
+        let mut edges: crate::FastHashMap<ImageVariable, Vec<ImageVariable>> =
+            crate::FastHashMap::default();
+        let mut connect = |caller, expressions: &crate::Arena<Expression>, body: &Block| {
+            visit_calls(body, &mut |callee, arguments| {
+                for (index, &argument) in arguments.iter().enumerate() {
+                    let formal = ImageVariable::Argument(callee, index as u32);
+                    let Some(actual) =
+                        ImageVariable::from_expression(&expressions[argument], caller)
+                    else {
+                        continue;
+                    };
+                    if [actual, formal].iter().all(|node| {
+                        super::types::image_depth_type(&ctx.module.types[node.ty(ctx.module)].inner)
+                            .is_some()
+                    }) {
+                        edges.entry(actual).or_default().push(formal);
+                        edges.entry(formal).or_default().push(actual);
+                    }
+                }
+            });
+        };
+        for (handle, function) in ctx.module.functions.iter() {
+            connect(Some(handle), &function.expressions, &function.body);
+        }
+        connect(None, &ctx.expressions, &ctx.body);
+
+        let mut pending: Vec<_> = edges
+            .keys()
+            .copied()
+            .filter(|node| {
+                matches!(
+                    ctx.module.types[node.ty(ctx.module)].inner,
+                    TypeInner::Image {
+                        class: crate::ImageClass::Depth { .. },
+                        ..
+                    }
+                )
+            })
+            .collect();
+        let mut depth_variables = crate::FastHashSet::default();
+        while let Some(node) = pending.pop() {
+            if !depth_variables.insert(node) {
+                continue;
+            }
+            let ty = node.ty(ctx.module);
+            let meta = ctx.module.types.get_span(ty);
+            let depth = super::types::promote_depth_type(&mut ctx.module.types, ty, meta)?;
+            match node {
+                ImageVariable::Global(handle) => {
+                    ctx.module.global_variables.get_mut(handle).ty = depth
+                }
+                ImageVariable::Argument(function, index) => {
+                    ctx.module.functions.get_mut(function).arguments[index as usize].ty = depth;
+                }
+            }
+            if let Some(neighbors) = edges.get(&node) {
+                pending.extend(neighbors.iter().copied());
+            }
+        }
+        for declaration in self.lookup_function.values_mut() {
+            for overload in &mut declaration.overloads {
+                if let FunctionKind::Call(function) = overload.kind {
+                    for (index, parameter) in overload.parameters_info.iter_mut().enumerate() {
+                        parameter.depth |= depth_variables
+                            .contains(&ImageVariable::Argument(function, index as u32));
+                    }
+                }
+            }
+        }
+        if !depth_variables.is_empty() {
+            ctx.typifier.reset();
+            ctx.const_typifier.reset();
+        }
+        Ok(())
     }
 
     pub(crate) fn add_prototype(
@@ -1130,12 +1337,18 @@ impl Frontend {
                 .map(|&arg| &ctx.module.types[arg].inner),
         );
 
+        let builtin_alias = self.builtin_alias(&name);
+        let builtin_name = builtin_alias
+            .map_or(name.as_str(), |alias| alias.builtin.as_str())
+            .to_string();
+
         // Initiate the declaration if it wasn't previously initialized and inject builtins
+        let logical_types = &self.logical_types;
         let declaration = self.lookup_function.entry(name.clone()).or_insert_with(|| {
             variations |= BuiltinVariations::STANDARD;
             Default::default()
         });
-        inject_builtin(declaration, ctx.module, &name, variations);
+        inject_builtin(declaration, ctx.module, &builtin_name, variations);
 
         let Context {
             arguments,
@@ -1153,7 +1366,7 @@ impl Frontend {
         };
 
         'outer: for decl in declaration.overloads.iter() {
-            if parameters.len() != decl.parameters.len() {
+            if decl.internal || parameters.len() != decl.parameters.len() {
                 continue;
             }
 
@@ -1161,26 +1374,43 @@ impl Frontend {
                 let new_inner = &module.types[*new_parameter].inner;
                 let old_inner = &module.types[*old_parameter].inner;
 
-                if new_inner != old_inner {
+                if new_inner != old_inner
+                    || !super::configuration::same_logical_type(
+                        logical_types,
+                        module,
+                        *new_parameter,
+                        *old_parameter,
+                    )
+                {
                     continue 'outer;
                 }
             }
 
-            return self.errors.push(Error {
-                kind: ErrorKind::SemanticError("Prototype already defined".into()),
-                meta,
-            });
+            if let Err(error) =
+                check_source_declaration(decl, &function, &parameters_info, module, meta)
+            {
+                self.errors.push(error);
+            }
+            return;
         }
 
         let handle = module.functions.append(function, meta);
-        declaration.overloads.push(Overload {
-            parameters,
-            parameters_info,
-            kind: FunctionKind::Call(handle),
-            defined: false,
-            internal: false,
-            void,
-        });
+        let position = declaration
+            .overloads
+            .iter()
+            .position(|overload| overload.internal)
+            .unwrap_or(declaration.overloads.len());
+        declaration.overloads.insert(
+            position,
+            Overload {
+                parameters,
+                parameters_info,
+                kind: FunctionKind::Call(handle),
+                defined: false,
+                internal: false,
+                void,
+            },
+        );
     }
 
     /// Create a Naga [`EntryPoint`] that calls the GLSL `main` function.
@@ -1500,6 +1730,356 @@ impl Context<'_> {
     }
 }
 
+impl Frontend {
+    /// Rejects accesses whose value or helper parameter types cannot follow atomic upgrades.
+    pub(super) fn validate_atomic_accesses(
+        &self,
+        module: &crate::Module,
+        upgrades: &crate::front::atomic_upgrade::Upgrades,
+    ) -> Result<()> {
+        if upgrades.is_empty() && self.atomic_images.is_empty() {
+            return Ok(());
+        }
+        for function in module
+            .functions
+            .iter()
+            .map(|(_, function)| function)
+            .chain(module.entry_points.iter().map(|entry| &entry.function))
+        {
+            let mut typifier = crate::front::Typifier::new();
+            let resolve_ctx = crate::proc::ResolveContext::with_locals(
+                module,
+                &function.local_variables,
+                &function.arguments,
+            );
+            if let Some((last, _)) = function.expressions.iter().next_back() {
+                typifier
+                    .grow(last, &function.expressions, &resolve_ctx)
+                    .map_err(|error| Error {
+                        kind: ErrorKind::SemanticError(
+                            format!("Can't resolve type: {error:?}").into(),
+                        ),
+                        meta: function.expressions.get_span(last),
+                    })?;
+            }
+            let is_atomic_aggregate = |pointer| {
+                let TypeInner::Pointer { base, .. } = *typifier.get(pointer, &module.types) else {
+                    return false;
+                };
+                matches!(
+                    module.types[base].inner,
+                    TypeInner::Struct { .. } | TypeInner::Array { .. }
+                ) && type_contains_atomic(base, &module.types)
+            };
+            for (handle, expression) in function.expressions.iter() {
+                if matches!(*expression, Expression::Load { pointer } if is_atomic_aggregate(pointer))
+                {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError(super::ATOMIC_AGGREGATE_ACCESS_ERROR.into()),
+                        meta: function.expressions.get_span(handle),
+                    });
+                }
+            }
+            let mut error = None;
+            visit_statements(&function.body, false, &mut |statement, meta, _| {
+                let message = match *statement {
+                    Statement::Store { pointer, .. } if is_atomic_aggregate(pointer) => super::ATOMIC_AGGREGATE_ACCESS_ERROR,
+                    Statement::Call { ref arguments, .. } if arguments.iter().any(|argument| {
+                        matches!(function.expressions[*argument], Expression::GlobalVariable(global) if self.atomic_images.contains(global))
+                    }) => "Images upgraded for atomic operations cannot be passed to helper functions",
+                    _ => return,
+                };
+                error.get_or_insert(Error {
+                    kind: ErrorKind::SemanticError(message.into()),
+                    meta,
+                });
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects memory fences that older Metal targets would turn into divergent barriers.
+    pub(super) fn validate_memory_barriers(module: &crate::Module) -> Result<()> {
+        let mut barrier_functions = crate::arena::HandleSet::new();
+        loop {
+            let mut changed = false;
+            for (handle, function) in module.functions.iter() {
+                visit_statements(&function.body, false, &mut |statement, _, _| {
+                    if matches!(*statement, Statement::MemoryBarrier(_))
+                        || matches!(*statement, Statement::Call { function, .. } if barrier_functions.contains(function))
+                    {
+                        changed |= barrier_functions.insert(handle);
+                    }
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+        for function in module
+            .functions
+            .iter()
+            .map(|(_, function)| function)
+            .chain(module.entry_points.iter().map(|entry| &entry.function))
+        {
+            let mut error = None;
+            visit_statements(&function.body, false, &mut |statement, meta, restricted| {
+                let barrier = matches!(*statement, Statement::MemoryBarrier(_))
+                    || matches!(*statement, Statement::Call { function, .. } if barrier_functions.contains(function));
+                if barrier && restricted {
+                    error.get_or_insert(Error {
+                        kind: ErrorKind::SemanticError(
+                            "Memory barriers must be unconditional and precede possible early returns".into(),
+                        ),
+                        meta,
+                    });
+                }
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns whether a type contains an atomic scalar in any field or element.
+fn type_contains_atomic(ty: Handle<Type>, types: &crate::UniqueArena<Type>) -> bool {
+    match types[ty].inner {
+        TypeInner::Atomic(_) => true,
+        TypeInner::Array { base, .. } | TypeInner::BindingArray { base, .. } => {
+            type_contains_atomic(base, types)
+        }
+        TypeInner::Struct { ref members, .. } => members
+            .iter()
+            .any(|member| type_contains_atomic(member.ty, types)),
+        _ => false,
+    }
+}
+
+/// Visits selected calls in nested blocks without following the call graph recursively.
+fn visit_calls(block: &Block, visit: &mut impl FnMut(Handle<Function>, &[Handle<Expression>])) {
+    visit_statements(block, false, &mut |statement, _, _| {
+        if let Statement::Call {
+            function,
+            ref arguments,
+            ..
+        } = *statement
+        {
+            visit(function, arguments);
+        }
+    });
+}
+
+/// Visits statements with their control-flow restriction and reports possible returns.
+fn visit_statements(
+    block: &Block,
+    restricted: bool,
+    visit: &mut impl FnMut(&Statement, Span, bool),
+) -> bool {
+    let mut may_return = false;
+    for (statement, &span) in block.span_iter() {
+        visit(statement, span, restricted || may_return);
+        may_return |= match *statement {
+            Statement::Return { .. } => true,
+            Statement::Block(ref block) => visit_statements(block, restricted || may_return, visit),
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => visit_statements(accept, true, visit) | visit_statements(reject, true, visit),
+            Statement::Switch { ref cases, .. } => {
+                let mut returned = false;
+                for case in cases {
+                    returned |= visit_statements(&case.body, true, visit);
+                }
+                returned
+            }
+            Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => visit_statements(body, true, visit) | visit_statements(continuing, true, visit),
+            _ => false,
+        };
+    }
+    may_return
+}
+
+/// A native resource location shared by actual arguments and selected formal parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ImageVariable {
+    Global(Handle<crate::GlobalVariable>),
+    Argument(Handle<Function>, u32),
+}
+
+impl ImageVariable {
+    /// Finds the resource location denoted by an opaque argument expression.
+    fn from_expression(expression: &Expression, caller: Option<Handle<Function>>) -> Option<Self> {
+        match *expression {
+            Expression::GlobalVariable(global) => Some(Self::Global(global)),
+            Expression::FunctionArgument(index) => {
+                caller.map(|function| Self::Argument(function, index))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads a location's committed native type without changing its declared source type.
+    fn ty(self, module: &crate::Module) -> Handle<Type> {
+        match self {
+            Self::Global(global) => module.global_variables[global].ty,
+            Self::Argument(function, index) => {
+                module.functions[function].arguments[index as usize].ty
+            }
+        }
+    }
+}
+
+/// Derives both prospective native views from a declared parameter and the actual argument.
+fn overload_argument_types<'a>(
+    module: &'a crate::Module,
+    overload: &Overload,
+    index: usize,
+    argument: &'a TypeInner,
+) -> Option<(Cow<'a, TypeInner>, Cow<'a, TypeInner>)> {
+    let parameter = &module.types[overload.parameters[index]].inner;
+    let depth = overload.parameters_info[index].depth
+        || (!overload.internal
+            && matches!(
+                argument,
+                TypeInner::Image {
+                    class: crate::ImageClass::Depth { .. },
+                    ..
+                }
+            ));
+    if depth {
+        Some((
+            Cow::Owned(super::types::image_depth_type(parameter)?),
+            Cow::Owned(super::types::image_depth_type(argument)?),
+        ))
+    } else {
+        Some((Cow::Borrowed(parameter), Cow::Borrowed(argument)))
+    }
+}
+
+/// Checks repeated source declarations without replacing the stored result or definition.
+fn check_source_declaration(
+    declaration: &Overload,
+    function: &Function,
+    parameters_info: &[ParameterInfo],
+    module: &crate::Module,
+    meta: Span,
+) -> Result<()> {
+    if declaration
+        .parameters_info
+        .iter()
+        .zip(parameters_info)
+        .any(|(old, new)| {
+            old.qualifier != new.qualifier
+                || old.storage_access != new.storage_access
+                || old.restrict != new.restrict
+        })
+    {
+        return Err(Error {
+            kind: ErrorKind::SemanticError(
+                "Function parameter qualifiers must match the declaration".into(),
+            ),
+            meta,
+        });
+    }
+    if let FunctionKind::Call(handle) = declaration.kind {
+        if module.functions[handle].result.as_ref().map(|r| r.ty)
+            != function.result.as_ref().map(|r| r.ty)
+        {
+            return Err(Error {
+                kind: ErrorKind::SemanticError(
+                    "Function return type must match the declaration".into(),
+                ),
+                meta,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A source/value match and the concrete native compatibility of its image arguments.
+struct CallCandidate<'a> {
+    overload: &'a Overload,
+    conversions: Vec<Conversion>,
+    native_match: bool,
+}
+
+impl CallCandidate<'_> {
+    /// Prefers source declarations, then native-compatible views of the same source signature.
+    fn prefers(
+        &self,
+        other: &Self,
+        ctx: &Context,
+        arguments: &[(Handle<Expression>, Span)],
+    ) -> bool {
+        !self.overload.internal
+            && (other.overload.internal || (self.native_match && !other.native_match))
+            && same_overload_signature(ctx, self.overload, other.overload, arguments)
+    }
+}
+
+/// Compares declared signatures first, then native views with generic builtin formats.
+fn same_overload_signature(
+    ctx: &Context,
+    source: &Overload,
+    builtin: &Overload,
+    arguments: &[(Handle<Expression>, Span)],
+) -> bool {
+    let module = &ctx.module;
+    let generic_formats = builtin.internal;
+    source.parameters.len() == builtin.parameters.len()
+        && source
+            .parameters
+            .iter()
+            .zip(&builtin.parameters)
+            .enumerate()
+            .all(|(index, (source_type, builtin_type))| {
+                if module.types[*source_type].inner == module.types[*builtin_type].inner {
+                    return true;
+                }
+                let argument = ctx.get_type(arguments[index].0);
+                let Some((source, _)) = overload_argument_types(module, source, index, argument)
+                else {
+                    return false;
+                };
+                let Some((builtin, _)) = overload_argument_types(module, builtin, index, argument)
+                else {
+                    return false;
+                };
+                let source = source.as_ref();
+                let builtin = builtin.as_ref();
+                match (source, builtin) {
+                    (
+                        &TypeInner::Image {
+                            dim: a,
+                            arrayed: a_arrayed,
+                            class: crate::ImageClass::Storage { format: af, .. },
+                        },
+                        &TypeInner::Image {
+                            dim: b,
+                            arrayed: b_arrayed,
+                            class: crate::ImageClass::Storage { format: bf, .. },
+                        },
+                    ) => {
+                        a == b
+                            && a_arrayed == b_arrayed
+                            && (af == bf
+                                || (generic_formats && Scalar::from(af) == Scalar::from(bf)))
+                    }
+                    _ => source == builtin,
+                }
+            })
+}
+
 /// Helper enum containing the type of conversion need for a call
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Conversion {
@@ -1513,8 +2093,61 @@ enum Conversion {
     IntToDouble,
     /// Other type of conversion needed
     Other,
-    /// No conversion was yet registered
-    None,
+}
+
+impl Conversion {
+    /// Whether this conversion is better than `other` according to the GLSL
+    /// overload resolution rules (4.60 § 6.1):
+    /// - an exact match is better than any conversion,
+    /// - a float to double promotion is better than any other conversion,
+    /// - an int or uint to float conversion is better than one to double.
+    fn is_better_than(self, other: Self) -> bool {
+        match (self, other) {
+            (a, b) if a == b => false,
+            (Conversion::Exact, _) => true,
+            (_, Conversion::Exact) => false,
+            (Conversion::FloatToDouble, _) => true,
+            (_, Conversion::FloatToDouble) => false,
+            (Conversion::IntToFloat, Conversion::IntToDouble) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Whether an overload needing the argument conversions `a` is better than one
+/// needing `b`: `a` needs a better conversion for at least one argument and a
+/// worse conversion for none.
+fn is_better_overload(a: &[Conversion], b: &[Conversion]) -> bool {
+    let mut better = false;
+    for (&a, &b) in a.iter().zip(b) {
+        if b.is_better_than(a) {
+            return false;
+        }
+        better |= a.is_better_than(b);
+    }
+    better
+}
+
+/// Compares value types while ignoring array strides, which are not GLSL type identity.
+fn same_value_type(module: &crate::Module, a: &TypeInner, b: &TypeInner) -> bool {
+    match (a, b) {
+        (
+            &TypeInner::Array {
+                base: a, size: sa, ..
+            },
+            &TypeInner::Array {
+                base: b, size: sb, ..
+            },
+        ) => {
+            sa == sb
+                && (a == b
+                    || matches!(
+                        (&module.types[a].inner, &module.types[b].inner),
+                        (&TypeInner::Array { .. }, &TypeInner::Array { .. })
+                    ) && same_value_type(module, &module.types[a].inner, &module.types[b].inner))
+        }
+        _ => a == b,
+    }
 }
 
 /// Helper function, returns the type of conversion from `source` to `target`, if a

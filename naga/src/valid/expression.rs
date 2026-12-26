@@ -90,6 +90,8 @@ pub enum ExpressionError {
     InvalidImageFormat(crate::StorageFormat),
     #[error("Image atomics require atomic storage access, {0:?} is insufficient")]
     InvalidImageStorageAccess(crate::StorageAccess),
+    #[error("Image stores require write access, {0:?} is insufficient")]
+    InvalidImageStoreAccess(crate::StorageAccess),
     #[error("Derivatives can only be taken from scalar and vector floats")]
     InvalidDerivative,
     #[error("Image array index parameter is misplaced")]
@@ -1329,10 +1331,11 @@ impl super::Validator {
             }
             E::CallResult(function) => mod_info.functions[function.index()].available_stages,
             E::AtomicResult { .. } => {
-                // These expressions are validated when we check the `Atomic` statement
-                // that refers to them, because we have all the information we need at
-                // that point. The checks driven by `Validator::needs_visit` ensure
-                // that this expression is indeed visited by one `Atomic` statement.
+                // These expressions are validated when we check the `Atomic` or
+                // `ImageAtomic` statement that refers to them, because we have all the
+                // information we need at that point. The checks driven by
+                // `Validator::needs_visit` ensure that this expression is indeed
+                // visited by one such statement.
                 ShaderStages::all()
             }
             E::WorkGroupUniformLoadResult { ty } => {

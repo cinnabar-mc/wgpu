@@ -45,6 +45,7 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
+            atomic_textures: Vec::new(),
         }
     }
 }
@@ -156,10 +157,12 @@ impl Encoder<'_> {
 
 impl super::CommandEncoder {
     pub fn raw_command_buffer(&self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
+        self.has_commands.store(true, atomic::Ordering::Relaxed);
         self.raw_cmd_buf.as_deref()
     }
 
     pub(super) fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
+        self.has_commands.store(true, atomic::Ordering::Relaxed);
         if self.state.blit.is_none() {
             self.leave_acceleration_structure_builder();
             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
@@ -257,6 +260,25 @@ impl super::CommandEncoder {
         self.state.blit.as_ref().unwrap().clone()
     }
 
+    /// Runs the pass described in [`super::atomic_visibility`] for the
+    /// textures the pass that just ended bound for atomics.
+    fn make_atomics_visible(&mut self) {
+        if self.state.atomic_textures.is_empty() {
+            return;
+        }
+        let device = &self.shared.device;
+        let pipelines = self
+            .shared
+            .atomic_touch
+            .get_or_init(|| super::atomic_visibility::TouchPipelines::new(device));
+        if let (Some(pipelines), Some(raw)) = (pipelines, self.raw_cmd_buf.as_ref()) {
+            // SAFETY: the bind groups that hold these textures, and so the
+            // textures, outlive the command buffer.
+            autoreleasepool(|_| unsafe { pipelines.encode(raw, &self.state.atomic_textures) });
+        }
+        self.state.atomic_textures.clear();
+    }
+
     pub(super) fn leave_blit(&mut self) {
         if let Some(encoder) = self.state.blit.take() {
             encoder.endEncoding();
@@ -266,6 +288,7 @@ impl super::CommandEncoder {
     fn enter_acceleration_structure_builder(
         &mut self,
     ) -> Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>> {
+        self.has_commands.store(true, atomic::Ordering::Relaxed);
         if self.state.acceleration_structure_builder.is_none() {
             self.leave_blit();
             debug_assert!(
@@ -303,6 +326,7 @@ impl super::CommandEncoder {
     }
 
     fn begin_pass(&mut self) {
+        self.has_commands.store(true, atomic::Ordering::Relaxed);
         self.state.reset();
         self.leave_blit();
         self.leave_acceleration_structure_builder();
@@ -494,6 +518,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .command_buffer_created_not_submitted
             .fetch_add(1, atomic::Ordering::AcqRel);
         if previous >= adapter::MAX_COMMAND_BUFFERS {
+            self.queue_shared
+                .command_buffer_created_not_submitted
+                .fetch_sub(1, atomic::Ordering::AcqRel);
             let current = previous + 1;
             log::warn!(
                 "metal: refusing to create new command buffer; {current} outstanding command \
@@ -531,6 +558,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
         self.raw_cmd_buf = Some(raw);
+        self.has_commands.store(false, atomic::Ordering::Relaxed);
 
         Ok(())
     }
@@ -549,6 +577,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.state.pending_timer_queries.clear();
         self.deferred_multi_draws.clear();
         self.deferred_multi_draw_resources.clear();
+        self.state.atomic_textures.clear();
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -574,6 +603,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
         Ok(super::CommandBuffer {
+            has_commands: self.has_commands.load(atomic::Ordering::Relaxed),
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
             _icb_resources: core::mem::take(&mut self.deferred_multi_draw_resources),
@@ -1124,6 +1154,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn end_render_pass(&mut self) {
         self.state.render.take().unwrap().endEncoding();
+        self.make_atomics_visible();
     }
 
     unsafe fn set_bind_group(
@@ -1133,6 +1164,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group: &super::BindGroup,
         dynamic_offsets: &[wgt::DynamicOffset],
     ) {
+        if self.state.render.is_some() || self.state.compute.is_some() {
+            for &texture in &group.atomic_textures {
+                if !self.state.atomic_textures.contains(&texture) {
+                    self.state.atomic_textures.push(texture);
+                }
+            }
+        }
         let bg_info = layout.bind_group_infos[group_index as usize]
             .as_ref()
             .unwrap();
@@ -1833,6 +1871,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
     unsafe fn end_compute_pass(&mut self) {
         self.state.compute.take().unwrap().endEncoding();
+        self.make_atomics_visible();
     }
 
     unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
@@ -2064,3 +2103,7 @@ impl Drop for super::CommandBuffer {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "command_tests.rs"]
+mod tests;

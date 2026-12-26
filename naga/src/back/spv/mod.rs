@@ -103,6 +103,7 @@ mod image;
 mod index;
 mod instructions;
 mod layout;
+mod layout_free;
 mod mesh_shader;
 mod ray;
 mod reclaimable;
@@ -260,6 +261,8 @@ struct Function {
         crate::FastHashMap<Handle<crate::LocalVariable>, LocalVariable>,
     /// List of local variables used as a counters to ensure that all loops are bounded.
     force_loop_bounding_vars: Vec<LocalVariable>,
+    /// Variables holding copies of matrix parameters, see [`WriterFlags::COPY_MATRIX_PARAMETERS`].
+    parameter_copies: Vec<LocalVariable>,
 
     /// A map from a Naga expression to the temporary SPIR-V variable we have
     /// spilled its value to, if any.
@@ -792,6 +795,10 @@ struct FunctionArgument {
     /// Actual instruction of the argument.
     instruction: Instruction,
     handle_id: Word,
+    /// The value to pass for this argument when the function passes it on to
+    /// another call, if not the argument itself. See
+    /// [`WriterFlags::COPY_MATRIX_PARAMETERS`].
+    copy_id: Option<Word>,
 }
 
 /// Tracks the expressions for which the backend emits the following instructions:
@@ -1051,6 +1058,15 @@ bitflags::bitflags! {
         /// Note: VK_KHR_shader_non_semantic_info must be enabled. This will have no
         /// effect if `options.trace_ray_argument_validation` is set to false.
         const PRINT_ON_TRACE_RAYS_FAIL = 0x40;
+
+        /// When a function passes one of its matrix parameters on to another
+        /// function, store the parameter to a function variable on entry and pass
+        /// the value loaded from it instead.
+        ///
+        /// Qualcomm's proprietary driver for Adreno 5xx GPUs crashes compiling an
+        /// `OpFunctionCall` with an `OpFunctionParameter` of matrix type as an
+        /// argument.
+        const COPY_MATRIX_PARAMETERS = 0x100;
     }
 }
 
@@ -1062,6 +1078,15 @@ pub enum ZeroInitializeWorkgroupMemoryMode {
     Polyfill,
     None,
 }
+
+/// The lowest [`Options::lang_version`] whose output can contain `OpCopyLogical`.
+///
+/// From this version on, Vulkan forbids explicit memory layouts on `Function` and `Private`
+/// variables, so the writer gives them layout-free types and converts whole values to and
+/// from the laid-out interface types with `OpCopyLogical`. Lower versions keep the laid-out
+/// types, which they allow, and never contain the instruction. Callers that must avoid it,
+/// for example on drivers that mishandle it, can target a lower version.
+pub const COPY_LOGICAL_MIN_LANG_VERSION: (u8, u8) = (1, 5);
 
 #[derive(Debug, Clone)]
 pub struct Options<'a> {

@@ -15,7 +15,110 @@ use wgpu_sync::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod crash_detail;
+
 impl super::DeviceShared {
+    /// Takes the views retired so far, for [`Self::release_swapchain_views`] to destroy once
+    /// their work is known to be complete.
+    pub(super) fn take_retired_swapchain_views(&self) -> Vec<super::RetiredSwapchainView> {
+        mem::take(&mut *self.retired_swapchain_views.lock())
+    }
+
+    /// Returns views taken by [`Self::take_retired_swapchain_views`] that could not be destroyed
+    /// to the retired list.
+    pub(super) fn restore_retired_swapchain_views(
+        &self,
+        retired: Vec<super::RetiredSwapchainView>,
+    ) {
+        self.retired_swapchain_views.lock().extend(retired);
+    }
+
+    /// Destroys the kept views of `images` and the framebuffers attaching them, along with the
+    /// `retired` ones taken by [`Self::take_retired_swapchain_views`].
+    ///
+    /// # Safety
+    ///
+    /// No pending command buffer may use a view of `images` or of `retired`, and no texture
+    /// view of them may be used afterwards.
+    pub(super) unsafe fn release_swapchain_views(
+        &self,
+        images: &[vk::Image],
+        retired: Vec<super::RetiredSwapchainView>,
+    ) {
+        let mut released = retired;
+        released.extend(self.take_swapchain_views(images));
+        for (view, framebuffers) in released {
+            for raw in framebuffers {
+                unsafe { self.raw.destroy_framebuffer(raw, None) };
+            }
+            unsafe { self.raw.destroy_image_view(view, None) };
+        }
+    }
+
+    /// Stops handing out the kept views of `images`, so a later image with a reused handle gets
+    /// new views, and keeps them and their framebuffers for a later
+    /// [`Self::release_swapchain_views`] or the device's drop to destroy.
+    pub(super) fn retire_swapchain_views(&self, images: &[vk::Image]) {
+        let retired = self.take_swapchain_views(images);
+        self.retired_swapchain_views.lock().extend(retired);
+    }
+
+    /// Removes the kept views of `images` and the cached framebuffers attaching them.
+    fn take_swapchain_views(&self, images: &[vk::Image]) -> Vec<super::RetiredSwapchainView> {
+        let mut released = Vec::new();
+        self.swapchain_views.lock().retain(|key, view| {
+            let keep = !images.contains(&key.image);
+            if !keep {
+                released.push(*view);
+            }
+            keep
+        });
+        released
+            .into_iter()
+            .map(|view| {
+                (
+                    view.raw,
+                    self.framebuffers.lock().remove_view(view.identity),
+                )
+            })
+            .collect()
+    }
+
+    /// Creates the framebuffer described by `key`.
+    pub(super) fn create_framebuffer(
+        &self,
+        key: &super::FramebufferKey,
+    ) -> Result<vk::Framebuffer, crate::DeviceError> {
+        let vk_info = vk::FramebufferCreateInfo::default()
+            .render_pass(key.raw_pass)
+            .width(key.extent.width)
+            .height(key.extent.height)
+            .layers(key.extent.depth_or_array_layers)
+            .attachments(&key.attachment_views);
+        unsafe { self.raw.create_framebuffer(&vk_info, None) }
+            .map_err(super::map_host_device_oom_err)
+    }
+
+    /// Locks shader compilation for this device when the driver cannot compile concurrently.
+    ///
+    /// Hold the guard across shader-module or pipeline creation; it is `None` on other drivers.
+    fn shader_compilation_guard(&self) -> Option<wgpu_sync::MutexGuard<'_, ()>> {
+        self.workarounds
+            .contains(super::Workarounds::SERIALIZE_SHADER_COMPILATION)
+            .then(|| self.shader_compilation.lock())
+    }
+
+    /// Destroys the temporary modules of `stages`.
+    ///
+    /// Callers hold [`Self::shader_compilation_guard`], so on drivers that serialize compilation
+    /// the destruction never overlaps another thread's compile.
+    unsafe fn destroy_temp_modules(&self, stages: impl IntoIterator<Item = CompiledStage>) {
+        for module in stages.into_iter().filter_map(|stage| stage.temp_raw_module) {
+            unsafe { self.raw.destroy_shader_module(module, None) };
+        }
+    }
+
     /// Set the name of `object` to `name`.
     ///
     /// If `name` contains an interior null byte, then the name set will be truncated to that byte.
@@ -266,6 +369,8 @@ impl super::DeviceShared {
 }
 
 struct CompiledStage {
+    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+    spirv_hash: Option<u64>,
     create_info: vk::PipelineShaderStageCreateInfo<'static>,
     _entry_point: CString,
     temp_raw_module: Option<vk::ShaderModule>,
@@ -331,6 +436,7 @@ impl super::Device {
             copy_size: desc.copy_extent(),
             identity,
             present_transition: super::PresentTransition::PresentSrc,
+            swapchain_image: false,
         }
     }
 
@@ -742,6 +848,7 @@ impl super::Device {
 
         let raw = unsafe {
             profiling::scope!("vkCreateShaderModule");
+            let _serialized = self.shared.shader_compilation_guard();
             self.shared
                 .raw
                 .create_shader_module(&vk_info, None)
@@ -767,6 +874,8 @@ impl super::Device {
         binding_map: &naga::back::spv::BindingMap,
     ) -> Result<CompiledStage, crate::PipelineError> {
         let stage_flags = crate::auxil::map_naga_stage(naga_stage);
+        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+        let mut spirv_hash = None;
         let vk_module = match *stage.module {
             super::ShaderModule::Raw(raw) => raw,
             super::ShaderModule::Intermediate {
@@ -859,6 +968,10 @@ impl super::Device {
                     naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
                 }
                 .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+                if crash_detail::available() {
+                    spirv_hash = Some(crash_detail::fingerprint(&spv));
+                }
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -878,6 +991,8 @@ impl super::Device {
         create_info.p_name = entry_point.as_ptr();
 
         Ok(CompiledStage {
+            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+            spirv_hash,
             create_info,
             _entry_point: entry_point,
             temp_raw_module: match *stage.module {
@@ -1402,14 +1517,50 @@ impl crate::Device for super::Device {
             vk_info = vk_info.push_next(&mut image_view_info);
         }
 
-        let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
-            .map_err(super::map_host_device_oom_and_ioca_err)?;
+        // Swapchain images get a new texture every acquisition and usually a new view with it;
+        // handing back the same view keeps their framebuffers cached.
+        let mut swapchain_views = texture.swapchain_image.then(|| {
+            let key = super::SwapchainViewKey {
+                image: texture.raw,
+                view_type: vk_info.view_type,
+                swizzle,
+                format: raw_format,
+                aspect_mask: subresource_range.aspect_mask,
+                mip_levels: (
+                    subresource_range.base_mip_level,
+                    subresource_range.level_count,
+                ),
+                array_layers: (
+                    subresource_range.base_array_layer,
+                    subresource_range.layer_count,
+                ),
+                usage: desc.usage,
+            };
+            (key, self.shared.swapchain_views.lock())
+        });
+        let kept = swapchain_views
+            .as_ref()
+            .and_then(|(key, views)| views.get(key).copied());
 
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
-
-        let identity = self.shared.texture_view_identity_factory.next();
+        let super::IdentifiedTextureView { raw, identity } = match kept {
+            Some(view) => view,
+            None => {
+                let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
+                    .map_err(super::map_host_device_oom_and_ioca_err)?;
+                if let Some(label) = desc.label {
+                    unsafe { self.shared.set_object_name(raw, label) };
+                }
+                let view = super::IdentifiedTextureView {
+                    raw,
+                    identity: self.shared.texture_view_identity_factory.next(),
+                };
+                if let Some((key, views)) = swapchain_views.as_mut() {
+                    views.insert(*key, view);
+                }
+                view
+            }
+        };
+        drop(swapchain_views);
 
         self.counters.texture_views.add(1);
 
@@ -1423,9 +1574,23 @@ impl crate::Device for super::Device {
             dimension: desc.dimension,
             texture_identity: texture.identity,
             view_identity: identity,
+            swapchain_owned: texture.swapchain_image,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+        if view.swapchain_owned {
+            // Released with its swapchain.
+            self.counters.texture_views.sub(1);
+            return;
+        }
+        let framebuffers = self
+            .shared
+            .framebuffers
+            .lock()
+            .remove_view(view.view_identity);
+        for raw in framebuffers {
+            unsafe { self.shared.raw.destroy_framebuffer(raw, None) };
+        }
         unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
 
         self.counters.texture_views.sub(1);
@@ -2138,6 +2303,7 @@ impl crate::Device for super::Device {
     unsafe fn destroy_shader_module(&self, module: super::ShaderModule) {
         match module {
             super::ShaderModule::Raw(raw) => {
+                let _serialized = self.shared.shader_compilation_guard();
                 unsafe { self.shared.raw.destroy_shader_module(raw, None) };
             }
             super::ShaderModule::Intermediate { .. } => {}
@@ -2401,46 +2567,38 @@ impl crate::Device for super::Device {
 
         let mut raw_vec = {
             profiling::scope!("vkCreateGraphicsPipelines");
+            let _serialized = self.shared.shader_compilation_guard();
+            let created = {
+                #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+                let _detail = crash_detail::register(
+                    desc.label,
+                    desc.multisample.count,
+                    [
+                        ("vs", compiled_vs.as_ref()),
+                        ("ts", compiled_ts.as_ref()),
+                        ("ms", compiled_ms.as_ref()),
+                        ("fs", compiled_fs.as_ref()),
+                    ],
+                );
+                unsafe {
+                    self.shared
+                        .raw
+                        .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
+                }
+            };
             unsafe {
-                self.shared
-                    .raw
-                    .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }?
+                self.shared.destroy_temp_modules(
+                    [compiled_vs, compiled_ts, compiled_ms, compiled_fs]
+                        .into_iter()
+                        .flatten(),
+                )
+            };
+            created.map_err(|(_, e)| super::map_pipeline_err(e))?
         };
 
         let raw = raw_vec.pop().unwrap();
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };
-        }
-
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_vs
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_ts
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_ms
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-        if let Some(CompiledStage {
-            temp_raw_module: Some(raw_module),
-            ..
-        }) = compiled_fs
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
         }
 
         self.counters.render_pipelines.add(1);
@@ -2484,21 +2642,19 @@ impl crate::Device for super::Device {
 
         let mut raw_vec = {
             profiling::scope!("vkCreateComputePipelines");
-            unsafe {
+            let _serialized = self.shared.shader_compilation_guard();
+            let created = unsafe {
                 self.shared
                     .raw
                     .create_compute_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
-            }?
+            };
+            unsafe { self.shared.destroy_temp_modules([compiled]) };
+            created.map_err(|(_, e)| super::map_pipeline_err(e))?
         };
 
         let raw = raw_vec.pop().unwrap();
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };
-        }
-
-        if let Some(raw_module) = compiled.temp_raw_module {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
         }
 
         self.counters.compute_pipelines.add(1);
@@ -2620,30 +2776,25 @@ impl crate::Device for super::Device {
             .ray_tracing_pipelines
             .as_ref()
             .unwrap();
-        let pipelines = unsafe {
-            fns.create_ray_tracing_pipelines(
-                vk::DeferredOperationKHR::null(),
-                pipeline_cache,
-                &create_infos,
-                None,
-            )
-            .map_err(|(_, e)| super::map_pipeline_err(e))
-        }?;
-
-        if let Some(raw_module) = compiled_ray_gen.temp_raw_module {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-
-        if let Some(raw_module) = compiled_miss.temp_raw_module {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
-
-        for raw_module in compiled_stages
-            .into_iter()
-            .flat_map(|stage| stage.temp_raw_module)
-        {
-            unsafe { self.shared.raw.destroy_shader_module(raw_module, None) };
-        }
+        let pipelines = {
+            let _serialized = self.shared.shader_compilation_guard();
+            let created = unsafe {
+                fns.create_ray_tracing_pipelines(
+                    vk::DeferredOperationKHR::null(),
+                    pipeline_cache,
+                    &create_infos,
+                    None,
+                )
+            };
+            unsafe {
+                self.shared.destroy_temp_modules(
+                    [compiled_ray_gen, compiled_miss]
+                        .into_iter()
+                        .chain(compiled_stages),
+                )
+            };
+            created.map_err(|(_, e)| super::map_pipeline_err(e))?
+        };
 
         self.counters.ray_tracing_pipelines.add(1);
 
@@ -2693,8 +2844,11 @@ impl crate::Device for super::Device {
             info = info.initial_data(data)
         }
         profiling::scope!("vkCreatePipelineCache");
-        let raw = unsafe { self.shared.raw.create_pipeline_cache(&info, None) }
-            .map_err(super::map_host_device_oom_err)?;
+        let raw = {
+            let _serialized = self.shared.shader_compilation_guard();
+            unsafe { self.shared.raw.create_pipeline_cache(&info, None) }
+        }
+        .map_err(super::map_host_device_oom_err)?;
 
         Ok(super::PipelineCache { raw })
     }
@@ -2702,6 +2856,7 @@ impl crate::Device for super::Device {
         Some(self.shared.pipeline_cache_validation_key)
     }
     unsafe fn destroy_pipeline_cache(&self, cache: super::PipelineCache) {
+        let _serialized = self.shared.shader_compilation_guard();
         unsafe { self.shared.raw.destroy_pipeline_cache(cache.raw, None) }
     }
     unsafe fn create_query_set(
@@ -2852,6 +3007,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
+        let _serialized = self.shared.shader_compilation_guard();
         let data = unsafe { self.raw_device().get_pipeline_cache_data(cache.raw) };
         data.ok()
     }

@@ -39,6 +39,7 @@ pub(crate) const SAMPLER_HEAP_VAR: &str = "nagaSamplerHeap";
 pub(crate) const COMPARISON_SAMPLER_HEAP_VAR: &str = "nagaComparisonSamplerHeap";
 pub(crate) const SAMPLE_EXTERNAL_TEXTURE_FUNCTION: &str = "nagaSampleExternalTexture";
 pub(crate) const ABS_FUNCTION: &str = "naga_abs";
+pub(crate) const INVERSE_FUNCTION: &str = "naga_inverse";
 pub(crate) const DIV_FUNCTION: &str = "naga_div";
 pub(crate) const MOD_FUNCTION: &str = "naga_mod";
 pub(crate) const NEG_FUNCTION: &str = "naga_neg";
@@ -141,6 +142,38 @@ const fn is_subgroup_builtin_binding(binding: &Option<crate::Binding>) -> bool {
     )
 }
 
+/// Whether `block` evaluates an implicit-derivative operation (`Sample`, `SampleBias`,
+/// `SampleCmp`, `ddx`, `ddy`, `fwidth`) or calls one of `gradient_functions`.
+fn block_uses_gradients(
+    block: &crate::Block,
+    expressions: &crate::Arena<crate::Expression>,
+    gradient_functions: &crate::arena::HandleSet<crate::Function>,
+) -> bool {
+    use crate::{Expression as E, Statement as S};
+    let nested = |block| block_uses_gradients(block, expressions, gradient_functions);
+    block.iter().any(|statement| match *statement {
+        S::Emit(ref range) => range.clone().any(|handle| match expressions[handle] {
+            E::ImageSample { level, .. } => level.implicit_derivatives(),
+            E::Derivative { .. } => true,
+            _ => false,
+        }),
+        S::Block(ref block) => nested(block),
+        S::If {
+            ref accept,
+            ref reject,
+            ..
+        } => nested(accept) || nested(reject),
+        S::Switch { ref cases, .. } => cases.iter().any(|case| nested(&case.body)),
+        S::Loop {
+            ref body,
+            ref continuing,
+            ..
+        } => nested(body) || nested(continuing),
+        S::Call { function, .. } => gradient_functions.contains(function),
+        _ => false,
+    })
+}
+
 /// The invocations that share the zero initialization of workgroup variables.
 #[derive(Clone, Copy)]
 struct WorkgroupInitInvocations<'a> {
@@ -177,6 +210,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             continue_ctx: back::continue_forward::ContinueCtx::default(),
             temp_access_chain: Vec::new(),
             need_bake_expressions: Default::default(),
+            gradient_functions: crate::arena::HandleSet::new(),
             function_task_payload_var: Default::default(),
             immediate_raw_names: crate::FastHashMap::default(),
         }
@@ -201,6 +235,17 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         self.need_bake_expressions.clear();
         self.function_task_payload_var.clear();
         self.immediate_raw_names.clear();
+        // Callees precede their callers in a validated module.
+        self.gradient_functions.clear_for_arena(&module.functions);
+        for (handle, function) in module.functions.iter() {
+            if block_uses_gradients(
+                &function.body,
+                &function.expressions,
+                &self.gradient_functions,
+            ) {
+                self.gradient_functions.insert(handle);
+            }
+        }
     }
 
     /// Generates statements to be inserted immediately before and at the very
@@ -2837,6 +2882,14 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 break_if,
             } => {
                 let force_loop_bound_statements = self.gen_force_bounded_loop_statements(level);
+                // FXC tries to unroll a loop with a gradient operation and varying iteration
+                // count, cannot unroll the loops written here, and fails with X3511. `[loop]`
+                // keeps it a loop, where derivatives in divergent invocations are undefined as in
+                // GLSL. DXC (shader model 6+) compiles such loops without the attribute.
+                let fxc_gradient_loop = self.options.shader_model < ShaderModel::V6_0
+                    && [body, continuing].into_iter().any(|block| {
+                        block_uses_gradients(block, func_ctx.expressions, &self.gradient_functions)
+                    });
                 let gate_name = (!continuing.is_empty() || break_if.is_some())
                     .then(|| self.namer.call("loop_init"));
 
@@ -2848,7 +2901,8 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 }
 
                 self.continue_ctx.enter_loop();
-                writeln!(self.out, "{level}while(true) {{")?;
+                let attribute = if fxc_gradient_loop { "[loop] " } else { "" };
+                writeln!(self.out, "{level}{attribute}while(true) {{")?;
                 if let Some((_, ref break_and_inc)) = force_loop_bound_statements {
                     writeln!(self.out, "{break_and_inc}")?;
                 }
@@ -3054,8 +3108,26 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 array_index,
                 fun,
                 value,
+                result,
             } => {
                 write!(self.out, "{level}")?;
+                // `Interlocked*` returns the texel's original value through an
+                // `out` argument, which only `Exchange` and `CompareExchange`
+                // require.
+                let result_name = if let Some(result) = result {
+                    let name = Baked(result).to_string();
+                    match func_ctx.info[result].ty {
+                        proc::TypeResolution::Handle(handle) => self.write_type(module, handle)?,
+                        proc::TypeResolution::Value(ref value) => {
+                            self.write_value_type(module, value)?
+                        }
+                    };
+                    write!(self.out, " {name}; ")?;
+                    self.named_expressions.insert(result, name.clone());
+                    Some(name)
+                } else {
+                    None
+                };
 
                 let fun_str = fun.to_hlsl_suffix();
                 write!(self.out, "Interlocked{fun_str}(")?;
@@ -3071,7 +3143,14 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                 )?;
                 write!(self.out, "],")?;
 
+                if let crate::AtomicFunction::Exchange { compare: Some(cmp) } = fun {
+                    self.write_expr(module, cmp, func_ctx)?;
+                    write!(self.out, ", ")?;
+                }
                 self.write_expr(module, value, func_ctx)?;
+                if let Some(name) = result_name {
+                    write!(self.out, ", {name}")?;
+                }
                 writeln!(self.out, ");")?;
             }
             Statement::WorkGroupUniformLoad { pointer, result } => {
@@ -3458,7 +3537,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             Mf::SmoothStep => Function::Regular("smoothstep"),
             Mf::Sqrt => Function::Regular("sqrt"),
             Mf::InverseSqrt => Function::Regular("rsqrt"),
-            //Mf::Inverse =>,
+            Mf::Inverse => Function::Regular(INVERSE_FUNCTION),
             Mf::Transpose => Function::Regular("transpose"),
             Mf::Determinant => Function::Regular("determinant"),
             Mf::QuantizeToF16 => Function::QuantizeToF16,
@@ -3489,7 +3568,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             Mf::Unpack4x8unorm => Function::Unpack4x8unorm,
             Mf::Unpack4xI8 => Function::Unpack4xI8,
             Mf::Unpack4xU8 => Function::Unpack4xU8,
-            _ => return Err(Error::Unimplemented(format!("write_expr_math {fun:?}"))),
+            Mf::Outer => return Err(Error::Unimplemented(format!("write_expr_math {fun:?}"))),
         };
 
         match fun {

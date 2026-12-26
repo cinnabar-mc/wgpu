@@ -1661,7 +1661,14 @@ impl BlockContext<'_> {
                         Some(crate::ScalarKind::Sint) => spirv::GlslStd450Op::SSign,
                         other => unimplemented!("Unexpected sign({:?})", other),
                     }),
-                    Mf::Fma => MathOp::Ext(spirv::GlslStd450Op::Fma),
+                    Mf::Fma => {
+                        // Without `NoContraction` a driver may evaluate `fma` as a separate
+                        // multiply and add and re-fuse them in another order; `fma` is asked for
+                        // to get exactly one fused rounding.
+                        self.writer
+                            .decorate(id, spirv::Decoration::NoContraction, &[]);
+                        MathOp::Ext(spirv::GlslStd450Op::Fma)
+                    }
                     Mf::Mix => {
                         let selector = arg2.unwrap();
                         let selector_ty =
@@ -3962,7 +3969,16 @@ impl BlockContext<'_> {
                     let id = self.gen_id();
                     self.temp_list.clear();
                     for &argument in arguments {
-                        self.temp_list.push(self.cached[argument]);
+                        let copy_id = match self.ir_function.expressions[argument] {
+                            crate::Expression::FunctionArgument(index) => self
+                                .function
+                                .parameters
+                                .get(index as usize)
+                                .and_then(|parameter| parameter.copy_id),
+                            _ => None,
+                        };
+                        self.temp_list
+                            .push(copy_id.unwrap_or(self.cached[argument]));
                     }
 
                     let type_id = match result {
@@ -4217,6 +4233,7 @@ impl BlockContext<'_> {
                     array_index,
                     fun,
                     value,
+                    result,
                 } => {
                     self.write_image_atomic(
                         image,
@@ -4224,6 +4241,7 @@ impl BlockContext<'_> {
                         array_index,
                         fun,
                         value,
+                        result,
                         &mut block,
                     )?;
                 }

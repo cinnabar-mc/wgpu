@@ -10,8 +10,29 @@ use crate::{
         token::{Token, TokenValue},
         Error, ErrorKind, Frontend, Result,
     },
-    AddressSpace, ArraySize, Handle, Span, Type, TypeInner,
+    AddressSpace, ArraySize, Handle, Span, StorageAccess, Type, TypeInner,
 };
+
+/// Combines distinct memory qualifiers and rejects repetition at the source token.
+pub(super) fn apply_memory_qualifier(
+    current: &mut Option<(StorageAccess, Span)>,
+    access: StorageAccess,
+    meta: Span,
+) -> Result<()> {
+    let load_store = StorageAccess::LOAD | StorageAccess::STORE;
+    let storage_access = current.get_or_insert((load_store, Span::default()));
+    if !storage_access.0.contains(!access & load_store) {
+        return Err(Error {
+            kind: ErrorKind::SemanticError(
+                "The same memory qualifier can only be used once".into(),
+            ),
+            meta,
+        });
+    }
+    storage_access.0 &= access;
+    storage_access.1.subsume(meta);
+    Ok(())
+}
 
 impl ParsingContext<'_> {
     /// Parses an optional array_specifier returning whether or not it's present
@@ -23,7 +44,29 @@ impl ParsingContext<'_> {
         span: &mut Span,
         ty: &mut Handle<Type>,
     ) -> Result<()> {
-        while self.parse_array_specifier_single(frontend, ctx, span, ty)? {}
+        let mut sizes = Vec::new();
+        while let Some(size) = self.parse_array_specifier_single(frontend, ctx, span)? {
+            sizes.push(size);
+        }
+
+        // `T x[A][B]` is an array of `A` arrays of `B` elements, so the last
+        // specifier gives the innermost array.
+        for size in sizes.into_iter().rev() {
+            frontend.layouter.update(ctx.module.to_ctx()).unwrap();
+            let stride = frontend.layouter[*ty].to_stride();
+            *ty = ctx.module.types.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Array {
+                        base: *ty,
+                        size,
+                        stride,
+                    },
+                },
+                *span,
+            );
+        }
+
         Ok(())
     }
 
@@ -33,8 +76,7 @@ impl ParsingContext<'_> {
         frontend: &mut Frontend,
         ctx: &mut Context,
         span: &mut Span,
-        ty: &mut Handle<Type>,
-    ) -> Result<bool> {
+    ) -> Result<Option<ArraySize>> {
         if self.bump_if(frontend, TokenValue::LeftBracket).is_some() {
             let size = if let Some(Token { meta, .. }) =
                 self.bump_if(frontend, TokenValue::RightBracket)
@@ -52,23 +94,9 @@ impl ParsingContext<'_> {
                 ArraySize::Constant(size)
             };
 
-            frontend.layouter.update(ctx.module.to_ctx()).unwrap();
-            let stride = frontend.layouter[*ty].to_stride();
-            *ty = ctx.module.types.insert(
-                Type {
-                    name: None,
-                    inner: TypeInner::Array {
-                        base: *ty,
-                        size,
-                        stride,
-                    },
-                },
-                *span,
-            );
-
-            Ok(true)
+            Ok(Some(size))
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 
@@ -86,11 +114,13 @@ impl ParsingContext<'_> {
                 let ty_name = self.expect_ident(frontend)?.0;
                 self.expect(frontend, TokenValue::LeftBrace)?;
                 let mut members = Vec::new();
+                // Match ordinary array strides in standalone structs. Interface blocks
+                // calculate their own layouts separately.
                 let span = self.parse_struct_declaration_list(
                     frontend,
                     ctx,
                     &mut members,
-                    StructLayout::Std140,
+                    StructLayout::Std430,
                 )?;
                 let end_meta = self.expect(frontend, TokenValue::RightBrace)?.meta;
                 meta.subsume(end_meta);
@@ -229,7 +259,7 @@ impl ParsingContext<'_> {
                         }
                         TokenValue::Buffer => {
                             StorageQualifier::AddressSpace(AddressSpace::Storage {
-                                access: crate::StorageAccess::LOAD | crate::StorageAccess::STORE,
+                                access: StorageAccess::LOAD | StorageAccess::STORE,
                             })
                         }
                         _ => unreachable!(),
@@ -275,22 +305,11 @@ impl ParsingContext<'_> {
                     qualifiers.precision = Some((p, token.meta));
                 }
                 TokenValue::MemoryQualifier(access) => {
-                    let load_store = crate::StorageAccess::LOAD | crate::StorageAccess::STORE;
-                    let storage_access = qualifiers
-                        .storage_access
-                        .get_or_insert((load_store, Span::default()));
-
-                    if !storage_access.0.contains(!access & load_store) {
-                        frontend.errors.push(Error {
-                            kind: ErrorKind::SemanticError(
-                                "The same memory qualifier can only be used once".into(),
-                            ),
-                            meta: token.meta,
-                        })
+                    if let Err(error) =
+                        apply_memory_qualifier(&mut qualifiers.storage_access, access, token.meta)
+                    {
+                        frontend.errors.push(error);
                     }
-
-                    storage_access.0 &= access;
-                    storage_access.1.subsume(token.meta);
                 }
                 TokenValue::Restrict => continue,
                 _ => unreachable!(),

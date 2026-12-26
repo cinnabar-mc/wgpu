@@ -167,6 +167,7 @@ impl<'source> ParsingContext<'source> {
 
     pub fn parse(&mut self, frontend: &mut Frontend) -> Result<Module> {
         let mut module = Module::default();
+        frontend.register_types(&mut module)?;
         let mut global_expression_kind_tracker = crate::proc::ExpressionKindTracker::new();
 
         // Body and expression arena for global initialization
@@ -180,6 +181,7 @@ impl<'source> ParsingContext<'source> {
         while self.peek(frontend).is_some() {
             self.parse_external_declaration(frontend, &mut ctx)?;
         }
+        frontend.resolve_depth_calls(&mut ctx)?;
 
         // Add an `EntryPoint` to `parser.module` for `main`, if a
         // suitable overload exists. Error out if we can't find one.
@@ -188,6 +190,15 @@ impl<'source> ParsingContext<'source> {
                 if let FunctionKind::Call(handle) = decl.kind {
                     if decl.defined && decl.parameters.is_empty() {
                         frontend.add_entry_point(handle, ctx)?;
+                        let upgrades = core::mem::take(&mut frontend.atomic_upgrades);
+                        if !upgrades.is_empty() {
+                            module.upgrade_atomics(&upgrades).map_err(|e| Error {
+                                kind: ErrorKind::SemanticError(alloc::format!("{e}").into()),
+                                meta: Span::default(),
+                            })?;
+                        }
+                        frontend.validate_atomic_accesses(&module, &upgrades)?;
+                        Frontend::validate_memory_barriers(&module)?;
                         return Ok(module);
                     }
                 }

@@ -304,6 +304,8 @@ pub struct Device {
     pub(crate) deferred_destroy: Mutex<Vec<DeferredDestroy>>,
     /// This closures were created in [`Buffer::drop`] where we do not run them to prevent locking problems.
     pub(crate) deferred_buffer_map_pending_closures: DeferredBufferMapPendingClosures,
+    /// Queue-write staging buffers ready for reuse.
+    pub(crate) staging_buffers: Mutex<resource::StagingBufferPool>,
     pub(crate) usage_scopes: UsageScopePool,
     pub(crate) indirect_validation: Option<crate::indirect_validation::IndirectValidation>,
     // Optional so that we can late-initialize this after the queue is created.
@@ -362,6 +364,7 @@ const _: () = {
             instance_flags,
             deferred_destroy,
             deferred_buffer_map_pending_closures,
+            staging_buffers,
             usage_scopes,
             indirect_validation,
             timestamp_normalizer,
@@ -395,6 +398,7 @@ const _: () = {
         _check_bound(instance_flags);
         _check_bound(deferred_destroy);
         _check_bound(deferred_buffer_map_pending_closures);
+        _check_bound(staging_buffers);
         _check_bound(usage_scopes);
         _check_bound(indirect_validation);
         _check_bound(timestamp_normalizer);
@@ -446,7 +450,11 @@ impl Drop for Device {
         if let Some(timestamp_normalizer) = self.timestamp_normalizer.take() {
             timestamp_normalizer.dispose(self.raw.as_ref());
         }
+        let staging_buffers = self.staging_buffers.lock().drain().collect::<Vec<_>>();
         unsafe {
+            for raw in staging_buffers {
+                self.raw.destroy_buffer(raw);
+            }
             self.raw.destroy_buffer(zero_buffer);
             self.raw.destroy_bind_group_layout(empty_bgl);
             self.raw
@@ -731,6 +739,7 @@ impl Device {
                 usage_scopes: Mutex::new(rank::DEVICE_USAGE_SCOPES, Default::default()),
                 timestamp_normalizer: OnceCell::new(),
                 indirect_validation,
+                staging_buffers: Mutex::new(rank::STAGING_BUFFER_POOL, Default::default()),
                 deferred_buffer_map_pending_closures: DeferredBufferMapPendingClosures::new(),
             })
         }
@@ -895,22 +904,18 @@ impl Device {
 
     #[track_caller]
     pub fn handle_hal_error(&self, error: hal::DeviceError) -> DeviceError {
-        match error {
-            hal::DeviceError::OutOfMemory
-            | hal::DeviceError::Lost
-            | hal::DeviceError::Unexpected => {
-                self.lose(&error.to_string());
-            }
+        if hal_error_loses_device(&error, false) {
+            self.lose(&error.to_string());
         }
         DeviceError::from_hal(error)
     }
 
     #[track_caller]
     pub fn handle_hal_error_with_nonfatal_oom(&self, error: hal::DeviceError) -> DeviceError {
-        match error {
-            hal::DeviceError::OutOfMemory => DeviceError::from_hal(error),
-            error => self.handle_hal_error(error),
+        if hal_error_loses_device(&error, true) {
+            self.lose(&error.to_string());
         }
+        DeviceError::from_hal(error)
     }
 
     /// Run some destroy operations that were deferred.
@@ -3350,7 +3355,7 @@ impl Device {
         count_validator.validate_binding_arrays()?;
 
         let raw = unsafe { self.raw().create_bind_group_layout(&hal_desc) }
-            .map_err(|e| self.handle_hal_error(e))?;
+            .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
 
         let late_sized_bindings = entry_map
             .values()
@@ -4072,7 +4077,7 @@ impl Device {
             external_textures: &hal_external_textures,
         };
         let raw = unsafe { self.raw().create_bind_group(&hal_desc) }
-            .map_err(|e| self.handle_hal_error(e))?;
+            .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
 
         // Every layout entry has a descriptor entry by now, so every late-sized binding has a size.
         let late_buffer_binding_sizes = layout
@@ -5796,3 +5801,39 @@ impl Device {
 crate::impl_resource_type!(Device);
 crate::impl_labeled!(Device);
 crate::impl_storage_item!(Device);
+
+/// Whether `error` from a HAL call loses the device. Running out of memory while creating one
+/// resource (`nonfatal_oom`) leaves the device usable, and the error reaches error scopes.
+fn hal_error_loses_device(error: &hal::DeviceError, nonfatal_oom: bool) -> bool {
+    match error {
+        hal::DeviceError::OutOfMemory => !nonfatal_oom,
+        hal::DeviceError::Lost | hal::DeviceError::Unexpected => true,
+    }
+}
+
+#[cfg(test)]
+mod hal_error_tests {
+    use super::hal_error_loses_device;
+
+    #[test]
+    fn only_lost_and_unexpected_errors_lose_the_device_when_oom_is_nonfatal() {
+        assert!(!hal_error_loses_device(
+            &hal::DeviceError::OutOfMemory,
+            true
+        ));
+        assert!(hal_error_loses_device(
+            &hal::DeviceError::OutOfMemory,
+            false
+        ));
+        for nonfatal_oom in [false, true] {
+            assert!(hal_error_loses_device(
+                &hal::DeviceError::Lost,
+                nonfatal_oom
+            ));
+            assert!(hal_error_loses_device(
+                &hal::DeviceError::Unexpected,
+                nonfatal_oom
+            ));
+        }
+    }
+}

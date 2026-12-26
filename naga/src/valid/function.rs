@@ -171,6 +171,8 @@ pub enum FunctionError {
     InvalidImageAtomicFunction(crate::AtomicFunction),
     #[error("Image atomic value is invalid")]
     InvalidImageAtomicValue(Handle<crate::Expression>),
+    #[error("64-bit image atomics can't return a value, but {0:?} is their result")]
+    WideImageAtomicResult(Handle<crate::Expression>),
     #[error("Call to {function:?} is invalid")]
     InvalidCall {
         function: Handle<crate::Function>,
@@ -673,6 +675,45 @@ impl super::Validator {
 
         Ok(())
     }
+    /// Checks that `result` is an unvisited, non-comparison [`AtomicResult`]
+    /// of the image's texel type `texel`, then marks it as emitted.
+    ///
+    /// [`AtomicResult`]: crate::Expression::AtomicResult
+    fn validate_image_atomic_result(
+        &mut self,
+        result: Handle<crate::Expression>,
+        texel: &crate::TypeInner,
+        context: &BlockContext,
+    ) -> Result<(), WithSpan<FunctionError>> {
+        let crate::Expression::AtomicResult { ty, comparison } = context.expressions[result] else {
+            return Err(AtomicError::InvalidResultExpression(result)
+                .with_span_handle(result, context.expressions)
+                .into_other());
+        };
+        if !self.needs_visit.remove(result) {
+            return Err(AtomicError::ResultAlreadyPopulated(result)
+                .with_span_handle(result, context.expressions)
+                .into_other());
+        }
+        if comparison {
+            return Err(AtomicError::ResultExpressionExchange(result)
+                .with_span_handle(result, context.expressions)
+                .into_other());
+        }
+        if context.types[ty].inner != *texel {
+            return Err(AtomicError::ResultTypeMismatch(result)
+                .with_span_handle(result, context.expressions)
+                .into_other());
+        }
+        // Only `min` and `max` are allowed on 64-bit texels, and Metal's
+        // versions of those return nothing.
+        if texel.scalar_width() == Some(8) {
+            return Err(FunctionError::WideImageAtomicResult(result)
+                .with_span_handle(result, context.expressions));
+        }
+        self.emit_expression(result, context)
+    }
+
     fn validate_subgroup_operation(
         &mut self,
         op: &crate::SubgroupOperation,
@@ -1208,12 +1249,22 @@ impl super::Validator {
                 } => {
                     //Note: this code uses a lot of `FunctionError::InvalidImageStore`,
                     // and could probably be refactored.
-                    let global_var;
                     let image_ty;
                     match *context.get_expression(image) {
                         crate::Expression::GlobalVariable(var_handle) => {
-                            global_var = &context.global_vars[var_handle];
+                            let global_var = &context.global_vars[var_handle];
                             image_ty = global_var.ty;
+                        }
+                        crate::Expression::FunctionArgument(_) => {
+                            image_ty = context
+                                .resolve_type(image, &self.valid_expression_set)?
+                                .handle()
+                                .ok_or_else(|| {
+                                    FunctionError::InvalidImageStore(
+                                        ExpressionError::ExpectedGlobalOrArgument,
+                                    )
+                                    .with_span_handle(image, context.expressions)
+                                })?;
                         }
                         // The `image` operand is indexing into a binding array,
                         // so punch through the `Access`* expression and look at
@@ -1228,7 +1279,7 @@ impl super::Validator {
                                 )
                                 .with_span_handle(image, context.expressions));
                             };
-                            global_var = &context.global_vars[var_handle];
+                            let global_var = &context.global_vars[var_handle];
 
                             // The global variable must be a binding array.
                             let Ti::BindingArray { base, .. } = context.types[global_var.ty].inner
@@ -1257,20 +1308,27 @@ impl super::Validator {
                     } = context.types[image_ty].inner
                     else {
                         return Err(FunctionError::InvalidImageStore(
-                            ExpressionError::ExpectedImageType(global_var.ty),
+                            ExpressionError::ExpectedImageType(image_ty),
                         )
                         .with_span()
-                        .with_handle(global_var.ty, context.types)
+                        .with_handle(image_ty, context.types)
                         .with_handle(image, context.expressions));
                     };
 
                     // It had better be a storage image, since we're writing to it.
-                    let crate::ImageClass::Storage { format, .. } = class else {
+                    let crate::ImageClass::Storage { format, access } = class else {
                         return Err(FunctionError::InvalidImageStore(
                             ExpressionError::InvalidImageClass(class),
                         )
                         .with_span_handle(image, context.expressions));
                     };
+
+                    if !access.contains(crate::StorageAccess::STORE) {
+                        return Err(FunctionError::InvalidImageStore(
+                            ExpressionError::InvalidImageStoreAccess(access),
+                        )
+                        .with_span_handle(image, context.expressions));
+                    }
 
                     // The `coordinate` operand must be a vector of the appropriate size.
                     if context
@@ -1361,6 +1419,7 @@ impl super::Validator {
                     array_index,
                     fun,
                     value,
+                    result,
                 } => {
                     let var = match *context.get_expression(image) {
                         crate::Expression::GlobalVariable(var_handle) => {
@@ -1494,8 +1553,9 @@ impl super::Validator {
                                                 | crate::AtomicFunction::ExclusiveOr
                                                 | crate::AtomicFunction::InclusiveOr
                                                 | crate::AtomicFunction::Min
-                                                | crate::AtomicFunction::Max => {}
-                                                _ => {
+                                                | crate::AtomicFunction::Max
+                                                | crate::AtomicFunction::Exchange { .. } => {}
+                                                crate::AtomicFunction::Subtract => {
                                                     return Err(
                                                         FunctionError::InvalidImageAtomicFunction(
                                                             fun,
@@ -1538,6 +1598,25 @@ impl super::Validator {
                     if *context.resolve_type_inner(value, &self.valid_expression_set)? != value_ty {
                         return Err(FunctionError::InvalidImageAtomicValue(value)
                             .with_span_handle(value, context.expressions));
+                    }
+                    if let crate::AtomicFunction::Exchange { compare } = fun {
+                        if let Some(compare) = compare {
+                            if *context.resolve_type_inner(compare, &self.valid_expression_set)?
+                                != value_ty
+                            {
+                                return Err(FunctionError::InvalidImageAtomicValue(compare)
+                                    .with_span_handle(compare, context.expressions));
+                            }
+                        }
+                        // As with buffer atomics, exchanges must produce a value.
+                        if result.is_none() {
+                            return Err(AtomicError::MissingReturnValue
+                                .with_span_static(span, "image atomic exchange")
+                                .into_other());
+                        }
+                    }
+                    if let Some(result) = result {
+                        self.validate_image_atomic_result(result, &value_ty, context)?;
                     }
                 }
                 S::WorkGroupUniformLoad { pointer, result } => {

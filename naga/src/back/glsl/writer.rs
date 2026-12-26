@@ -24,6 +24,8 @@ pub struct Writer<'a, W> {
     names: crate::FastHashMap<NameKey, String>,
     /// A map with the names of global variables needed for reflections.
     reflection_names_globals: crate::FastHashMap<Handle<crate::GlobalVariable>, String>,
+    sampler_aliases:
+        crate::FastHashMap<(Handle<crate::GlobalVariable>, Handle<crate::GlobalVariable>), String>,
     /// The selected entry point.
     pub(in crate::back::glsl) entry_point: &'a crate::EntryPoint,
     /// The index of the selected entry point.
@@ -45,6 +47,8 @@ pub struct Writer<'a, W> {
     varying: crate::FastHashMap<String, VaryingLocation>,
     /// Number of user-defined clip planes. Only non-zero for vertex shaders.
     clip_distance_count: u32,
+    /// Bindings of the depth textures declared with a non-shadow type so they can be fetched.
+    depth_loads: BTreeSet<crate::ResourceBinding>,
 }
 
 impl<'a, W: Write> Writer<'a, W> {
@@ -77,6 +81,16 @@ impl<'a, W: Write> Writer<'a, W> {
             })
             .ok_or(Error::EntryPointNotFound)?;
 
+        let (mut depth_loads, shadow_uses) = depth_texture_uses(module, info, ep_idx);
+        depth_loads.extend(&pipeline_options.depth_loads);
+        if !depth_loads.is_disjoint(&shadow_uses) {
+            return Err(Error::Custom(
+                "GLSL pipelines cannot load from a depth texture that they also sample or pass \
+                 to a function"
+                    .to_string(),
+            ));
+        }
+
         // Generate a map with names required to write the module
         let mut names = crate::FastHashMap::default();
         let mut namer = proc::Namer::default();
@@ -105,6 +119,7 @@ impl<'a, W: Write> Writer<'a, W> {
             features: FeaturesManager::new(),
             names,
             reflection_names_globals: crate::FastHashMap::default(),
+            sampler_aliases: crate::FastHashMap::default(),
             entry_point: &module.entry_points[ep_idx],
             entry_point_idx: ep_idx as u16,
             multiview: pipeline_options.multiview,
@@ -114,6 +129,7 @@ impl<'a, W: Write> Writer<'a, W> {
             continue_ctx: back::continue_forward::ContinueCtx::default(),
             varying: Default::default(),
             clip_distance_count: 0,
+            depth_loads,
         };
 
         // Find all features required to print this module
@@ -320,6 +336,12 @@ impl<'a, W: Write> Writer<'a, W> {
             .options
             .writer_flags
             .contains(WriterFlags::INCLUDE_UNUSED_ITEMS);
+        let argument_samplers = self
+            .options
+            .writer_flags
+            .contains(WriterFlags::SAMPLER_ALIASES)
+            .then(|| argument_samplers(self.module, self.info, self.entry_point_idx as usize))
+            .transpose()?;
         for (handle, global) in self.module.global_variables.iter() {
             let is_unused = ep_info[handle].is_empty();
             if !include_unused && is_unused {
@@ -384,6 +406,19 @@ impl<'a, W: Write> Writer<'a, W> {
                     //
                     // This is way we need the leading space because `write_image_type` doesn't add
                     // any spaces at the beginning or end
+                    let class = match class {
+                        crate::ImageClass::Depth { multi: false }
+                            if global
+                                .binding
+                                .is_some_and(|binding| self.depth_loads.contains(&binding)) =>
+                        {
+                            crate::ImageClass::Sampled {
+                                kind: crate::ScalarKind::Float,
+                                multi: false,
+                            }
+                        }
+                        other => other,
+                    };
                     self.write_image_type(dim, arrayed, class)?;
 
                     // Finally write the name and end the global with a `;`
@@ -392,6 +427,39 @@ impl<'a, W: Write> Writer<'a, W> {
                     writeln!(self.out, " {global_name};")?;
                     writeln!(self.out)?;
 
+                    if self
+                        .options
+                        .writer_flags
+                        .contains(WriterFlags::TEXTURE_QUERY_UNIFORMS)
+                        && matches!(
+                            class,
+                            crate::ImageClass::Sampled { .. } | crate::ImageClass::Depth { .. }
+                        )
+                    {
+                        writeln!(
+                            self.out,
+                            "uniform highp uint {};",
+                            texture_query_name(&global_name)
+                        )?;
+                    }
+                    if let Some(ref argument_samplers) = argument_samplers {
+                        let samplers = ep_info
+                            .sampling_set
+                            .iter()
+                            .filter(|pair| pair.image == handle)
+                            .map(|pair| pair.sampler);
+                        let primary = argument_samplers
+                            .get(&handle)
+                            .copied()
+                            .or_else(|| samplers.clone().next());
+                        for sampler in samplers.filter(|&sampler| Some(sampler) != primary) {
+                            let name = format!("{global_name}_sampler_{}", sampler.index());
+                            write!(self.out, "uniform ")?;
+                            self.write_image_type(dim, arrayed, class)?;
+                            writeln!(self.out, " {name};")?;
+                            self.sampler_aliases.insert((handle, sampler), name);
+                        }
+                    }
                     self.reflection_names_globals.insert(handle, global_name);
                 }
                 // glsl has no concept of samplers so we just ignore it
@@ -1054,8 +1122,7 @@ impl<'a, W: Write> Writer<'a, W> {
     /// Emit nothing for entry point arguments or return values with [`BuiltIn`]
     /// bindings; `main` will read from or assign to the appropriate GLSL
     /// special variable; these are pre-declared. As an exception, we do declare
-    /// `gl_Position` or `gl_FragCoord` with the `invariant` qualifier if
-    /// needed.
+    /// `gl_Position` with the `invariant` qualifier if needed.
     ///
     /// Use `output` together with [`self.entry_point.stage`] to determine which
     /// shader stages are being connected, and choose the `in` or `out` storage
@@ -1094,27 +1161,8 @@ impl<'a, W: Write> Writer<'a, W> {
             } => (location, interpolation, sampling, blend_src),
             crate::Binding::BuiltIn(built_in) => {
                 match built_in {
-                    crate::BuiltIn::Position { invariant: true } => {
-                        match (self.options.version, self.entry_point.stage) {
-                            (Version::Embedded { .. }, ShaderStage::Fragment) => {
-                                // `invariant gl_FragCoord` is illegal in all OpenGL ES versions:
-                                // `invariant` may only qualify writable variables, and
-                                // `gl_FragCoord` is read-only in the fragment stage
-                                // (GLSL ES 3.00 spec §4.6.1, same language through 3.20).
-                                //
-                                // See https://github.com/KhronosGroup/WebGL/issues/3518
-                            }
-                            _ => {
-                                writeln!(
-                                    self.out,
-                                    "invariant {};",
-                                    glsl_built_in(
-                                        built_in,
-                                        VaryingOptions::from_writer_options(self.options, output)
-                                    )
-                                )?;
-                            }
-                        }
+                    crate::BuiltIn::Position { invariant: true } if output => {
+                        writeln!(self.out, "invariant gl_Position;")?;
                     }
                     crate::BuiltIn::ClipDistances => {
                         // Re-declare `gl_ClipDistance` with number of clip planes.
@@ -1295,20 +1343,13 @@ impl<'a, W: Write> Writer<'a, W> {
         self.write_slice(&arguments, |this, _, &(i, arg)| {
             // Write the argument type
             match this.module.types[arg.ty].inner {
-                // We treat images separately because they might require
-                // writing the storage format
                 TypeInner::Image {
                     dim,
                     arrayed,
                     class,
                 } => {
-                    // Write the storage format if needed
-                    if let TypeInner::Image {
-                        class: crate::ImageClass::Storage { format, .. },
-                        ..
-                    } = this.module.types[arg.ty].inner
-                    {
-                        write!(this.out, "layout({}) ", glsl_storage_format(format)?)?;
+                    if let crate::ImageClass::Storage { access, .. } = class {
+                        this.write_storage_access(access)?;
                     }
 
                     // write the type
@@ -1658,7 +1699,8 @@ impl<'a, W: Write> Writer<'a, W> {
                     } = ctx.expressions[handle]
                     {
                         if let TypeInner::Image {
-                            class: crate::ImageClass::Sampled { .. },
+                            class:
+                                crate::ImageClass::Sampled { .. } | crate::ImageClass::Depth { .. },
                             ..
                         } = *ctx.resolve_type(image, &self.module.types)
                         {
@@ -2156,8 +2198,16 @@ impl<'a, W: Write> Writer<'a, W> {
                 array_index,
                 fun,
                 value,
+                result,
             } => {
                 write!(self.out, "{level}")?;
+                if let Some(result) = result {
+                    let res_name = Baked(result).to_string();
+                    let res_ty = ctx.info[result].ty.inner_with(&self.module.types);
+                    self.write_value_type(res_ty)?;
+                    write!(self.out, " {res_name} = ")?;
+                    self.named_expressions.insert(result, res_name);
+                }
                 self.write_image_atomic(ctx, image, coordinate, array_index, fun, value)?
             }
             Statement::RayQuery { .. } => unreachable!(),
@@ -2591,7 +2641,7 @@ impl<'a, W: Write> Writer<'a, W> {
             // Furthermore if `depth_ref` is some we need to append it to the coordinate vector
             Expression::ImageSample {
                 image,
-                sampler: _, //TODO?
+                sampler,
                 gather,
                 coordinate,
                 array_index,
@@ -2652,8 +2702,17 @@ impl<'a, W: Write> Writer<'a, W> {
 
                 write!(self.out, "{fun_name}{offset_name}(")?;
 
-                // Write the image that will be used
-                self.write_expr(image, ctx)?;
+                let alias = match (&ctx.expressions[image], &ctx.expressions[sampler]) {
+                    (&Expression::GlobalVariable(i), &Expression::GlobalVariable(s)) => {
+                        self.sampler_aliases.get(&(i, s))
+                    }
+                    _ => None,
+                };
+                if let Some(name) = alias {
+                    write!(self.out, "{name}")?;
+                } else {
+                    self.write_expr(image, ctx)?;
+                }
                 // The space here isn't required but it helps with readability
                 write!(self.out, ", ")?;
 
@@ -2833,6 +2892,21 @@ impl<'a, W: Write> Writer<'a, W> {
                         if components != 1 || self.options.version.is_es() {
                             write!(self.out, ".{}", &"xyz"[..components])?;
                         }
+                    }
+                    crate::ImageQuery::NumLevels | crate::ImageQuery::NumSamples
+                        if self
+                            .options
+                            .writer_flags
+                            .contains(WriterFlags::TEXTURE_QUERY_UNIFORMS) =>
+                    {
+                        let Expression::GlobalVariable(global) = ctx.expressions[image] else {
+                            return Err(Error::Custom(
+                                "Texture query uniforms require global textures".to_string(),
+                            ));
+                        };
+                        let name =
+                            self.get_global_name(global, &self.module.global_variables[global]);
+                        write!(self.out, "{}", texture_query_name(&name))?;
                     }
                     crate::ImageQuery::NumLevels => {
                         write!(self.out, "textureQueryLevels(",)?;
@@ -4117,16 +4191,20 @@ impl<'a, W: Write> Writer<'a, W> {
         // Write the coordinate vector
         self.write_texture_coord(
             ctx,
-            // Get the size of the coordinate vector
-            self.get_coordinate_vector_size(dim, false),
+            // Get the size of the coordinate vector, including the array layer
+            self.get_coordinate_vector_size(dim, array_index.is_some()),
             coordinate,
             array_index,
             tex_1d_hack,
         )?;
 
         // Separate the coordinate from the value to write and write the expression
-        // of the value to write.
+        // of the value to write, after `imageAtomicCompSwap`'s comparator.
         write!(self.out, ", ")?;
+        if let crate::AtomicFunction::Exchange { compare: Some(cmp) } = fun {
+            self.write_expr(cmp, ctx)?;
+            write!(self.out, ", ")?;
+        }
         self.write_expr(value, ctx)?;
         // End the call to `imageAtomic` and the statement.
         writeln!(self.out, ");")?;
@@ -4194,11 +4272,14 @@ impl<'a, W: Write> Writer<'a, W> {
                 };
                 ("imageLoad", policy)
             }
-            // TODO: Is there even a function for this?
-            crate::ImageClass::Depth { multi: _ } => {
-                return Err(Error::Custom(
-                    "WGSL `textureLoad` from depth textures is not supported in GLSL".to_string(),
-                ))
+            crate::ImageClass::Depth { multi } => {
+                if !multi && !matches!(ctx.expressions[image], crate::Expression::GlobalVariable(_))
+                {
+                    return Err(Error::Custom(
+                        "GLSL depth loads require a global texture".to_string(),
+                    ));
+                }
+                ("texelFetch", self.policies.image_load)
             }
             crate::ImageClass::External => unimplemented!(),
         };
@@ -4223,21 +4304,24 @@ impl<'a, W: Write> Writer<'a, W> {
 
             // The lod check needs to precede the size check since we need
             // to use the lod to get the size of the image at that level.
+            // Unsigned comparisons also reject negative values.
             if let Some(level_expr) = level {
+                write!(self.out, "uint(")?;
                 self.write_expr(level_expr, ctx)?;
-                write!(self.out, " < textureQueryLevels(",)?;
+                write!(self.out, ") < uint(textureQueryLevels(",)?;
                 self.write_expr(image, ctx)?;
                 // Chain the next check
-                write!(self.out, ") && ")?;
+                write!(self.out, ")) && ")?;
             }
 
             // Check that the sample arguments doesn't exceed the number of samples
             if let Some(sample_expr) = sample {
+                write!(self.out, "uint(")?;
                 self.write_expr(sample_expr, ctx)?;
-                write!(self.out, " < textureSamples(",)?;
+                write!(self.out, ") < uint(textureSamples(",)?;
                 self.write_expr(image, ctx)?;
                 // Chain the next check
-                write!(self.out, ") && ")?;
+                write!(self.out, ")) && ")?;
             }
 
             // We now need to write the size checks for the coordinates and array index
@@ -4256,12 +4340,19 @@ impl<'a, W: Write> Writer<'a, W> {
             //    for arrayed images
             // - `all(lessThan(coord, textureSize(image)))` for multi sampled images
 
+            let unsigned = if vector_size == 1 {
+                "uint".to_string()
+            } else {
+                format!("uvec{vector_size}")
+            };
             if vector_size != 1 {
                 write!(self.out, "all(lessThan(")?;
             }
 
             // Write the coordinate vector
+            write!(self.out, "{unsigned}(")?;
             self.write_texture_coord(ctx, vector_size, coordinate, array_index, tex_1d_hack)?;
+            write!(self.out, ")")?;
 
             if vector_size != 1 {
                 // If we used the `lessThan` function we need to separate the
@@ -4274,7 +4365,7 @@ impl<'a, W: Write> Writer<'a, W> {
             }
 
             // Call `textureSize` to get our image size
-            write!(self.out, "textureSize(")?;
+            write!(self.out, "{unsigned}(textureSize(")?;
             self.write_expr(image, ctx)?;
             // `textureSize` uses the lod as a second argument for mipmapped images
             if let Some(level_expr) = level {
@@ -4283,7 +4374,7 @@ impl<'a, W: Write> Writer<'a, W> {
                 self.write_expr_as_int(level_expr, ctx)?;
             }
             // Close the `textureSize` call
-            write!(self.out, ")")?;
+            write!(self.out, "))")?;
 
             if vector_size != 1 {
                 // Close the `all` and `lessThan` calls
@@ -4374,9 +4465,8 @@ impl<'a, W: Write> Writer<'a, W> {
         if let proc::BoundsCheckPolicy::ReadZeroSkipWrite = policy {
             // Get the kind of the output value.
             let kind = match class {
-                // Only sampled images can reach here since storage images
-                // don't need bounds checks and depth images aren't implemented
                 crate::ImageClass::Sampled { kind, .. } => kind,
+                crate::ImageClass::Depth { .. } => crate::ScalarKind::Float,
                 _ => unreachable!(),
             };
 
@@ -4393,6 +4483,10 @@ impl<'a, W: Write> Writer<'a, W> {
             write!(self.out, ")")?;
             // Close the parentheses surrounding our ternary
             write!(self.out, ")")?;
+        }
+
+        if matches!(class, crate::ImageClass::Depth { .. }) {
+            write!(self.out, ".x")?;
         }
 
         Ok(())
@@ -4558,7 +4652,11 @@ impl<'a, W: Write> Writer<'a, W> {
         let mut uniforms = crate::FastHashMap::default();
 
         for sampling in info.sampling_set.iter() {
-            let tex_name = self.reflection_names_globals[&sampling.image].clone();
+            let tex_name = self
+                .sampler_aliases
+                .get(&(sampling.image, sampling.sampler))
+                .unwrap_or(&self.reflection_names_globals[&sampling.image])
+                .clone();
 
             match texture_mapping.entry(tex_name) {
                 hash_map::Entry::Vacant(v) => {

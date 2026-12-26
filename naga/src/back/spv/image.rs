@@ -1341,6 +1341,7 @@ impl BlockContext<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn write_image_atomic(
         &mut self,
         image: Handle<crate::Expression>,
@@ -1348,6 +1349,7 @@ impl BlockContext<'_> {
         array_index: Option<Handle<crate::Expression>>,
         fun: crate::AtomicFunction,
         value: Handle<crate::Expression>,
+        result: Option<Handle<crate::Expression>>,
         block: &mut Block,
     ) -> Result<(), Error> {
         let image_id = match self.ir_function.originating_global(image) {
@@ -1391,8 +1393,9 @@ impl BlockContext<'_> {
             crate::AtomicFunction::Min => spirv::Op::AtomicUMin,
             crate::AtomicFunction::Max if signed => spirv::Op::AtomicSMax,
             crate::AtomicFunction::Max => spirv::Op::AtomicUMax,
-            crate::AtomicFunction::Exchange { .. } => {
-                return Err(Error::Validation("Exchange atomics are not supported yet"))
+            crate::AtomicFunction::Exchange { compare: None } => spirv::Op::AtomicExchange,
+            crate::AtomicFunction::Exchange { compare: Some(_) } => {
+                spirv::Op::AtomicCompareExchange
             }
         };
         let result_type_id = self.get_expression_type_id(&self.fun_info[value].ty);
@@ -1403,15 +1406,35 @@ impl BlockContext<'_> {
         let semantics_id = self.get_index_constant(semantics.bits());
         let value_id = self.cached[value];
 
-        block.body.push(Instruction::image_atomic(
-            op,
-            result_type_id,
-            id,
-            pointer_id,
-            scope_constant_id,
-            semantics_id,
-            value_id,
-        ));
+        let instruction = if let crate::AtomicFunction::Exchange { compare: Some(cmp) } = fun {
+            // `OpAtomicCompareExchange` is a strong compare-exchange. It takes
+            // the semantics for a failed comparison, then the comparator.
+            let mut instruction = Instruction::new(op);
+            instruction.set_type(result_type_id);
+            instruction.set_result(id);
+            instruction.add_operand(pointer_id);
+            instruction.add_operand(scope_constant_id);
+            instruction.add_operand(semantics_id);
+            instruction.add_operand(semantics_id);
+            instruction.add_operand(value_id);
+            instruction.add_operand(self.cached[cmp]);
+            instruction
+        } else {
+            Instruction::image_atomic(
+                op,
+                result_type_id,
+                id,
+                pointer_id,
+                scope_constant_id,
+                semantics_id,
+                value_id,
+            )
+        };
+        block.body.push(instruction);
+        // The atomic instruction's result is the texel's original value.
+        if let Some(result) = result {
+            self.cached[result] = id;
+        }
 
         Ok(())
     }

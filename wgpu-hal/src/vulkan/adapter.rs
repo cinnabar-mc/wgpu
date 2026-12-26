@@ -246,6 +246,15 @@ pub struct PhysicalDeviceFeatures {
 }
 
 impl PhysicalDeviceFeatures {
+    /// Either image-robustness feature satisfies checked image access.
+    fn robust_image_access(&self) -> bool {
+        self.robustness2
+            .is_some_and(|features| features.robust_image_access2 != 0)
+            || self
+                .image_robustness
+                .is_some_and(|features| features.robust_image_access != 0)
+    }
+
     pub fn get_core(&self) -> vk::PhysicalDeviceFeatures {
         self.core
     }
@@ -2543,30 +2552,25 @@ impl super::Instance {
             transient_saves_memory: Some(supports_lazily_allocated),
             ..wgt::AdapterInfo::new(device_type, wgt::Backend::Vulkan)
         };
-        let mut workarounds = super::Workarounds::empty();
-        {
-            // TODO: only enable for particular devices
-            workarounds |= super::Workarounds::SEPARATE_ENTRY_POINTS;
-            workarounds.set(
-                super::Workarounds::EMPTY_RESOLVE_ATTACHMENT_LISTS,
-                phd_capabilities.properties.vendor_id == db::qualcomm::VENDOR,
-            );
-            workarounds.set(
-                super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
-                phd_capabilities.properties.vendor_id == db::nvidia::VENDOR,
-            );
-            workarounds.set(
-                super::Workarounds::POLYFILL_MESH_TASK_WORKGROUP_ZERO_INIT,
-                phd_capabilities.is_driver(vk::DriverId::AMD_PROPRIETARY),
-            );
-            // Matched by driver ID rather than vendor ID: Mesa's PanVK also reports Arm's
-            // vendor ID and is not affected.
-            workarounds.set(
-                super::Workarounds::DISABLE_TIMELINE_SEMAPHORES,
-                phd_capabilities.is_driver(vk::DriverId::ARM_PROPRIETARY)
-                    && arm_driver_leaks_timeline_semaphores(&info.driver_info),
-            );
-        };
+        let mut workarounds = vendor_workarounds(
+            info.vendor,
+            &info.name,
+            phd_capabilities
+                .driver
+                .as_ref()
+                .map(|driver| driver.driver_id),
+        );
+        workarounds.set(
+            super::Workarounds::POLYFILL_MESH_TASK_WORKGROUP_ZERO_INIT,
+            phd_capabilities.is_driver(vk::DriverId::AMD_PROPRIETARY),
+        );
+        // Matched by driver ID rather than vendor ID: Mesa's PanVK also reports Arm's
+        // vendor ID and is not affected.
+        workarounds.set(
+            super::Workarounds::DISABLE_TIMELINE_SEMAPHORES,
+            phd_capabilities.is_driver(vk::DriverId::ARM_PROPRIETARY)
+                && arm_driver_leaks_timeline_semaphores(&info.driver_info),
+        );
 
         if let Some(driver) = phd_capabilities.driver {
             if driver.conformance_version.major == 0 {
@@ -2690,12 +2694,7 @@ impl super::Instance {
                 .and_then(|id| (id.device_luid_valid == vk::TRUE).then_some(id.device_luid)),
             //TODO: make configurable
             robust_buffer_access: phd_features.core.robust_buffer_access != 0,
-            robust_image_access: phd_features
-                .robustness2
-                .is_some_and(|f| f.robust_image_access2 != 0)
-                || phd_features
-                    .image_robustness
-                    .is_some_and(|ext| ext.robust_image_access != 0),
+            robust_image_access: phd_features.robust_image_access(),
             robust_buffer_access2: has_robust_buffer_access2,
             robust_image_access2: phd_features
                 .robustness2
@@ -3107,6 +3106,13 @@ impl super::Adapter {
                 self.phd_capabilities.properties.vendor_id != crate::auxil::db::qualcomm::VENDOR,
             );
             flags.set(
+                spv::WriterFlags::COPY_MATRIX_PARAMETERS,
+                // Adreno device IDs hold the GPU generation in the top byte.
+                self.phd_capabilities
+                    .is_driver(vk::DriverId::QUALCOMM_PROPRIETARY)
+                    && self.phd_capabilities.properties.device_id >> 24 == 5,
+            );
+            flags.set(
                 spv::WriterFlags::FORCE_POINT_SIZE,
                 //Note: we could technically disable this when we are compiling separate entry points,
                 // and we know exactly that the primitive topology is not `PointList`.
@@ -3155,17 +3161,14 @@ impl super::Adapter {
             }
             spv::Options {
                 lang_version: {
-                    // Use maximum supported SPIR-V version according to
-                    // <https://github.com/KhronosGroup/Vulkan-Docs/blob/19b7651/appendices/spirvenv.adoc?plain=1#L21-L40>.
-                    let version = match self.phd_capabilities.device_api_version {
-                        vk::API_VERSION_1_0..vk::API_VERSION_1_1 => (1, 0),
-                        vk::API_VERSION_1_1..vk::API_VERSION_1_2 => (1, 3),
-                        vk::API_VERSION_1_2..vk::API_VERSION_1_3 => (1, 5),
-                        vk::API_VERSION_1_3.. => (1, 6),
-                        _ => unreachable!(),
-                    };
-                    // `VK_KHR_spirv_1_4` raises that ceiling on pre-1.2 devices, which
-                    // both mesh shaders and ray tracing pipelines need it to do.
+                    let requires_1_4 = features.intersects(
+                        wgt::Features::EXPERIMENTAL_MESH_SHADER | RAY_TRACING_PIPELINE_FEATURES,
+                    );
+                    let version = spirv_lang_version(
+                        self.phd_capabilities.device_api_version,
+                        self.workarounds,
+                        requires_1_4,
+                    );
                     if enabled_extensions.contains(&khr::spirv_1_4::NAME) {
                         version.max((1, 4))
                     } else {
@@ -3269,9 +3272,13 @@ impl super::Adapter {
             features,
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),
+            framebuffers: Mutex::new(Default::default()),
+            swapchain_views: Mutex::new(Default::default()),
+            retired_swapchain_views: Mutex::new(Vec::new()),
             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
                 self.private_caps.maximum_samplers,
             )),
+            shader_compilation: Mutex::new(()),
             memory_allocations_counter: Default::default(),
 
             texture_identity_factory: super::ResourceIdentityFactory::new(),
@@ -3757,6 +3764,73 @@ fn supports_bgra8unorm_storage(
     }
 }
 
+/// Driver workarounds selected from the adapter's vendor, device name and driver.
+///
+/// `driver_id` is `None` when the driver does not report `VK_KHR_driver_properties`.
+fn vendor_workarounds(
+    vendor_id: u32,
+    device_name: &str,
+    driver_id: Option<vk::DriverId>,
+) -> super::Workarounds {
+    use crate::auxil::db;
+
+    // Mesa's Turnip and PanVK drivers share a vendor with these but not their compilers.
+    let qualcomm_proprietary =
+        vendor_id == db::qualcomm::VENDOR && driver_id != Some(vk::DriverId::MESA_TURNIP);
+    let arm_proprietary =
+        vendor_id == db::arm::VENDOR && driver_id != Some(vk::DriverId::MESA_PANVK);
+
+    // TODO: only enable for particular devices
+    let mut workarounds = super::Workarounds::SEPARATE_ENTRY_POINTS;
+    workarounds.set(
+        super::Workarounds::EMPTY_RESOLVE_ATTACHMENT_LISTS,
+        vendor_id == db::qualcomm::VENDOR,
+    );
+    workarounds.set(
+        super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
+        vendor_id == db::nvidia::VENDOR,
+    );
+    workarounds.set(
+        super::Workarounds::SERIALIZE_SHADER_COMPILATION,
+        vendor_id == db::arm::VENDOR
+            || (vendor_id == db::imgtec::VENDOR
+                && (device_name.contains("Rogue") || device_name.contains("BXM-8-256")))
+            // Qualcomm's proprietary compiler; Mesa's Turnip driver is unaffected.
+            || qualcomm_proprietary,
+    );
+    workarounds.set(
+        super::Workarounds::AVOID_SPIRV_COPY_LOGICAL,
+        qualcomm_proprietary || arm_proprietary,
+    );
+    workarounds
+}
+
+/// The SPIR-V version naga writes for a device.
+///
+/// This is the highest version the device's Vulkan version accepts, unless `workarounds`
+/// holds [`AVOID_SPIRV_COPY_LOGICAL`](super::Workarounds::AVOID_SPIRV_COPY_LOGICAL). That
+/// caps it at 1.3, or at 1.4 for mesh shaders and ray tracing pipelines.
+fn spirv_lang_version(
+    device_api_version: u32,
+    workarounds: super::Workarounds,
+    requires_1_4: bool,
+) -> (u8, u8) {
+    let supported = match device_api_version {
+        // Use maximum supported SPIR-V version according to
+        // <https://github.com/KhronosGroup/Vulkan-Docs/blob/19b7651/appendices/spirvenv.adoc?plain=1#L21-L40>.
+        vk::API_VERSION_1_0..vk::API_VERSION_1_1 => (1, 0),
+        vk::API_VERSION_1_1..vk::API_VERSION_1_2 => (1, 3),
+        vk::API_VERSION_1_2..vk::API_VERSION_1_3 => (1, 5),
+        vk::API_VERSION_1_3.. => (1, 6),
+        _ => unreachable!(),
+    };
+    if workarounds.contains(super::Workarounds::AVOID_SPIRV_COPY_LOGICAL) {
+        supported.min(if requires_1_4 { (1, 4) } else { (1, 3) })
+    } else {
+        supported
+    }
+}
+
 // For https://github.com/gfx-rs/wgpu/issues/4599
 // Intel iGPUs with outdated drivers can break rendering if `VK_EXT_robustness2` is used.
 // Driver version 31.0.101.2115 works, but there's probably an earlier functional version.
@@ -3940,5 +4014,221 @@ mod tests {
         assert!(leaks("?"));
         assert!(leaks("v1.x50p0"));
         assert!(leaks("v1.r50"));
+    }
+
+    use super::{super::Workarounds, spirv_lang_version, vendor_workarounds};
+    use super::{vk, PhysicalDeviceFeatures};
+    use crate::auxil::db;
+
+    #[test]
+    fn robustness2_without_images_preserves_image_robustness() {
+        let features = PhysicalDeviceFeatures {
+            robustness2: Some(
+                vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+                    .robust_buffer_access2(true)
+                    .robust_image_access2(false),
+            ),
+            image_robustness: Some(
+                vk::PhysicalDeviceImageRobustnessFeaturesEXT::default().robust_image_access(true),
+            ),
+            ..Default::default()
+        };
+        assert!(features.robust_image_access());
+    }
+
+    #[test]
+    fn image_robustness_requires_an_enabled_image_feature() {
+        let mut features = PhysicalDeviceFeatures::default();
+        assert!(!features.robust_image_access());
+        features.robustness2 =
+            Some(vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true));
+        features.image_robustness = Some(vk::PhysicalDeviceImageRobustnessFeaturesEXT::default());
+        assert!(!features.robust_image_access());
+        features.robustness2.as_mut().unwrap().robust_image_access2 = vk::TRUE;
+        assert!(features.robust_image_access());
+        features.image_robustness = None;
+        assert!(features.robust_image_access());
+    }
+
+    #[test]
+    fn powervr_serializes_shader_compilation() {
+        for name in [
+            "PowerVR Rogue GE8320",
+            "PowerVR Rogue GE8322",
+            "PowerVR B-Series BXM-8-256",
+        ] {
+            assert!(
+                vendor_workarounds(db::imgtec::VENDOR, name, None)
+                    .contains(Workarounds::SERIALIZE_SHADER_COMPILATION),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualcomm_proprietary_driver_serializes_shader_compilation() {
+        for driver in [Some(vk::DriverId::QUALCOMM_PROPRIETARY), None] {
+            assert!(
+                vendor_workarounds(db::qualcomm::VENDOR, "Adreno (TM) 730", driver)
+                    .contains(Workarounds::SERIALIZE_SHADER_COMPILATION),
+                "{driver:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn turnip_keeps_parallel_shader_compilation() {
+        assert!(!vendor_workarounds(
+            db::qualcomm::VENDOR,
+            "Turnip Adreno (TM) 730",
+            Some(vk::DriverId::MESA_TURNIP)
+        )
+        .contains(Workarounds::SERIALIZE_SHADER_COMPILATION));
+    }
+
+    /// The adapters whose shaders must not contain `OpCopyLogical`.
+    fn copy_logical_averse_workarounds() -> [Workarounds; 4] {
+        [
+            vendor_workarounds(
+                db::qualcomm::VENDOR,
+                "Adreno (TM) 740",
+                Some(vk::DriverId::QUALCOMM_PROPRIETARY),
+            ),
+            vendor_workarounds(db::qualcomm::VENDOR, "Adreno (TM) 610", None),
+            vendor_workarounds(
+                db::arm::VENDOR,
+                "Mali-G715",
+                Some(vk::DriverId::ARM_PROPRIETARY),
+            ),
+            vendor_workarounds(db::arm::VENDOR, "Mali-G57", None),
+        ]
+    }
+
+    const VULKAN_VERSIONS: [u32; 5] = [
+        vk::API_VERSION_1_0,
+        vk::API_VERSION_1_1,
+        vk::API_VERSION_1_2,
+        vk::API_VERSION_1_3,
+        vk::make_api_version(0, 1, 4, 0),
+    ];
+
+    #[test]
+    fn qualcomm_and_arm_proprietary_drivers_get_spirv_without_copy_logical() {
+        let vulkan_1_1 = spirv_lang_version(vk::API_VERSION_1_1, Workarounds::empty(), false);
+        for workarounds in copy_logical_averse_workarounds() {
+            assert!(workarounds.contains(Workarounds::AVOID_SPIRV_COPY_LOGICAL));
+            for version in VULKAN_VERSIONS {
+                let newest = spirv_lang_version(version, Workarounds::empty(), false);
+                for mesh_shaders in [false, true] {
+                    let capped = spirv_lang_version(version, workarounds, mesh_shaders);
+                    assert!(capped < naga::back::spv::COPY_LOGICAL_MIN_LANG_VERSION);
+                    assert!(capped <= newest);
+                    if mesh_shaders {
+                        // naga writes mesh shaders only for SPIR-V 1.4 and later.
+                        assert_eq!(capped >= (1, 4), newest >= (1, 4));
+                    } else {
+                        // The version devices without Vulkan 1.2 already get.
+                        assert_eq!(capped, newest.min(vulkan_1_1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_drivers_keep_the_newest_spirv() {
+        let unaffected = [
+            vendor_workarounds(
+                db::qualcomm::VENDOR,
+                "Turnip Adreno (TM) 740",
+                Some(vk::DriverId::MESA_TURNIP),
+            ),
+            vendor_workarounds(db::arm::VENDOR, "Mali-G610", Some(vk::DriverId::MESA_PANVK)),
+            vendor_workarounds(db::imgtec::VENDOR, "PowerVR Rogue GE8320", None),
+            vendor_workarounds(db::amd::VENDOR, "", Some(vk::DriverId::MESA_RADV)),
+            vendor_workarounds(db::intel::VENDOR, "", None),
+            vendor_workarounds(db::nvidia::VENDOR, "", None),
+            vendor_workarounds(db::mesa::VENDOR, "llvmpipe", None),
+        ];
+        let newest = [(1, 0), (1, 3), (1, 5), (1, 6), (1, 6)];
+        for workarounds in unaffected {
+            assert!(!workarounds.contains(Workarounds::AVOID_SPIRV_COPY_LOGICAL));
+            for (version, newest) in VULKAN_VERSIONS.into_iter().zip(newest) {
+                for mesh_shaders in [false, true] {
+                    assert_eq!(
+                        spirv_lang_version(version, workarounds, mesh_shaders),
+                        newest
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether a SPIR-V module holds an `OpCopyLogical` instruction.
+    fn copies_logically(words: &[u32]) -> bool {
+        // <https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpCopyLogical>
+        const OP_COPY_LOGICAL: u32 = 400;
+        // Instructions follow the five header words; each starts with its length and opcode.
+        let mut offset = 5;
+        while offset < words.len() {
+            if words[offset] & 0xffff == OP_COPY_LOGICAL {
+                return true;
+            }
+            offset += (words[offset] >> 16) as usize;
+        }
+        false
+    }
+
+    #[test]
+    fn capped_spirv_copies_structs_without_copy_logical() {
+        // A struct loaded from a buffer into a local and stored back, which SPIR-V 1.5 and
+        // later can only write with `OpCopyLogical`.
+        let module = naga::front::wgsl::parse_str(
+            "struct Pair { a: u32, b: u32 }
+            @group(0) @binding(0) var<storage, read_write> pairs: array<Pair>;
+            @compute @workgroup_size(1)
+            fn main() {
+                var local = pairs[0];
+                local.a += 1u;
+                pairs[1] = local;
+            }",
+        )
+        .unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let write = |workarounds, mesh_shaders| {
+            let options = naga::back::spv::Options {
+                lang_version: spirv_lang_version(vk::API_VERSION_1_3, workarounds, mesh_shaders),
+                ..Default::default()
+            };
+            naga::back::spv::write_vec(&module, &info, &options, None).unwrap()
+        };
+        assert!(copies_logically(&write(Workarounds::empty(), false)));
+        for workarounds in copy_logical_averse_workarounds() {
+            for mesh_shaders in [false, true] {
+                assert!(!copies_logically(&write(workarounds, mesh_shaders)));
+            }
+        }
+    }
+
+    #[test]
+    fn unaffected_adapters_keep_parallel_shader_compilation() {
+        assert!(vendor_workarounds(db::arm::VENDOR, "Mali-G57", None)
+            .contains(Workarounds::SERIALIZE_SHADER_COMPILATION));
+        for vendor in [db::amd::VENDOR, db::intel::VENDOR, db::nvidia::VENDOR] {
+            assert!(!vendor_workarounds(vendor, "PowerVR Rogue GE8320", None)
+                .contains(Workarounds::SERIALIZE_SHADER_COMPILATION));
+        }
+        for name in ["PowerVR DXT-48-1536", "PowerVR BXM-4-64", ""] {
+            assert!(
+                !vendor_workarounds(db::imgtec::VENDOR, name, None)
+                    .contains(Workarounds::SERIALIZE_SHADER_COMPILATION),
+                "{name}"
+            );
+        }
     }
 }
