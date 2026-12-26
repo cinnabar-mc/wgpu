@@ -1061,7 +1061,7 @@ mod tests {
             .unwrap()
             .texture;
         assert!(locks_swapchain_first(&surface, context, || unsafe {
-            surface.present(texture, context)
+            surface.present(texture, context, &[])
         }));
         assert!(locks_swapchain_first(&surface, context, || unsafe {
             surface.configure(device, &CONFIG)

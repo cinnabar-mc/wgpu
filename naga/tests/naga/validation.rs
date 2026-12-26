@@ -178,7 +178,7 @@ fn image_atomic_result() {
         source: &str,
         scalar: Scalar,
         comparison: bool,
-    ) -> Result<ModuleInfo, naga::WithSpan<naga::valid::ValidationError>> {
+    ) -> Result<ModuleInfo, Box<naga::WithSpan<naga::valid::ValidationError>>> {
         let mut module = naga::front::wgsl::parse_str(source).unwrap();
         let ty = module.types.insert(
             Type {
@@ -258,7 +258,7 @@ fn image_atomic_exchange() {
         source: &str,
         compare: Option<bool>,
         with_result: bool,
-    ) -> Result<ModuleInfo, naga::WithSpan<naga::valid::ValidationError>> {
+    ) -> Result<ModuleInfo, Box<naga::WithSpan<naga::valid::ValidationError>>> {
         let mut module = naga::front::wgsl::parse_str(source).unwrap();
         let ty = module.types.insert(
             Type {
