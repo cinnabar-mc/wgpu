@@ -121,7 +121,7 @@ fn exposed_raw_command_buffers_are_submitted() {
 }
 
 /// Opens a Metal device for native tests, or skips when no adapter is available.
-fn open_device() -> Option<crate::OpenDevice<Api>> {
+pub(in crate::metal) fn open_device() -> Option<crate::OpenDevice<Api>> {
     let instance = unsafe {
         Instance::init(&crate::InstanceDescriptor {
             name: "metal tests",

@@ -10,7 +10,7 @@ use objc2::{
     define_class, msg_send,
     rc::{autoreleasepool, Retained, Weak},
     runtime::{AnyObject, NSObject, ProtocolObject},
-    sel, AnyThread, DefinedClass, MainThreadMarker,
+    sel, AnyThread, DefinedClass, MainThreadMarker, Message,
 };
 use objc2_core_foundation::{kCFRunLoopDefaultMode, CFRetained, CFRunLoop};
 use objc2_foundation::{
@@ -262,43 +262,55 @@ impl Drop for Observer {
 
 #[derive(Debug)]
 pub(super) struct DisplayLink {
-    pub receiver: Arc<Receiver>,
-    worker: Option<JoinHandle<()>>,
+    receiver: Arc<Receiver>,
+    latency: f32,
+    worker: Option<JoinHandle<()>>, // `None` until attached
     _observer: Observer,
 }
 
 impl DisplayLink {
-    /// Starts native callbacks at the hosting screen's maximum rate, following screen changes.
-    pub fn new(
-        layer: Retained<CAMetalLayer>,
-        window: &NSObject,
-        maximum_frame_latency: u32,
-        main: MainThreadMarker,
-    ) -> Option<Self> {
+    /// Prepares delivery at the hosting screen's maximum rate, following screen changes.
+    /// The layer is untouched until [`Self::attach`].
+    pub fn new(window: &NSObject, maximum_frame_latency: u32, main: MainThreadMarker) -> Self {
         let receiver = Arc::new(Receiver::default());
         if let Some(hz) = screen_rate(window, main) {
             receiver.rate.request(hz);
         }
         let observer = Observer::new(receiver.clone(), window);
-        let shared = receiver.clone();
-        let layer = Layer(layer);
-        let latency = preferred_frame_latency(maximum_frame_latency);
-        let worker = std::thread::Builder::new()
-            .name("Metal display link".into())
-            .spawn(move || {
-                autoreleasepool(|_| {
-                    NSThread::currentThread()
-                        .setQualityOfService(NSQualityOfService::UserInteractive);
-                    // Keep the wrapper intact so the closure transfers its Send owner, not the raw field.
-                    run(layer, shared, latency);
-                });
-            })
-            .ok()?;
-        Some(Self {
+        Self {
             receiver,
-            worker: Some(worker),
+            latency: preferred_frame_latency(maximum_frame_latency),
+            worker: None,
             _observer: observer,
-        })
+        }
+    }
+
+    /// Attaches the native link to `layer` on first use and returns its drawables, or `None` if
+    /// its thread cannot start. Until `self` is dropped, `nextDrawable` on `layer` aborts.
+    pub fn attach(&mut self, layer: &CAMetalLayer) -> Option<Arc<Receiver>> {
+        if self.worker.is_none() {
+            let shared = self.receiver.clone();
+            let layer = Layer(layer.retain());
+            let latency = self.latency;
+            let worker = std::thread::Builder::new()
+                .name("Metal display link".into())
+                .spawn(move || {
+                    autoreleasepool(|_| {
+                        NSThread::currentThread()
+                            .setQualityOfService(NSQualityOfService::UserInteractive);
+                        // Keep the wrapper intact so the closure transfers its Send owner, not the raw field.
+                        run(layer, shared, latency);
+                    });
+                })
+                .ok()?;
+            self.worker = Some(worker);
+        }
+        Some(self.receiver.clone())
+    }
+
+    #[cfg(test)]
+    pub fn is_attached(&self) -> bool {
+        self.worker.is_some()
     }
 }
 
