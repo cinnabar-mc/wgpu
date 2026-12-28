@@ -184,13 +184,9 @@ impl Mailbox {
             pool: Mutex::new(Pool::default()),
             available: Condvar::new(),
         });
-        let link = super::display_link::DisplayLink::new(
-            layer,
-            window,
-            config.maximum_frame_latency,
-            main,
-        )?;
-        let receiver = link.receiver.clone();
+        let mut link =
+            super::display_link::DisplayLink::new(window, config.maximum_frame_latency, main);
+        let receiver = link.attach(&layer)?;
         let queue = PresentQueue(device.newCommandQueue()?);
         let images = shared.clone();
         let worker = std::thread::Builder::new()

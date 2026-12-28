@@ -416,12 +416,11 @@ impl crate::Surface for super::Surface {
         {
             // AppKit display properties are read on main; the worker only owns Metal callbacks.
             if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
-                *self.display_link.lock() = super::display_link::DisplayLink::new(
-                    render_layer.clone(),
+                *self.display_link.lock() = Some(super::display_link::DisplayLink::new(
                     &window,
                     config.maximum_frame_latency,
                     main,
-                );
+                ));
             }
         }
 
@@ -486,14 +485,16 @@ impl crate::Surface for super::Surface {
             ));
         }
 
+        // A link can stay silent until the window first appears, but once attached it makes
+        // `nextDrawable` abort, so attach it only after that. `render_layer` stays locked to keep
+        // another acquisition from attaching it during `nextDrawable`.
         #[cfg(target_os = "macos")]
         let clock = self
             .display_link
             .lock()
-            .as_ref()
-            // The display link can stay silent until the window first appears.
+            .as_mut()
             .filter(|_| self.has_been_visible.load(atomic::Ordering::Relaxed))
-            .map(|clock| clock.receiver.clone());
+            .and_then(|link| link.attach(&render_layer));
         #[cfg(target_os = "macos")]
         let acquired = if let Some(clock) = clock {
             clock.take(_timeout)
@@ -613,5 +614,136 @@ mod color_space_tests {
                 "error resolving symbol in CoreGraphics"
             ))
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod display_link_tests {
+    use super::*;
+    use crate::{metal::command::tests::open_device, Device as _, Queue as _, Surface as _};
+    use core::{sync::atomic, time::Duration};
+    use objc2::{define_class, msg_send, runtime::NSObject, AnyThread, DefinedClass};
+    use objc2_quartz_core::CALayerDelegate;
+
+    define_class!(
+        /// Stands in for the hosting view and its window, so tests never open one.
+        // SAFETY: NSObject has no subclass requirements.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = AnyThread]
+        #[ivars = atomic::AtomicBool]
+        struct Host;
+        unsafe impl NSObjectProtocol for Host {}
+        unsafe impl CALayerDelegate for Host {}
+        impl Host {
+            #[unsafe(method_id(window))]
+            fn window(&self) -> Retained<Self> {
+                self.retain()
+            }
+
+            #[unsafe(method_id(screen))]
+            fn screen(&self) -> Option<Retained<NSObject>> {
+                None
+            }
+
+            #[unsafe(method(occlusionState))]
+            fn occlusion_state(&self) -> usize {
+                usize::from(self.ivars().load(atomic::Ordering::Relaxed)) << 1
+            }
+        }
+    );
+
+    impl Host {
+        /// Hosts `layer` in a window that has not appeared yet.
+        fn hidden(layer: &CAMetalLayer) -> Retained<Self> {
+            let object = Self::alloc().set_ivars(atomic::AtomicBool::new(false));
+            // SAFETY: NSObject initialization accepts the initialized allocation.
+            let host: Retained<Self> = unsafe { msg_send![super(object), init] };
+            layer.setDelegate(Some(ProtocolObject::from_ref(&*host)));
+            host
+        }
+
+        fn set_visible(&self, visible: bool) {
+            self.ivars().store(visible, atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Configures FIFO presentation as `configure` does on the main thread, where tests cannot run.
+    fn configure(surface: &super::super::Surface, device: &super::super::Device, host: &Host) {
+        let config = crate::SurfaceConfiguration {
+            maximum_frame_latency: 2,
+            present_mode: wgt::PresentMode::Fifo,
+            composite_alpha_mode: wgt::CompositeAlphaMode::Opaque,
+            format: wgt::TextureFormat::Bgra8Unorm,
+            color_space: wgt::SurfaceColorSpace::Srgb,
+            extent: wgt::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            usage: wgt::TextureUses::COLOR_TARGET,
+            view_formats: alloc::vec![],
+        };
+        unsafe { surface.configure(device, &config) }.unwrap();
+        // SAFETY: the marker only guards AppKit reads, and `Host` is not an AppKit object.
+        let main = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        *surface.display_link.lock() = Some(super::super::display_link::DisplayLink::new(
+            host,
+            config.maximum_frame_latency,
+            main,
+        ));
+    }
+
+    fn attached(surface: &super::super::Surface) -> bool {
+        let link = surface.display_link.lock();
+        link.as_ref().is_some_and(|link| link.is_attached())
+    }
+
+    /// Metal raises an uncatchable exception if a layer vends a drawable with a link attached.
+    #[test]
+    fn fifo_attaches_the_display_link_once_the_window_has_been_visible() {
+        if !super::super::display_link_delivery_supported() {
+            eprintln!("missing fixture: display link delivery requires macOS 14");
+            return;
+        }
+        let Some(crate::OpenDevice { device, queue }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let timeout = Some(Duration::from_secs(5));
+        let layer = CAMetalLayer::new();
+        let host = Host::hidden(&layer);
+        let surface = super::super::Surface::from_layer(&layer);
+        unsafe {
+            let fence = device.create_fence().unwrap();
+            let acquire = || surface.acquire_texture(timeout, &fence);
+
+            // Nothing scans out this layer, so each presented drawable stays out of its pool.
+            configure(&surface, &device, &host);
+            let first = acquire().unwrap().texture;
+            queue.present(&surface, first, &[]).unwrap();
+            drop(acquire().unwrap());
+            assert!(!attached(&surface));
+
+            host.set_visible(true);
+            drop(acquire().unwrap());
+            drop(acquire().unwrap());
+            assert!(attached(&surface));
+            host.set_visible(false);
+            assert!(matches!(acquire(), Err(crate::SurfaceError::Occluded)));
+
+            // Both cleanup paths must detach the link before returning.
+            surface.unconfigure(&device);
+            layer.setAllowsNextDrawableTimeout(true);
+            assert!(layer.nextDrawable().is_some());
+
+            configure(&surface, &device, &host);
+            host.set_visible(true);
+            drop(acquire().unwrap());
+            assert!(attached(&surface));
+            drop(surface);
+            layer.setAllowsNextDrawableTimeout(true);
+            assert!(layer.nextDrawable().is_some());
+            device.destroy_fence(fence);
+        }
     }
 }

@@ -2106,4 +2106,4 @@ impl Drop for super::CommandBuffer {
 
 #[cfg(test)]
 #[path = "command_tests.rs"]
-mod tests;
+pub(super) mod tests;
