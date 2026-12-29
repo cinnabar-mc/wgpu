@@ -1397,8 +1397,8 @@ impl TextureSource {
                 view_formats: desc.view_formats.to_vec(),
                 texture_binding_view_dimension: desc.texture_binding_view_dimension,
             };
-            // SAFETY: The texture is created on this device and matches `desc`. All tests
-            // fill it before they read it.
+            // SAFETY: The texture is created on this device, matches `desc` and is declared
+            // as not cleared.
             unsafe {
                 let texture = ctx
                     .device
@@ -1410,7 +1410,7 @@ impl TextureSource {
                     texture,
                     desc,
                     TextureUses::UNINITIALIZED,
-                    true,
+                    false,
                 )
             }
         }
@@ -1429,7 +1429,7 @@ impl TextureSource {
 }
 
 fn dont_care<V>() -> LoadOp<V> {
-    // SAFETY: The tests do not read the contents before they are discarded or cleared.
+    // SAFETY: The tests do not read the contents, unless they were discarded or cleared since.
     LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
 }
 
@@ -1673,7 +1673,10 @@ static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
                 .downlevel_flags(DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES),
         )
         .run_async(|ctx| async move {
-            for (depth, stencil, aspect, expected) in [
+            const SIZE: u32 = 64;
+            const BYTES_PER_ROW: u32 = COPY_BYTES_PER_ROW_ALIGNMENT;
+
+            for (depth, stencil, cleared_aspect, expected) in [
                 (
                     LoadOp::Clear(1.0),
                     dont_care(),
@@ -1690,8 +1693,8 @@ static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
                 let texture = ctx.device.create_texture(&TextureDescriptor {
                     label: Some("Depth/stencil target"),
                     size: Extent3d {
-                        width: 64,
-                        height: 64,
+                        width: SIZE,
+                        height: SIZE,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -1702,7 +1705,12 @@ static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 });
-                let readback = ReadbackBuffers::new(&ctx.device, &texture);
+                let readback = ctx.device.create_buffer(&BufferDescriptor {
+                    label: Some("Cleared aspect readback"),
+                    size: u64::from(BYTES_PER_ROW * SIZE),
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
 
                 let mut encoder = ctx.device.create_command_encoder(&Default::default());
                 encoder.begin_render_pass(&RenderPassDescriptor {
@@ -1721,18 +1729,35 @@ static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
                 });
                 ctx.queue.submit([encoder.finish()]);
 
+                // The other aspect is undefined, so it must not be read.
                 let mut encoder = ctx.device.create_command_encoder(&Default::default());
-                readback.copy_from(&ctx.device, &mut encoder, &texture);
+                encoder.copy_texture_to_buffer(
+                    TexelCopyTextureInfo {
+                        aspect: cleared_aspect,
+                        ..texture.as_image_copy()
+                    },
+                    TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(BYTES_PER_ROW),
+                            rows_per_image: None,
+                        },
+                    },
+                    texture.size(),
+                );
                 ctx.queue.submit([encoder.finish()]);
 
-                let contents = readback.retrieve(&ctx, aspect).await;
-                assert!(
-                    contents
-                        .all()
-                        .chunks(expected.len())
-                        .all(|texel| texel == expected),
-                    "expected {aspect:?} to be {expected:?}"
-                );
+                readback.map_async(MapMode::Read, .., |_| ());
+                ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+                let contents = readback.get_mapped_range(..).unwrap();
+                for row in contents.chunks(BYTES_PER_ROW as usize) {
+                    let texels = &row[..SIZE as usize * expected.len()];
+                    assert!(
+                        texels.chunks(expected.len()).all(|texel| texel == expected),
+                        "expected {cleared_aspect:?} to be {expected:?}"
+                    );
+                }
             }
         });
 

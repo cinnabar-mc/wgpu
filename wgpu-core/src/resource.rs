@@ -1803,19 +1803,18 @@ pub struct ClearViews {
 }
 
 impl ClearViews {
-    /// Creates [`ClearViews`] by calling the provided `create_view` closure with `(mip_level,
-    /// array_layer, aspect)` for each clear view of the texture.
-    pub(crate) fn new<E>(
+    /// Creates a view of `raw_texture` for each combination of mip level, array layer and
+    /// aspect. If one of them fails, the views created before it are destroyed.
+    pub(crate) fn new(
+        device: &dyn hal::DynDevice,
+        raw_texture: &dyn hal::DynTexture,
         label: hal::Label<'_>,
         usage: wgt::TextureUses,
         format: wgt::TextureFormat,
         dimension: wgt::TextureViewDimension,
         mip_level_count: u32,
         array_layer_count: u32,
-        mut create_view: impl FnMut(
-            &hal::TextureViewDescriptor,
-        ) -> Result<Box<dyn hal::DynTextureView>, E>,
-    ) -> Result<Self, E> {
+    ) -> Result<Self, hal::DeviceError> {
         const PLANES: [wgt::TextureAspect; 3] = [
             wgt::TextureAspect::Plane0,
             wgt::TextureAspect::Plane1,
@@ -1826,7 +1825,12 @@ impl ClearViews {
             None => &[wgt::TextureAspect::All],
         };
 
-        let mut views = SmallVec::new();
+        let mut clear_views = Self {
+            views: SmallVec::new(),
+            mip_level_count,
+            array_layer_count,
+            aspects,
+        };
         for mip_level in 0..mip_level_count {
             for array_layer in 0..array_layer_count {
                 for &aspect in aspects {
@@ -1844,16 +1848,17 @@ impl ClearViews {
                         },
                         swizzle: wgt::TextureComponentSwizzle::default(),
                     };
-                    views.push(create_view(&desc)?);
+                    match unsafe { device.create_texture_view(raw_texture, &desc) } {
+                        Ok(view) => clear_views.views.push(view),
+                        Err(error) => {
+                            unsafe { clear_views.destroy(device) };
+                            return Err(error);
+                        }
+                    }
                 }
             }
         }
-        Ok(Self {
-            views,
-            mip_level_count,
-            array_layer_count,
-            aspects,
-        })
+        Ok(clear_views)
     }
 
     /// Returns an iterator over the clear view(s) for the given mip level and array layer.

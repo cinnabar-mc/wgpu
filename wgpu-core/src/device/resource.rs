@@ -2211,6 +2211,8 @@ impl Device {
         );
 
         let clear_views = resource::ClearViews::new(
+            self.raw(),
+            raw_texture,
             clear_label,
             usage,
             desc.format,
@@ -2220,11 +2222,8 @@ impl Device {
             },
             desc.mip_level_count,
             desc.array_layer_count(),
-            |desc| {
-                unsafe { self.raw().create_texture_view(raw_texture, desc) }
-                    .map_err(|e| self.handle_hal_error(e))
-            },
-        )?;
+        )
+        .map_err(|e| self.handle_hal_error(e))?;
         Ok(resource::TextureClearMode::RenderPass {
             clear_views,
             is_color,
