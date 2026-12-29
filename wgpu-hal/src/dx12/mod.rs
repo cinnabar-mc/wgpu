@@ -698,6 +698,12 @@ pub struct CommandEncoder {
     pass: PassState,
     temp: Temp,
 
+    /// Whether `list` has the device's descriptor heaps bound.
+    ///
+    /// Anything that binds other heaps on `list`, or hands `list` to code that
+    /// could, must reset this.
+    descriptor_heaps_bound: bool,
+
     /// If set, the end of the next render/compute pass will write a timestamp at
     /// the given pool & location.
     end_of_pass_timer_query: Option<(Direct3D12::ID3D12QueryHeap, u32)>,

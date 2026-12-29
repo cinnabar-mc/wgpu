@@ -912,6 +912,7 @@ impl crate::Device for super::Device {
             free_lists: Vec::new(),
             pass: super::PassState::new(),
             temp: super::Temp::default(),
+            descriptor_heaps_bound: false,
             end_of_pass_timer_query: None,
             counters: Arc::clone(&self.counters),
         })
