@@ -256,10 +256,8 @@ pub struct Instance {
 
 #[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct Surface {
+    reflex: swapchain::reflex::SurfaceReflex,
     swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,
-    reflex_target: RwLock<swapchain::reflex::VulkanReflexSurfaceState>,
-    reflex_sleep_gate: Mutex<()>,
-    requested_reflex_mode: Mutex<wgt::ReflexSleepMode>,
     inner: Box<dyn swapchain::Surface>,
 }
 
@@ -267,7 +265,7 @@ impl Drop for Surface {
     fn drop(&mut self) {
         // Leave the swapchain with the last reference to its Reflex state, which has to be
         // destroyed first.
-        swapchain::reflex::clear_target(self);
+        self.reflex.clear();
     }
 }
 
@@ -709,7 +707,6 @@ struct DeviceShared {
     physical_device: vk::PhysicalDevice,
     enabled_extensions: Vec<&'static CStr>,
     extension_fns: DeviceExtensionFunctions,
-    low_latency2_revision: u32,
     vendor_id: u32,
     pipeline_cache_validation_key: [u8; 16],
     timestamp_period: f32,
@@ -756,7 +753,7 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
-        self.destroy_retired_sleep_semaphores();
+        swapchain::reflex::destroy_retired_semaphores(self);
         for raw in self.framebuffers.get_mut().drain() {
             unsafe { self.raw.destroy_framebuffer(raw, None) };
         }

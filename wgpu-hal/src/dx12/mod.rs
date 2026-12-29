@@ -460,6 +460,8 @@ unsafe impl Sync for DeviceShared {}
 
 pub struct Device {
     raw: Direct3D12::ID3D12Device,
+    /// Unlike `raw`, this tells apart devices of the same adapter.
+    device_id: u64,
     reflex: Option<Arc<reflex::Dx12ReflexDevice>>,
     present_queue: Direct3D12::ID3D12CommandQueue,
     idler: Idler,
@@ -1344,7 +1346,7 @@ impl crate::Surface for Surface {
 
         // This can fail, so it must come before the waitable object, which needs to be closed.
         self.reflex
-            .attach(device.reflex.as_ref())
+            .attach(device)
             .map_err(crate::SurfaceError::Device)?;
 
         let waitable = match device.options.latency_waitable_object {
@@ -1375,17 +1377,17 @@ impl crate::Surface for Surface {
         device: &Device,
         mode: wgt::ReflexSleepMode,
     ) -> Result<(), wgt::ReflexError> {
-        self.reflex.set_sleep_mode(device.reflex.as_ref(), mode)
+        self.reflex.set_sleep_mode(device, mode)
     }
 
     fn reflex_sleep_mode(&self, device: &Device) -> wgt::ReflexSleepMode {
         self.reflex
-            .device(device.reflex.as_ref())
-            .map_or(wgt::ReflexSleepMode::OFF, |device| device.applied_mode())
+            .device(device)
+            .map_or(wgt::ReflexSleepMode::OFF, |reflex| reflex.applied_mode())
     }
 
     fn reflex_sleep(&self, device: &Device) -> Result<(), wgt::ReflexError> {
-        self.reflex.device(device.reflex.as_ref())?.sleep()
+        self.reflex.sleep(device)
     }
 
     fn set_reflex_marker(
@@ -1394,16 +1396,14 @@ impl crate::Surface for Surface {
         frame_id: u64,
         marker: wgt::ReflexMarker,
     ) -> Result<(), wgt::ReflexError> {
-        self.reflex
-            .device(device.reflex.as_ref())?
-            .set_marker(frame_id, marker)
+        self.reflex.device(device)?.set_marker(frame_id, marker)
     }
 
     fn reflex_timings(
         &self,
         device: &Device,
     ) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
-        self.reflex.device(device.reflex.as_ref())?.timings()
+        self.reflex.device(device)?.timings()
     }
 
     unsafe fn unconfigure(&self, device: &Device) {

@@ -1,7 +1,8 @@
 //! Checks Reflex calls against concurrent configurations and device-lost callbacks.
 //!
-//! The noop backend runs with a surface and adapter that wrap its own. The surface follows the
-//! contract of [`hal::Surface::set_reflex_sleep_mode`], and lets a test act at chosen points.
+//! The noop backend runs with a surface, adapter, device and queue that wrap its own. The surface
+//! follows the contract of [`hal::Surface::set_reflex_sleep_mode`]. A [`Script`] lets a test act at
+//! chosen points.
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{any::Any, time::Duration};
@@ -10,7 +11,7 @@ use std::{
     thread,
 };
 
-use hal::{noop::DeviceCall, Instance as _};
+use hal::Instance as _;
 use wgt::{ReflexError, ReflexMarker, ReflexSleepMode};
 
 use crate::{
@@ -29,11 +30,29 @@ fn address(device: &dyn hal::DynDevice) -> usize {
     core::ptr::from_ref(device).cast::<()>() as usize
 }
 
+/// A device call that can be made to fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceCall {
+    Wait,
+    GetFenceValue,
+    MapBuffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Marker(u64, ReflexMarker),
+    Present,
+}
+
 #[derive(Default)]
 struct Script {
     configured_for: Option<usize>,
-    /// Devices on which every call fails.
+    /// Devices on which every Reflex call and `configure` fail.
     lost: Vec<usize>,
+    /// The call that reports the loss of a device.
+    lost_in: Option<(usize, DeviceCall)>,
+    /// The markers and presentations so far.
+    events: Vec<Event>,
     /// Runs in the next `configure`, once the surface is unconfigured.
     on_configure: Option<Hook>,
     /// Runs in the next Reflex call, before it uses the configuration.
@@ -104,7 +123,10 @@ impl hal::DynSurface for TestSurface {
         _timeout: Option<Duration>,
         _fence: &dyn hal::DynFence,
     ) -> Result<hal::DynAcquiredSurfaceTexture, hal::SurfaceError> {
-        Err(hal::SurfaceError::Timeout)
+        Ok(hal::DynAcquiredSurfaceTexture {
+            texture: Box::new(hal::noop::Resource),
+            suboptimal: false,
+        })
     }
     unsafe fn discard_texture(&self, _texture: Box<dyn hal::DynSurfaceTexture>) {}
     fn set_reflex_sleep_mode(
@@ -124,9 +146,11 @@ impl hal::DynSurface for TestSurface {
     fn set_reflex_marker(
         &self,
         device: &dyn hal::DynDevice,
-        _frame_id: u64,
-        _marker: ReflexMarker,
+        frame_id: u64,
+        marker: ReflexMarker,
     ) -> Result<(), ReflexError> {
+        let event = Event::Marker(frame_id, marker);
+        self.script.lock().unwrap().events.push(event);
         self.reflex(device, ())
     }
     fn reflex_timings(
@@ -137,15 +161,216 @@ impl hal::DynSurface for TestSurface {
     }
 }
 
-/// The noop adapter, but with support for surfaces.
-struct TestAdapter(Box<dyn hal::DynAdapter>);
+/// The noop device, but with calls that can fail.
+struct TestDevice {
+    inner: Box<dyn hal::DynDevice>,
+    script: Arc<StdMutex<Script>>,
+}
 
-impl hal::DynResource for TestAdapter {
-    fn as_any(&self) -> &dyn Any {
-        self.0.as_any()
+impl TestDevice {
+    fn check(&self, call: DeviceCall) -> Result<(), hal::DeviceError> {
+        if self.script.lock().unwrap().lost_in == Some((address(self), call)) {
+            return Err(hal::DeviceError::Lost);
+        }
+        Ok(())
     }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self.0.as_any_mut()
+}
+
+/// The noop queue, but it records presentations.
+struct TestQueue {
+    inner: Box<dyn hal::DynQueue>,
+    script: Arc<StdMutex<Script>>,
+}
+
+/// The noop adapter, but with support for surfaces.
+struct TestAdapter {
+    inner: Box<dyn hal::DynAdapter>,
+    script: Arc<StdMutex<Script>>,
+}
+
+macro_rules! impl_wrapped_resource {
+    ($($ty:ty),*) => {$(
+        impl hal::DynResource for $ty {
+            fn as_any(&self) -> &dyn Any {
+                self.inner.as_any()
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self.inner.as_any_mut()
+            }
+        }
+    )*};
+}
+impl_wrapped_resource!(TestDevice, TestQueue, TestAdapter);
+
+/// Implements methods by calling them on `self.inner`.
+macro_rules! forward {
+    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {$(
+        unsafe fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+            unsafe { self.inner.$name($($arg),*) }
+        }
+    )*};
+}
+
+type Hal<T> = Result<Box<T>, hal::DeviceError>;
+type Pipeline<T> = Result<Box<T>, hal::PipelineError>;
+
+impl hal::DynDevice for TestDevice {
+    unsafe fn map_buffer(
+        &self,
+        buffer: &dyn hal::DynBuffer,
+        range: hal::MemoryRange,
+    ) -> Result<hal::BufferMapping, hal::DeviceError> {
+        self.check(DeviceCall::MapBuffer)?;
+        unsafe { self.inner.map_buffer(buffer, range) }
+    }
+    unsafe fn get_fence_value(
+        &self,
+        fence: &dyn hal::DynFence,
+    ) -> Result<hal::FenceValue, hal::DeviceError> {
+        self.check(DeviceCall::GetFenceValue)?;
+        unsafe { self.inner.get_fence_value(fence) }
+    }
+    unsafe fn wait(
+        &self,
+        fence: &dyn hal::DynFence,
+        value: hal::FenceValue,
+        timeout: Option<Duration>,
+    ) -> Result<bool, hal::DeviceError> {
+        self.check(DeviceCall::Wait)?;
+        unsafe { self.inner.wait(fence, value, timeout) }
+    }
+
+    forward! {
+        fn create_buffer(
+            desc: &hal::BufferDescriptor,
+        ) -> Result<(Box<dyn hal::DynBuffer>, wgt::BufferAddress), hal::DeviceError>;
+        fn destroy_buffer(buffer: Box<dyn hal::DynBuffer>);
+        fn add_raw_buffer(buffer: &dyn hal::DynBuffer);
+        fn unmap_buffer(buffer: &dyn hal::DynBuffer);
+        fn flush_mapped_ranges(buffer: &dyn hal::DynBuffer, ranges: &[hal::MemoryRange]);
+        fn invalidate_mapped_ranges(buffer: &dyn hal::DynBuffer, ranges: &[hal::MemoryRange]);
+        fn create_texture(desc: &hal::TextureDescriptor) -> Hal<dyn hal::DynTexture>;
+        fn destroy_texture(texture: Box<dyn hal::DynTexture>);
+        fn add_raw_texture(texture: &dyn hal::DynTexture);
+        fn create_texture_view(
+            texture: &dyn hal::DynTexture,
+            desc: &hal::TextureViewDescriptor,
+        ) -> Hal<dyn hal::DynTextureView>;
+        fn destroy_texture_view(view: Box<dyn hal::DynTextureView>);
+        fn create_sampler(desc: &hal::SamplerDescriptor) -> Hal<dyn hal::DynSampler>;
+        fn destroy_sampler(sampler: Box<dyn hal::DynSampler>);
+        fn create_command_encoder(
+            desc: &hal::CommandEncoderDescriptor<dyn hal::DynQueue>,
+        ) -> Hal<dyn hal::DynCommandEncoder>;
+        fn create_bind_group_layout(
+            desc: &hal::BindGroupLayoutDescriptor,
+        ) -> Hal<dyn hal::DynBindGroupLayout>;
+        fn destroy_bind_group_layout(layout: Box<dyn hal::DynBindGroupLayout>);
+        fn create_pipeline_layout(
+            desc: &hal::PipelineLayoutDescriptor<dyn hal::DynBindGroupLayout>,
+        ) -> Hal<dyn hal::DynPipelineLayout>;
+        fn destroy_pipeline_layout(layout: Box<dyn hal::DynPipelineLayout>);
+        fn create_bind_group(
+            desc: &hal::BindGroupDescriptor<
+                dyn hal::DynBindGroupLayout,
+                dyn hal::DynBuffer,
+                dyn hal::DynSampler,
+                dyn hal::DynTextureView,
+                dyn hal::DynAccelerationStructure,
+            >,
+        ) -> Hal<dyn hal::DynBindGroup>;
+        fn destroy_bind_group(group: Box<dyn hal::DynBindGroup>);
+        fn create_shader_module(
+            desc: &hal::ShaderModuleDescriptor,
+            shader: hal::ShaderInput,
+        ) -> Result<Box<dyn hal::DynShaderModule>, hal::ShaderError>;
+        fn destroy_shader_module(module: Box<dyn hal::DynShaderModule>);
+        fn create_render_pipeline(
+            desc: &hal::RenderPipelineDescriptor<
+                dyn hal::DynPipelineLayout,
+                dyn hal::DynShaderModule,
+                dyn hal::DynPipelineCache,
+            >,
+        ) -> Pipeline<dyn hal::DynRenderPipeline>;
+        fn destroy_render_pipeline(pipeline: Box<dyn hal::DynRenderPipeline>);
+        fn create_compute_pipeline(
+            desc: &hal::ComputePipelineDescriptor<
+                dyn hal::DynPipelineLayout,
+                dyn hal::DynShaderModule,
+                dyn hal::DynPipelineCache,
+            >,
+        ) -> Pipeline<dyn hal::DynComputePipeline>;
+        fn destroy_compute_pipeline(pipeline: Box<dyn hal::DynComputePipeline>);
+        fn create_ray_tracing_pipeline(
+            desc: &hal::RayTracingPipelineDescriptor<
+                dyn hal::DynPipelineLayout,
+                dyn hal::DynShaderModule,
+                dyn hal::DynPipelineCache,
+            >,
+        ) -> Pipeline<dyn hal::DynRayTracingPipeline>;
+        fn destroy_ray_tracing_pipeline(pipeline: Box<dyn hal::DynRayTracingPipeline>);
+        fn get_raytracing_pipeline_group_data(
+            pipeline: &dyn hal::DynRayTracingPipeline,
+            groups: core::ops::Range<u32>,
+        ) -> Result<Vec<u8>, hal::DeviceError>;
+        fn create_pipeline_cache(
+            desc: &hal::PipelineCacheDescriptor<'_>,
+        ) -> Result<Box<dyn hal::DynPipelineCache>, hal::PipelineCacheError>;
+        fn destroy_pipeline_cache(cache: Box<dyn hal::DynPipelineCache>);
+        fn create_query_set(
+            desc: &wgt::QuerySetDescriptor<hal::Label>,
+        ) -> Hal<dyn hal::DynQuerySet>;
+        fn destroy_query_set(set: Box<dyn hal::DynQuerySet>);
+        fn create_fence() -> Hal<dyn hal::DynFence>;
+        fn destroy_fence(fence: Box<dyn hal::DynFence>);
+        fn start_graphics_debugger_capture() -> bool;
+        fn stop_graphics_debugger_capture();
+        fn pipeline_cache_get_data(cache: &dyn hal::DynPipelineCache) -> Option<Vec<u8>>;
+        fn create_acceleration_structure(
+            desc: &hal::AccelerationStructureDescriptor,
+        ) -> Hal<dyn hal::DynAccelerationStructure>;
+        fn get_acceleration_structure_build_sizes(
+            desc: &hal::GetAccelerationStructureBuildSizesDescriptor<dyn hal::DynBuffer>,
+        ) -> hal::AccelerationStructureBuildSizes;
+        fn get_acceleration_structure_device_address(
+            structure: &dyn hal::DynAccelerationStructure,
+        ) -> wgt::BufferAddress;
+        fn destroy_acceleration_structure(structure: Box<dyn hal::DynAccelerationStructure>);
+    }
+
+    fn tlas_instance_to_bytes(&self, instance: hal::TlasInstance, to_extend: &mut Vec<u8>) {
+        self.inner.tlas_instance_to_bytes(instance, to_extend);
+    }
+    fn get_internal_counters(&self) -> wgt::HalCounters {
+        self.inner.get_internal_counters()
+    }
+    fn generate_allocator_report(&self) -> Option<wgt::AllocatorReport> {
+        self.inner.generate_allocator_report()
+    }
+    fn check_if_oom(&self) -> Result<(), hal::DeviceError> {
+        self.inner.check_if_oom()
+    }
+}
+
+impl hal::DynQueue for TestQueue {
+    unsafe fn present(
+        &self,
+        _surface: &dyn hal::DynSurface,
+        _texture: Box<dyn hal::DynSurfaceTexture>,
+        _damage_rects: &[wgt::Rect<u32>],
+    ) -> Result<(), hal::SurfaceError> {
+        self.script.lock().unwrap().events.push(Event::Present);
+        Ok(())
+    }
+
+    forward! {
+        fn submit(
+            command_buffers: &[&dyn hal::DynCommandBuffer],
+            surface_textures: &[&dyn hal::DynSurfaceTexture],
+            signal_fence: (&dyn hal::DynFence, hal::FenceValue),
+        ) -> Result<(), hal::DeviceError>;
+        fn get_timestamp_period() -> f32;
+        fn wait_for_idle() -> Result<(), hal::DeviceError>;
     }
 }
 
@@ -156,13 +381,23 @@ impl hal::DynAdapter for TestAdapter {
         limits: &wgt::Limits,
         memory_hints: &wgt::MemoryHints,
     ) -> Result<hal::DynOpenDevice, hal::DeviceError> {
-        unsafe { self.0.open(features, limits, memory_hints) }
+        let open = unsafe { self.inner.open(features, limits, memory_hints) }?;
+        Ok(hal::DynOpenDevice {
+            device: Box::new(TestDevice {
+                inner: open.device,
+                script: Arc::clone(&self.script),
+            }),
+            queue: Box::new(TestQueue {
+                inner: open.queue,
+                script: Arc::clone(&self.script),
+            }),
+        })
     }
     unsafe fn texture_format_capabilities(
         &self,
         format: wgt::TextureFormat,
     ) -> hal::TextureFormatCapabilities {
-        unsafe { self.0.texture_format_capabilities(format) }
+        unsafe { self.inner.texture_format_capabilities(format) }
     }
     unsafe fn surface_capabilities(
         &self,
@@ -193,13 +428,13 @@ impl hal::DynAdapter for TestAdapter {
         wgt::ReflexCapabilities::default()
     }
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {
-        unsafe { self.0.get_presentation_timestamp() }
+        unsafe { self.inner.get_presentation_timestamp() }
     }
     fn get_ordered_buffer_usages(&self) -> wgt::BufferUses {
-        self.0.get_ordered_buffer_usages()
+        self.inner.get_ordered_buffer_usages()
     }
     fn get_ordered_texture_usages(&self) -> wgt::TextureUses {
-        self.0.get_ordered_texture_usages()
+        self.inner.get_ordered_texture_usages()
     }
 }
 
@@ -217,18 +452,9 @@ fn config() -> wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>> {
     }
 }
 
-struct TestDevice {
+struct OpenDevice {
     device: Arc<Device>,
     queue: Arc<Queue>,
-}
-
-impl TestDevice {
-    /// Makes the device report its loss in `call`.
-    fn lose_in(&self, call: DeviceCall) {
-        let device = self.device.raw().as_any();
-        let device = device.downcast_ref::<hal::noop::Context>().unwrap();
-        device.lose_in(call);
-    }
 }
 
 struct Fixture {
@@ -265,7 +491,10 @@ impl Fixture {
             script: Arc::clone(&script),
         });
         let mut exposed = hal::DynExposedAdapter::from(adapter(&context));
-        exposed.adapter = Box::new(TestAdapter(exposed.adapter));
+        exposed.adapter = Box::new(TestAdapter {
+            inner: exposed.adapter,
+            script: Arc::clone(&script),
+        });
         let instance = Instance::from_hal_instance::<hal::api::Noop>("Reflex test".into(), context);
         Self {
             surface: Arc::new(Surface {
@@ -279,7 +508,7 @@ impl Fixture {
         }
     }
 
-    fn device(&self) -> TestDevice {
+    fn device(&self) -> OpenDevice {
         let desc = crate::device::DeviceDescriptor {
             required_limits: wgt::Limits::downlevel_defaults(),
             ..Default::default()
@@ -294,16 +523,22 @@ impl Fixture {
                 .create_device_and_queue_from_hal(open.unwrap(), &desc)
         }
         .unwrap();
-        TestDevice { device, queue }
+        OpenDevice { device, queue }
     }
 
-    fn configure(&self, device: &TestDevice) {
+    fn configure(&self, device: &OpenDevice) {
         self.surface.configure(&device.device, &config()).unwrap();
     }
 
-    fn lose(&self, device: &TestDevice) {
+    fn lose(&self, device: &OpenDevice) {
         let address = address(device.device.raw());
         self.script.lock().unwrap().lost.push(address);
+    }
+
+    /// Makes `device` report its loss in `call`.
+    fn lose_in(&self, device: &OpenDevice, call: DeviceCall) {
+        let address = address(device.device.raw());
+        self.script.lock().unwrap().lost_in = Some((address, call));
     }
 }
 
@@ -328,8 +563,8 @@ fn finishes<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -
 /// Makes the device-lost callback use the surface in every way, and report that it is done.
 fn use_surface_when_lost(
     fixture: &Fixture,
-    device: &TestDevice,
-    replacement: &TestDevice,
+    device: &OpenDevice,
+    replacement: &OpenDevice,
 ) -> mpsc::Receiver<()> {
     let (sender, receiver) = mpsc::channel();
     let surface = Arc::clone(&fixture.surface);
@@ -414,7 +649,7 @@ fn device_lost_callback_can_use_the_surface_being_released() {
                     mapped_at_creation: false,
                 });
             buffer.map_async(wgt::MapMode::Read, 0, None, None);
-            device.lose_in(call);
+            fixture.lose_in(&device, call);
 
             let (sender, called) = mpsc::channel();
             let surface = Arc::clone(&fixture.surface);
@@ -449,7 +684,7 @@ fn device_lost_callback_can_use_the_surface_being_released() {
 fn submitting_calls_the_device_lost_callback() {
     let fixture = Fixture::new();
     let device = fixture.device();
-    device.lose_in(DeviceCall::GetFenceValue);
+    fixture.lose_in(&device, DeviceCall::GetFenceValue);
     let (sender, called) = mpsc::channel();
     let lost = Arc::clone(&device.device);
     device.device.set_device_lost_closure(Box::new(move |_, _| {
@@ -528,7 +763,7 @@ fn reflex_calls_do_not_wait_for_a_configuration() {
 
 #[test]
 fn device_loss_is_attributed_across_a_reconfiguration() {
-    let reconfigure = |fixture: &Fixture, device: &TestDevice| -> Hook {
+    let reconfigure = |fixture: &Fixture, device: &OpenDevice| -> Hook {
         let (surface, device) = (Arc::clone(&fixture.surface), Arc::clone(&device.device));
         Box::new(move || surface.configure(&device, &config()).unwrap())
     };
@@ -564,4 +799,29 @@ fn device_loss_is_attributed_across_a_reconfiguration() {
     );
     assert!(!first.device.is_valid() && second.device.is_valid());
     assert_eq!(fixture.surface.reflex_sleep(), Ok(()));
+}
+
+#[test]
+fn presenting_marks_frames_with_an_id() {
+    let fixture = Fixture::new();
+    let device = fixture.device();
+    fixture.configure(&device);
+    let marked = [
+        Event::Marker(7, ReflexMarker::PresentStart),
+        Event::Present,
+        Event::Marker(7, ReflexMarker::PresentEnd),
+    ];
+    for (frame_id, expected) in [
+        (Some(7), &marked[..]),
+        (Some(0), &[Event::Present]),
+        (None, &[Event::Present]),
+    ] {
+        fixture.surface.get_current_texture().unwrap();
+        fixture
+            .surface
+            .present_with_damage_and_reflex_frame_id(&[], frame_id)
+            .unwrap();
+        let events = core::mem::take(&mut fixture.script.lock().unwrap().events);
+        assert_eq!(events, expected);
+    }
 }

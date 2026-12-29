@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -44,18 +45,7 @@ impl From<wgt::ReflexSleepMode> for SetSleepModeParamsV1 {
 #[derive(Zeroable)]
 struct GetSleepStatusParamsV1 {
     version: u32,
-    low_latency_mode: u8,
-    fullscreen_vrr: u8,
-    control_panel_vsync: u8,
-    padding: u8,
-    sleep_interval_us: u32,
-    use_game_sleep: u8,
-    fullscreen_iflip: u8,
-    fg_multiplier: u8,
-    dfg_control: u8,
-    dfg_frame_time_target_us: u32,
-    reserved: [u8; 114],
-    padding2: [u8; 2],
+    _reserved: [u8; 132],
 }
 
 #[repr(C)]
@@ -128,11 +118,11 @@ struct LatencyResultParamsV1 {
 }
 
 impl LatencyResultParamsV1 {
-    fn new() -> Self {
-        Self {
-            version: nvapi_version::<Self>(1),
-            ..Self::zeroed()
-        }
+    /// Boxed because it takes 15 KiB.
+    fn new() -> Box<Self> {
+        let mut params = bytemuck::zeroed_box::<Self>();
+        params.version = nvapi_version::<Self>(1);
+        params
     }
 
     fn reports(&self) -> Vec<wgt::ReflexFrameReport> {
@@ -167,7 +157,7 @@ impl LatencyResultParamsV1 {
     }
 }
 
-const fn check_abi() {
+const _: () = {
     assert!(size_of::<SetSleepModeParamsV1>() == 44);
     assert!(nvapi_version::<SetSleepModeParamsV1>(1) == 0x0001_002C);
     assert!(offset_of!(SetSleepModeParamsV1, version) == 0);
@@ -182,18 +172,6 @@ const fn check_abi() {
     assert!(size_of::<GetSleepStatusParamsV1>() == 136);
     assert!(nvapi_version::<GetSleepStatusParamsV1>(1) == 0x0001_0088);
     assert!(offset_of!(GetSleepStatusParamsV1, version) == 0);
-    assert!(offset_of!(GetSleepStatusParamsV1, low_latency_mode) == 4);
-    assert!(offset_of!(GetSleepStatusParamsV1, fullscreen_vrr) == 5);
-    assert!(offset_of!(GetSleepStatusParamsV1, control_panel_vsync) == 6);
-    assert!(offset_of!(GetSleepStatusParamsV1, padding) == 7);
-    assert!(offset_of!(GetSleepStatusParamsV1, sleep_interval_us) == 8);
-    assert!(offset_of!(GetSleepStatusParamsV1, use_game_sleep) == 12);
-    assert!(offset_of!(GetSleepStatusParamsV1, fullscreen_iflip) == 13);
-    assert!(offset_of!(GetSleepStatusParamsV1, fg_multiplier) == 14);
-    assert!(offset_of!(GetSleepStatusParamsV1, dfg_control) == 15);
-    assert!(offset_of!(GetSleepStatusParamsV1, dfg_frame_time_target_us) == 16);
-    assert!(offset_of!(GetSleepStatusParamsV1, reserved) == 20);
-    assert!(offset_of!(GetSleepStatusParamsV1, padding2) == 134);
 
     assert!(size_of::<LatencyMarkerParamsV1>() == 88);
     assert!(nvapi_version::<LatencyMarkerParamsV1>(1) == 0x0001_0058);
@@ -233,9 +211,7 @@ const fn check_abi() {
     assert!(offset_of!(LatencyResultParamsV1, padding) == 4);
     assert!(offset_of!(LatencyResultParamsV1, frame_reports) == 8);
     assert!(offset_of!(LatencyResultParamsV1, reserved) == 15368);
-}
-
-const _: () = check_abi();
+};
 
 type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
 type Initialize = unsafe extern "C" fn() -> i32;
@@ -444,22 +420,6 @@ impl Dx12ReflexDevice {
         }
     }
 
-    pub(super) fn sleep(&self) -> Result<(), wgt::ReflexError> {
-        // Notice while waiting for another sleep that Reflex is off.
-        let _gate = loop {
-            if !self.applied_mode().is_enabled() {
-                return Ok(());
-            }
-            if let Some(gate) = self.sleep_gate.try_lock_for(Duration::from_millis(100)) {
-                break gate;
-            }
-        };
-        if !self.applied_mode().is_enabled() {
-            return Ok(());
-        }
-        check_status(unsafe { (self.api.sleep)(self.raw_device.as_raw()) })
-    }
-
     pub(super) fn set_marker(
         &self,
         frame_id: u64,
@@ -473,15 +433,16 @@ impl Dx12ReflexDevice {
 
     pub(super) fn timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
         let mut params = LatencyResultParamsV1::new();
-        check_status(unsafe { (self.api.get_latency)(self.raw_device.as_raw(), &mut params) })?;
+        check_status(unsafe { (self.api.get_latency)(self.raw_device.as_raw(), &mut *params) })?;
         Ok(params.reports())
     }
 }
 
+/// The device a surface is configured for, with its [`super::Device::device_id`].
 enum ActiveDevice {
     Unconfigured,
-    Unsupported,
-    Supported(Arc<Dx12ReflexDevice>),
+    Unsupported(u64),
+    Supported(u64, Arc<Dx12ReflexDevice>),
 }
 
 /// The Reflex state of a surface.
@@ -504,27 +465,25 @@ impl SurfaceReflex {
         }
     }
 
-    /// Returns the active device if it is `expected`, the one of the caller's [`super::Device`].
+    /// Returns the Reflex device if the surface is configured for `device`.
     pub(super) fn device(
         &self,
-        expected: Option<&Arc<Dx12ReflexDevice>>,
+        device: &super::Device,
     ) -> Result<Arc<Dx12ReflexDevice>, wgt::ReflexError> {
         match &*self.active.lock() {
-            ActiveDevice::Supported(device)
-                if expected.is_some_and(|expected| Arc::ptr_eq(device, expected)) =>
-            {
-                Ok(Arc::clone(device))
+            ActiveDevice::Supported(id, reflex) if *id == device.device_id => {
+                Ok(Arc::clone(reflex))
             }
-            ActiveDevice::Unconfigured | ActiveDevice::Supported(_) => {
-                Err(wgt::ReflexError::SurfaceUnconfigured)
+            ActiveDevice::Unsupported(id) if *id == device.device_id => {
+                Err(wgt::ReflexError::Unsupported)
             }
-            ActiveDevice::Unsupported => Err(wgt::ReflexError::Unsupported),
+            _ => Err(wgt::ReflexError::SurfaceUnconfigured),
         }
     }
 
     pub(super) fn set_sleep_mode(
         &self,
-        device: Option<&Arc<Dx12ReflexDevice>>,
+        device: &super::Device,
         mode: wgt::ReflexSleepMode,
     ) -> Result<(), wgt::ReflexError> {
         let mut requested = self.requested.lock();
@@ -532,18 +491,33 @@ impl SurfaceReflex {
         Ok(())
     }
 
+    pub(super) fn sleep(&self, device: &super::Device) -> Result<(), wgt::ReflexError> {
+        // Notice while waiting for another sleep that Reflex is off or the surface is detached.
+        let is_enabled = || Ok(self.device(device)?.applied_mode().is_enabled());
+        let reflex = self.device(device)?;
+        let _gate = loop {
+            if !is_enabled()? {
+                return Ok(());
+            }
+            if let Some(gate) = reflex.sleep_gate.try_lock_for(Duration::from_millis(100)) {
+                break gate;
+            }
+        };
+        if !is_enabled()? {
+            return Ok(());
+        }
+        check_status(unsafe { (reflex.api.sleep)(reflex.raw_device.as_raw()) })
+    }
+
     /// Activates the device the surface has been configured for, and restores the surface's mode
     /// unless the mode of the device has been set through another surface since.
-    pub(super) fn attach(
-        &self,
-        device: Option<&Arc<Dx12ReflexDevice>>,
-    ) -> Result<(), crate::DeviceError> {
+    pub(super) fn attach(&self, device: &super::Device) -> Result<(), crate::DeviceError> {
         let mut requested = self.requested.lock();
-        let active = match device {
-            Some(device) => {
+        let active = match &device.reflex {
+            Some(reflex) => {
                 // A surface without a mode must not disable another's.
                 if requested.mode.is_enabled() {
-                    match device.restore_sleep_mode(self.surface_id, *requested) {
+                    match reflex.restore_sleep_mode(self.surface_id, *requested) {
                         Ok(true) => {}
                         Ok(false) => *requested = ModeRequest::default(),
                         Err(wgt::ReflexError::DeviceLost) => return Err(crate::DeviceError::Lost),
@@ -553,9 +527,9 @@ impl SurfaceReflex {
                         }
                     }
                 }
-                ActiveDevice::Supported(Arc::clone(device))
+                ActiveDevice::Supported(device.device_id, Arc::clone(reflex))
             }
-            None => ActiveDevice::Unsupported,
+            None => ActiveDevice::Unsupported(device.device_id),
         };
         *self.active.lock() = active;
         Ok(())
@@ -566,8 +540,8 @@ impl SurfaceReflex {
         // Serialize with setters that have already cloned the active device.
         let _requested = self.requested.lock();
         let old = core::mem::replace(&mut *self.active.lock(), ActiveDevice::Unconfigured);
-        if let ActiveDevice::Supported(device) = old {
-            device.detach_surface(self.surface_id);
+        if let ActiveDevice::Supported(_, reflex) = old {
+            reflex.detach_surface(self.surface_id);
         }
     }
 }
@@ -580,16 +554,10 @@ impl Drop for SurfaceReflex {
 
 #[cfg(test)]
 mod tests {
-    use alloc::boxed::Box;
-
     use super::*;
+    use crate::{Adapter as _, Instance as _};
 
     const ON: wgt::ReflexSleepMode = wgt::ReflexSleepMode::new(wgt::ReflexMode::On, 0);
-
-    #[test]
-    fn v1_layouts_and_versions() {
-        check_abi();
-    }
 
     #[test]
     fn marker_parameters() {
@@ -782,53 +750,69 @@ mod tests {
         0
     }
 
-    /// A native device that only supports reference counting, which is all Reflex needs of it.
-    fn fake_native_device() -> Direct3D12::ID3D12Device {
-        use windows::core::{IUnknown_Vtbl, GUID, HRESULT};
-
-        unsafe extern "system" fn query_interface(
-            _this: *mut c_void,
-            _iid: *const GUID,
-            _interface: *mut *mut c_void,
-        ) -> HRESULT {
-            windows::Win32::Foundation::E_NOINTERFACE
+    /// Opens two devices, which share the native device of their adapter. The instance has to
+    /// outlive them.
+    fn devices() -> Option<(super::super::Instance, [super::super::Device; 2])> {
+        let instance = unsafe {
+            super::super::Instance::init(&crate::InstanceDescriptor {
+                name: "Reflex test",
+                flags: wgt::InstanceFlags::empty(),
+                memory_budget_thresholds: wgt::MemoryBudgetThresholds::default(),
+                backend_options: wgt::BackendOptions::default(),
+                telemetry: None,
+                display: None,
+            })
         }
-        unsafe extern "system" fn count(_this: *mut c_void) -> u32 {
-            1
-        }
-        static VTABLE: IUnknown_Vtbl = IUnknown_Vtbl {
-            QueryInterface: query_interface,
-            AddRef: count,
-            Release: count,
+        .ok();
+        let exposed = instance
+            .as_ref()
+            .and_then(|instance| unsafe { instance.enumerate_adapters(None) }.pop());
+        let (Some(instance), Some(exposed)) = (instance, exposed) else {
+            std::eprintln!("missing fixture: DX12 adapter for Reflex");
+            return None;
         };
-        let object: &'static &'static IUnknown_Vtbl = Box::leak(Box::new(&VTABLE));
-        unsafe { Direct3D12::ID3D12Device::from_raw(core::ptr::from_ref(object).cast_mut().cast()) }
+        let open = || {
+            let (features, limits) = (wgt::Features::empty(), &exposed.capabilities.limits);
+            unsafe { exposed.adapter.open(features, limits, &Default::default()) }
+                .expect("test device opens")
+                .device
+        };
+        let devices = [open(), open()];
+        Some((instance, devices))
     }
 
-    fn fake_device() -> Arc<Dx12ReflexDevice> {
+    /// Gives `devices`, which must share a native device, the Reflex state of a fake driver.
+    fn use_fake_driver(
+        devices: &mut [super::super::Device],
+        set_sleep_mode: DeviceCall<SetSleepModeParamsV1>,
+    ) -> Arc<Dx12ReflexDevice> {
         let library = unsafe {
             Library::load_with_flags("kernel32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap()
         };
-        Arc::new(Dx12ReflexDevice {
+        let reflex = Arc::new(Dx12ReflexDevice {
             api: Box::leak(Box::new(NvApiLib {
                 _library: library,
-                set_sleep_mode: fake_set_sleep_mode,
+                set_sleep_mode,
                 get_sleep_status: fake_call,
                 sleep: fake_sleep,
                 set_latency_marker: fake_call,
                 get_latency: fake_call,
             })),
-            raw_device: fake_native_device(),
+            raw_device: devices[0].raw.clone(),
             sleep_gate: Mutex::new(()),
             state: Mutex::default(),
-        })
+        });
+        for device in devices {
+            device.reflex = Some(Arc::clone(&reflex));
+        }
+        reflex
     }
 
     /// Reconfigures a surface like `wgpu-core`, which unconfigures it first.
-    fn resize(surface: &SurfaceReflex, device: &Arc<Dx12ReflexDevice>) {
+    fn resize(surface: &SurfaceReflex, device: &super::super::Device) {
         surface.detach();
         surface.detach();
-        surface.attach(Some(device)).unwrap();
+        surface.attach(device).unwrap();
     }
 
     #[test]
@@ -836,8 +820,11 @@ mod tests {
         const OFF: wgt::ReflexSleepMode = wgt::ReflexSleepMode::OFF;
         const BOOST: wgt::ReflexSleepMode = wgt::ReflexSleepMode::new(wgt::ReflexMode::OnBoost, 0);
         let driver_mode = || *DRIVER_MODE.lock();
-        let device = fake_device();
-        let target = Some(&device);
+        let Some((_instance, mut devices)) = devices() else {
+            return;
+        };
+        let reflex = use_fake_driver(&mut devices, fake_set_sleep_mode);
+        let target = &devices[0];
         let surface = || {
             let surface = SurfaceReflex::new();
             surface.attach(target).unwrap();
@@ -852,9 +839,9 @@ mod tests {
         a.attach(target).unwrap();
         assert_eq!(driver_mode(), ON);
         let b = surface();
-        resize(&b, &device);
+        resize(&b, target);
         assert_eq!(driver_mode(), ON);
-        resize(&a, &device);
+        resize(&a, target);
         assert_eq!(driver_mode(), ON);
 
         // Another surface's newer mode survives, including when it is `OFF`.
@@ -862,11 +849,11 @@ mod tests {
             a.set_sleep_mode(target, ON).unwrap();
             b.set_sleep_mode(target, newer).unwrap();
             for _ in 0..2 {
-                resize(&a, &device);
+                resize(&a, target);
                 assert_eq!(driver_mode(), newer);
-                assert_eq!(device.applied_mode(), newer);
+                assert_eq!(reflex.applied_mode(), newer);
             }
-            resize(&b, &device);
+            resize(&b, target);
             assert_eq!(driver_mode(), newer);
         }
 
@@ -875,7 +862,7 @@ mod tests {
         b.set_sleep_mode(target, BOOST).unwrap();
         drop(b);
         assert_eq!(driver_mode(), OFF);
-        resize(&a, &device);
+        resize(&a, target);
         assert_eq!(driver_mode(), OFF);
 
         // A request made while the other surface is unconfigured is newer, too.
@@ -888,7 +875,7 @@ mod tests {
 
         // The surface can take over again.
         a.set_sleep_mode(target, ON).unwrap();
-        resize(&a, &device);
+        resize(&a, target);
         assert_eq!(driver_mode(), ON);
         drop(b);
         assert_eq!(driver_mode(), ON);
@@ -896,25 +883,63 @@ mod tests {
         assert_eq!(driver_mode(), OFF);
     }
 
+    /// Devices of one adapter share its native device, but a surface belongs to only one of them.
     #[test]
     fn calls_for_another_device_are_rejected() {
-        let (device, other) = (fake_device(), fake_device());
+        const ERROR: wgt::ReflexError = wgt::ReflexError::SurfaceUnconfigured;
+        let Some((_instance, mut devices)) = devices() else {
+            return;
+        };
         let surface = SurfaceReflex::new();
-        let error = |device| surface.device(device).err();
-        assert_eq!(
-            error(Some(&device)),
-            Some(wgt::ReflexError::SurfaceUnconfigured)
-        );
-        surface.attach(Some(&other)).unwrap();
-        for device in [Some(&device), None] {
-            assert_eq!(error(device), Some(wgt::ReflexError::SurfaceUnconfigured));
-            assert_eq!(
-                surface.set_sleep_mode(device, wgt::ReflexSleepMode::OFF),
-                Err(wgt::ReflexError::SurfaceUnconfigured)
-            );
+        let assert_rejected = |device: &super::super::Device| {
+            assert_eq!(surface.device(device).err(), Some(ERROR));
+            assert_eq!(surface.set_sleep_mode(device, ON), Err(ERROR));
+            assert_eq!(surface.sleep(device), Err(ERROR));
+        };
+        // The adapter may support Reflex.
+        for device in &mut devices {
+            device.reflex = None;
         }
-        assert_eq!(error(Some(&other)), None);
-        surface.attach(None).unwrap();
-        assert_eq!(error(None), Some(wgt::ReflexError::Unsupported));
+        assert_rejected(&devices[0]);
+        surface.attach(&devices[0]).unwrap();
+        assert_rejected(&devices[1]);
+        assert_eq!(
+            surface.sleep(&devices[0]),
+            Err(wgt::ReflexError::Unsupported)
+        );
+
+        use_fake_driver(&mut devices, fake_call);
+        surface.attach(&devices[0]).unwrap();
+        assert_rejected(&devices[1]);
+        assert_eq!(surface.sleep(&devices[0]), Ok(()));
+    }
+
+    #[test]
+    fn waiting_for_another_sleep_ends_when_the_surface_is_detached() {
+        let Some((_instance, mut devices)) = devices() else {
+            return;
+        };
+        let reflex = use_fake_driver(&mut devices, fake_call);
+        let (surface, other) = (SurfaceReflex::new(), SurfaceReflex::new());
+        surface.attach(&devices[0]).unwrap();
+        other.attach(&devices[0]).unwrap();
+        // The other surface keeps Reflex on.
+        other.set_sleep_mode(&devices[0], ON).unwrap();
+        let (sender, results) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Dropped before the waiter is joined, so that a failure doesn't hang.
+            let _other_sleep = reflex.sleep_gate.lock();
+            scope.spawn(|| {
+                sender.send(None).unwrap();
+                sender.send(Some(surface.sleep(&devices[0]))).unwrap();
+            });
+            assert_eq!(results.recv(), Ok(None));
+            // The call waits for longer than a slice.
+            assert!(results.recv_timeout(Duration::from_millis(150)).is_err());
+            surface.detach();
+            let result = results.recv_timeout(Duration::from_secs(10));
+            let expected = Err(wgt::ReflexError::SurfaceUnconfigured);
+            assert_eq!(result, Ok(Some(expected)));
+        });
     }
 }

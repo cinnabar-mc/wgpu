@@ -78,11 +78,6 @@ pub struct ReflexCapabilities {
     pub markers: bool,
     /// The driver can return frame timing reports.
     pub timings: bool,
-    /// Queue submissions can be associated with explicit frame IDs.
-    ///
-    /// This is always false for now, because there is no API to tag a submission with a frame ID.
-    /// The driver attributes submissions to frames from the markers around them.
-    pub explicit_submission_ids: bool,
 }
 
 /// Driver-reported NVIDIA Reflex timestamps and durations in microseconds.

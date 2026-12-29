@@ -295,7 +295,7 @@ impl Surface for NativeSurface {
 
         let raw = guard(raw, |raw| unsafe { functor.destroy_swapchain(raw, None) });
         let reflex = enable_reflex
-            .then(|| SwapchainReflexState::new(&device.shared))
+            .then(|| SwapchainReflexState::new(&device.shared, *raw))
             .transpose()?;
         let images = unsafe { functor.get_swapchain_images(*raw) }
             .map_err(crate::vulkan::map_host_device_oom_err)?;

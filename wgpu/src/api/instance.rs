@@ -283,7 +283,7 @@ impl Instance {
         Ok(Surface {
             _handle_source: None,
             inner: surface,
-            config: Mutex::new(None),
+            config: Mutex::default(),
         })
     }
 

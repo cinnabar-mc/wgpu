@@ -1,6 +1,6 @@
 use core::sync::atomic::Ordering;
 
-use wgpu_sync::{atomic::AtomicU64, Arc};
+use wgpu_sync::atomic::AtomicU64;
 
 use crate::*;
 
@@ -10,13 +10,13 @@ use crate::*;
 /// This type is unique to the Rust API of `wgpu`. In the WebGPU specification,
 /// the [`GPUCanvasContext`](https://gpuweb.github.io/gpuweb/#canvas-context) provides
 /// a texture without any additional information.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SurfaceTexture {
     /// Accessible view of the frame.
     pub texture: Texture,
     pub(crate) presented: bool,
     /// Zero if unset.
-    pub(crate) reflex_frame_id: Arc<AtomicU64>,
+    pub(crate) reflex_frame_id: AtomicU64,
     pub(crate) detail: dispatch::DispatchSurfaceOutputDetail,
 }
 #[cfg(send_sync)]
@@ -24,12 +24,24 @@ static_assertions::assert_impl_all!(SurfaceTexture: Send, Sync);
 
 crate::cmp::impl_eq_ord_hash_proxy!(SurfaceTexture => .texture.inner);
 
+impl Clone for SurfaceTexture {
+    fn clone(&self) -> Self {
+        Self {
+            texture: self.texture.clone(),
+            presented: self.presented,
+            reflex_frame_id: AtomicU64::new(self.reflex_frame_id.load(Ordering::Relaxed)),
+            detail: self.detail.clone(),
+        }
+    }
+}
+
 impl SurfaceTexture {
     /// Requests automatic NVIDIA Reflex presentation markers for this frame.
     ///
     /// [`Queue::present`] and [`Queue::present_with_damage`] record the markers on a
     /// best-effort basis. Passing zero clears the ID and disables the markers.
-    /// Clones of the same surface texture share this ID.
+    /// IDs must strictly increase from one presented frame to the next, and match those passed to
+    /// [`Surface::set_reflex_marker`]. A clone of the surface texture starts with the same ID.
     pub fn set_reflex_frame_id(&self, frame_id: u64) {
         self.reflex_frame_id.store(frame_id, Ordering::Relaxed);
     }
