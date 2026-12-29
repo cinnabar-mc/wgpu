@@ -174,8 +174,9 @@ impl Surface<'_> {
 
     /// Returns the current configuration of [`Surface`], if configured.
     ///
-    /// A [`Surface::configure`] call that fails doesn't change this if it was invalid, and leaves
-    /// the surface unconfigured otherwise.
+    /// On native backends and WebGL, a [`Surface::configure`] call that is invalid doesn't change
+    /// this, and one that fails later clears it. On WebGPU and custom backends, this may be the last
+    /// configuration passed to [`Surface::configure`], even if that call failed.
     ///
     /// This is similar to [WebGPU `GPUcCanvasContext::getConfiguration`](https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-getconfiguration).
     ///
@@ -612,7 +613,7 @@ impl From<wgc::instance::CreateSurfaceError> for CreateSurfaceError {
     }
 }
 
-#[cfg(all(test, custom, noop))]
+#[cfg(all(test, send_sync, custom, noop))]
 mod tests {
     use alloc::sync::Arc;
 

@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{ptr, sync::atomic::Ordering, time::Duration};
 
-use wgpu_sync::{atomic::AtomicU64, Mutex};
+use wgpu_sync::atomic::{AtomicU64, AtomicU8};
 
 use crate::TlasInstance;
 
@@ -18,13 +18,14 @@ pub struct Api;
 #[derive(Debug)]
 pub struct Context {
     options: Arc<wgt::NoopBackendOptions>,
-    lost_in: Mutex<Option<DeviceCall>>,
+    /// The [`DeviceCall`] that fails, or 0. A `Mutex` would only be `Sync` with `std`.
+    lost_in: AtomicU8,
 }
 
 /// A device call that can be made to fail with [`Context::lose_in`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceCall {
-    Wait,
+    Wait = 1,
     GetFenceValue,
     MapBuffer,
 }
@@ -32,11 +33,11 @@ pub enum DeviceCall {
 impl Context {
     /// Makes `call` report from now on that this device is lost, to test how that is handled.
     pub fn lose_in(&self, call: DeviceCall) {
-        *self.lost_in.lock() = Some(call);
+        self.lost_in.store(call as u8, Ordering::Release);
     }
 
     fn check(&self, call: DeviceCall) -> DeviceResult<()> {
-        if *self.lost_in.lock() == Some(call) {
+        if self.lost_in.load(Ordering::Acquire) == call as u8 {
             return Err(crate::DeviceError::Lost);
         }
         Ok(())
@@ -124,7 +125,7 @@ impl crate::Instance for Context {
         if options.enable {
             Ok(Context {
                 options,
-                lost_in: Mutex::default(),
+                lost_in: AtomicU8::default(),
             })
         } else {
             Err(crate::InstanceError::new(String::from(
@@ -139,7 +140,7 @@ impl crate::Instance for Context {
     ) -> Result<Context, crate::InstanceError> {
         Ok(Context {
             options: Arc::clone(&self.options),
-            lost_in: Mutex::default(),
+            lost_in: AtomicU8::default(),
         })
     }
     unsafe fn enumerate_adapters(
@@ -176,7 +177,7 @@ impl crate::Instance for Context {
         vec![crate::ExposedAdapter {
             adapter: Context {
                 options: Arc::clone(&self.options),
-                lost_in: Mutex::default(),
+                lost_in: AtomicU8::default(),
             },
             info,
             features,
@@ -260,11 +261,11 @@ impl crate::Adapter for Context {
         Ok(crate::OpenDevice {
             device: Context {
                 options: Arc::clone(&self.options),
-                lost_in: Mutex::default(),
+                lost_in: AtomicU8::default(),
             },
             queue: Context {
                 options: Arc::clone(&self.options),
-                lost_in: Mutex::default(),
+                lost_in: AtomicU8::default(),
             },
         })
     }

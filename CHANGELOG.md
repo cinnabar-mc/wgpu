@@ -79,7 +79,7 @@ Bottom level categories:
 #### General
 
 - Call the device-lost callback without holding surface locks when `Surface::configure` loses the device, so that the callback can use the surface.
-- `Surface::get_configuration` no longer returns a configuration that failed, or that was replaced from the device-lost callback.
+- `Surface::get_configuration` no longer returns a configuration that was replaced from the device-lost callback or, on native backends and WebGL, one that failed.
 
 #### Vulkan
 
