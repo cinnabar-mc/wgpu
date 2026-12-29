@@ -393,28 +393,21 @@ impl LifetimeTracker {
 
     /// Map the buffers in `self.ready_to_map`.
     ///
-    /// Return a list of mapping notifications to send.
+    /// Add the mapping notifications to send to `closures`.
     ///
     /// See the documentation for [`LifetimeTracker`] for details.
-    #[must_use]
     pub(crate) fn handle_mapping(
         &mut self,
         snatch_guard: &SnatchGuard,
-    ) -> Vec<super::BufferMapPendingClosure> {
-        if self.ready_to_map.is_empty() {
-            return Vec::new();
-        }
-        let mut pending_callbacks: Vec<super::BufferMapPendingClosure> =
-            Vec::with_capacity(self.ready_to_map.len());
-
+        closures: &mut super::UserClosures,
+    ) {
         for buffer in self.ready_to_map.drain(..) {
-            match buffer.map(snatch_guard) {
-                Some(cb) => pending_callbacks.push(cb),
-                None => continue,
+            if let Some(callback) = buffer.map(snatch_guard, closures) {
+                closures.mappings.push(callback);
             }
         }
-        pending_callbacks
     }
+
     /// Read back compact sizes from the BLASes in `self.ready_to_compact`.
     ///
     /// Return a list of mapping notifications to send.

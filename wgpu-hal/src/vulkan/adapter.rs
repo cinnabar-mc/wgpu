@@ -1,12 +1,14 @@
 use alloc::{borrow::ToOwned as _, boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{ffi::CStr, marker::PhantomData};
 
-use ash::{ext, google, khr, vk};
+use ash::{ext, google, khr, nv, vk};
 use wgpu_sync::Mutex;
 
 use crate::{vulkan::semaphore_list::SemaphoreList, AllocationSizes};
 
+use super::pnext_chain::find_in_chain;
 use super::semaphore_list::SemaphoreListMode;
+use super::swapchain::reflex;
 
 fn depth_stencil_required_flags() -> vk::FormatFeatureFlags {
     vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
@@ -25,6 +27,50 @@ const RAY_TRACING_PIPELINE_FEATURES: wgt::Features =
     wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
         .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER)
         .union(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT);
+
+/// `VK_KHR_present_id2`, one of the two extensions `VK_NV_low_latency2` can depend on.
+///
+/// `ash` 0.38 has no bindings for this. See also:
+///
+/// - <https://registry.khronos.org/vulkan/specs/latest/man/html/VK_KHR_present_id2.html>
+mod present_id2 {
+    use ash::vk;
+    use core::{
+        ffi::{c_void, CStr},
+        ptr,
+    };
+
+    pub const NAME: &CStr = c"VK_KHR_present_id2";
+
+    /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR`.
+    pub const FEATURES_STRUCTURE_TYPE: vk::StructureType =
+        vk::StructureType::from_raw(1_000_479_002);
+
+    /// <https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDevicePresentId2FeaturesKHR.html>
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct FeaturesKHR {
+        pub s_type: vk::StructureType,
+        pub p_next: *mut c_void,
+        pub present_id2: vk::Bool32,
+    }
+
+    impl Default for FeaturesKHR {
+        fn default() -> Self {
+            Self {
+                s_type: FEATURES_STRUCTURE_TYPE,
+                p_next: ptr::null_mut(),
+                present_id2: vk::FALSE,
+            }
+        }
+    }
+
+    // SAFETY: The layout and `structextends` match `vk.xml`. `p_next` is only a chain pointer.
+    unsafe impl vk::ExtendsDeviceCreateInfo for FeaturesKHR {}
+    unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for FeaturesKHR {}
+    unsafe impl Send for FeaturesKHR {}
+    unsafe impl Sync for FeaturesKHR {}
+}
 
 /// `VK_EXT_ray_tracing_invocation_reorder`, which provides `SPV_EXT_shader_invocation_reorder`.
 ///
@@ -143,6 +189,12 @@ pub struct PhysicalDeviceFeatures {
     /// Features provided by `VK_KHR_timeline_semaphore`, promoted to Vulkan 1.2
     timeline_semaphore: Option<vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR<'static>>,
 
+    /// Features provided by `VK_KHR_present_id`.
+    present_id: Option<vk::PhysicalDevicePresentIdFeaturesKHR<'static>>,
+
+    /// Features provided by `VK_KHR_present_id2`.
+    present_id2: Option<present_id2::FeaturesKHR>,
+
     /// Features provided by `VK_EXT_image_robustness`, promoted to Vulkan 1.3
     image_robustness: Option<vk::PhysicalDeviceImageRobustnessFeaturesEXT<'static>>,
 
@@ -259,7 +311,25 @@ impl PhysicalDeviceFeatures {
         self.core
     }
 
+    /// Like [`Self::add_to_device_create`], but keeps the features of `VK_KHR_present_id` and
+    /// `VK_KHR_present_id2` that are already in the chain, instead of adding them again.
+    ///
+    /// # Safety
+    ///
+    /// `info.p_next` must be null or point to a valid `pNext` chain.
+    unsafe fn add_missing_to_device_create<'a>(
+        &'a mut self,
+        info: vk::DeviceCreateInfo<'a>,
+    ) -> vk::DeviceCreateInfo<'a> {
+        let chained = |s_type| unsafe { find_in_chain(info.p_next, s_type) }.is_some();
+        self.present_id = self.present_id.filter(|f| !chained(f.s_type));
+        self.present_id2 = self.present_id2.filter(|f| !chained(f.s_type));
+        self.add_to_device_create(info)
+    }
+
     /// Add the members of `self` into `info.enabled_features` and its `p_next` chain.
+    ///
+    /// The chain isn't checked for structs of the same types, which Vulkan forbids.
     pub fn add_to_device_create<'a>(
         &'a mut self,
         mut info: vk::DeviceCreateInfo<'a>,
@@ -269,6 +339,12 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.timeline_semaphore {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.present_id {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.present_id2 {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.image_robustness {
@@ -498,6 +574,23 @@ impl PhysicalDeviceFeatures {
             } else {
                 None
             },
+            present_id: enabled_extensions
+                .contains(&khr::present_id::NAME)
+                .then(|| {
+                    vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(
+                        phd_features
+                            .present_id
+                            .is_some_and(|f| f.present_id == vk::TRUE),
+                    )
+                }),
+            present_id2: enabled_extensions.contains(&present_id2::NAME).then(|| {
+                present_id2::FeaturesKHR {
+                    present_id2: phd_features
+                        .present_id2
+                        .map_or(vk::FALSE, |f| f.present_id2),
+                    ..Default::default()
+                }
+            }),
             image_robustness: if device_api_version >= vk::API_VERSION_1_3
                 || enabled_extensions.contains(&ext::image_robustness::NAME)
             {
@@ -1369,6 +1462,13 @@ impl PhysicalDeviceProperties {
         self.supported_extensions
             .iter()
             .any(|ep| ep.extension_name_as_c_str() == Ok(extension))
+    }
+
+    pub(super) fn extension_revision(&self, extension: &CStr) -> u32 {
+        self.supported_extensions
+            .iter()
+            .find(|ep| ep.extension_name_as_c_str() == Ok(extension))
+            .map_or(0, |ep| ep.spec_version)
     }
 
     pub fn is_driver(&self, id: vk::DriverId) -> bool {
@@ -2285,12 +2385,26 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
-            // `VK_KHR_timeline_semaphore` is promoted to 1.2, but has no
-            // changes, so we can keep using the extension unconditionally.
-            if capabilities.supports_extension(khr::timeline_semaphore::NAME) {
+            if capabilities.device_api_version >= vk::API_VERSION_1_2
+                || capabilities.supports_extension(khr::timeline_semaphore::NAME)
+            {
                 let next = features
                     .timeline_semaphore
                     .insert(vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR::default());
+                features2 = features2.push_next(next);
+            }
+
+            if capabilities.supports_extension(khr::present_id::NAME) {
+                let next = features
+                    .present_id
+                    .insert(vk::PhysicalDevicePresentIdFeaturesKHR::default());
+                features2 = features2.push_next(next);
+            }
+
+            if capabilities.supports_extension(present_id2::NAME) {
+                let next = features
+                    .present_id2
+                    .insert(present_id2::FeaturesKHR::default());
                 features2 = features2.push_next(next);
             }
 
@@ -2658,12 +2772,9 @@ impl super::Instance {
             timeline_semaphores: phd_capabilities.properties.vendor_id != db::verisilicon::VENDOR
                 && !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
                 && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
-                && match phd_features.timeline_semaphore {
-                    Some(features) => features.timeline_semaphore == vk::TRUE,
-                    None => phd_features
-                        .timeline_semaphore
-                        .is_some_and(|ext| ext.timeline_semaphore != 0),
-                },
+                && phd_features
+                    .timeline_semaphore
+                    .is_some_and(|f| f.timeline_semaphore == vk::TRUE),
             texture_d24: supports_format(
                 &self.shared.raw,
                 phd,
@@ -2792,6 +2903,38 @@ impl super::Instance {
     }
 }
 
+/// Returns the present ID extension to enable together with `VK_NV_low_latency2`, or `None` if the
+/// device can't use `VK_NV_low_latency2`.
+///
+/// The caller checks for timeline semaphores, the other dependency.
+fn low_latency2_present_id(
+    instance_extensions: &[&CStr],
+    capabilities: &PhysicalDeviceProperties,
+    features: &PhysicalDeviceFeatures,
+) -> Option<&'static CStr> {
+    if capabilities.extension_revision(nv::low_latency2::NAME) < reflex::MIN_REVISION
+        // Both present ID extensions depend on these.
+        || !capabilities.supports_extension(khr::swapchain::NAME)
+        || !instance_extensions.contains(&khr::surface::NAME)
+    {
+        return None;
+    }
+    if features
+        .present_id
+        .is_some_and(|f| f.present_id == vk::TRUE)
+    {
+        Some(khr::present_id::NAME)
+    } else if features
+        .present_id2
+        .is_some_and(|f| f.present_id2 == vk::TRUE)
+        && instance_extensions.contains(&khr::get_surface_capabilities2::NAME)
+    {
+        Some(present_id2::NAME)
+    } else {
+        None
+    }
+}
+
 impl super::Adapter {
     pub fn raw_physical_device(&self) -> vk::PhysicalDevice {
         self.raw
@@ -2809,8 +2952,20 @@ impl super::Adapter {
         &self.instance
     }
 
+    /// See [`low_latency2_present_id`].
+    fn low_latency2_present_id(&self) -> Option<&'static CStr> {
+        if !self.private_caps.timeline_semaphores {
+            return None;
+        }
+        low_latency2_present_id(
+            &self.instance.extensions,
+            &self.phd_capabilities,
+            &self.phd_features,
+        )
+    }
+
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {
-        let (supported_extensions, unsupported_extensions) = self
+        let (mut supported_extensions, unsupported_extensions) = self
             .phd_capabilities
             .get_required_extensions(features)
             .iter()
@@ -2820,6 +2975,10 @@ impl super::Adapter {
 
         if !unsupported_extensions.is_empty() {
             log::debug!("Missing extensions: {unsupported_extensions:?}");
+        }
+
+        if let Some(present_id) = self.low_latency2_present_id() {
+            supported_extensions.extend([nv::low_latency2::NAME, present_id]);
         }
 
         log::debug!("Supported extensions: {supported_extensions:?}");
@@ -2926,6 +3085,21 @@ impl super::Adapter {
             Some(super::ExtensionFn::Promoted)
         } else {
             None
+        };
+        let (low_latency2, low_latency2_revision) = if enabled_extensions
+            .contains(&nv::low_latency2::NAME)
+            && self.low_latency2_present_id().is_some()
+        {
+            (
+                Some(nv::low_latency2::Device::new(
+                    &self.instance.raw,
+                    &raw_device,
+                )),
+                self.phd_capabilities
+                    .extension_revision(nv::low_latency2::NAME),
+            )
+        } else {
+            (None, 0)
         };
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
@@ -3254,10 +3428,12 @@ impl super::Adapter {
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,
             enabled_extensions: enabled_extensions.into(),
+            low_latency2_revision,
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
                 timeline_semaphore: timeline_semaphore_fn,
+                low_latency2,
                 ray_tracing: ray_tracing_fns,
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
                 mesh_shading: mesh_shading_fns,
@@ -3275,6 +3451,7 @@ impl super::Adapter {
             framebuffers: Mutex::new(Default::default()),
             swapchain_views: Mutex::new(Default::default()),
             retired_swapchain_views: Mutex::new(Vec::new()),
+            retired_sleep_semaphores: Mutex::new(Vec::new()),
             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
                 self.private_caps.maximum_samplers,
             )),
@@ -3342,6 +3519,7 @@ impl super::Adapter {
     /// - Same as `open` plus
     /// - The callback may not change anything that the device does not support.
     /// - The callback may not remove features.
+    /// - The callback must leave a valid `pNext` chain in `create_info`.
     pub unsafe fn open_with_callback<'a>(
         &self,
         features: wgt::Features,
@@ -3380,7 +3558,9 @@ impl super::Adapter {
         let pre_info = pre_info
             .queue_create_infos(&family_infos)
             .enabled_extension_names(&str_pointers);
-        let info = enabled_phd_features.add_to_device_create(pre_info);
+        // SAFETY: The chain is empty, or what the callback left, which the caller guarantees to be
+        // valid.
+        let info = unsafe { enabled_phd_features.add_missing_to_device_create(pre_info) };
         let raw_device = {
             profiling::scope!("vkCreateDevice");
             unsafe {
@@ -3564,6 +3744,26 @@ impl crate::Adapter for super::Adapter {
         surface: &super::Surface,
     ) -> Option<crate::SurfaceCapabilities> {
         surface.inner.surface_capabilities(self)
+    }
+
+    unsafe fn surface_reflex_capabilities(
+        &self,
+        surface: &super::Surface,
+    ) -> wgt::ReflexCapabilities {
+        if self.low_latency2_present_id().is_some()
+            && surface
+                .inner
+                .as_any()
+                .is::<super::swapchain::NativeSurface>()
+            && unsafe { self.surface_capabilities(surface) }.is_some()
+        {
+            reflex::capabilities(
+                self.phd_capabilities
+                    .extension_revision(nv::low_latency2::NAME),
+            )
+        } else {
+            wgt::ReflexCapabilities::default()
+        }
     }
 
     unsafe fn surface_display_hdr_info(
@@ -4019,6 +4219,139 @@ mod tests {
     use super::{super::Workarounds, spirv_lang_version, vendor_workarounds};
     use super::{vk, PhysicalDeviceFeatures};
     use crate::auxil::db;
+
+    use super::PhysicalDeviceProperties;
+    use super::{find_in_chain, khr, low_latency2_present_id, nv, present_id2, CStr};
+
+    fn present_id_features(
+        present_id: Option<bool>,
+        present_id2: Option<bool>,
+    ) -> PhysicalDeviceFeatures {
+        PhysicalDeviceFeatures {
+            present_id: present_id.map(|supported| {
+                vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(supported)
+            }),
+            present_id2: present_id2.map(|supported| present_id2::FeaturesKHR {
+                present_id2: vk::Bool32::from(supported),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn low_latency2_dependencies() {
+        const REFLEX: (&CStr, u32) = (nv::low_latency2::NAME, 2);
+        const SWAPCHAIN: (&CStr, u32) = (khr::swapchain::NAME, 70);
+        const SURFACE: &CStr = khr::surface::NAME;
+        const CAPABILITIES2: &CStr = khr::get_surface_capabilities2::NAME;
+        const PRESENT_ID: Option<&CStr> = Some(khr::present_id::NAME);
+        const PRESENT_ID2: Option<&CStr> = Some(present_id2::NAME);
+
+        let select = |instance: &[&CStr], device: &[(&CStr, u32)], present_id, present_id2| {
+            let capabilities = PhysicalDeviceProperties {
+                supported_extensions: device
+                    .iter()
+                    .map(|&(name, version)| {
+                        vk::ExtensionProperties::default()
+                            .extension_name(name)
+                            .unwrap()
+                            .spec_version(version)
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let features = present_id_features(present_id, present_id2);
+            low_latency2_present_id(instance, &capabilities, &features)
+        };
+        let instance = [SURFACE, CAPABILITIES2];
+        let device = [REFLEX, SWAPCHAIN];
+
+        for (present_id, present_id2, expected) in [
+            (None, None, None),
+            (Some(true), None, PRESENT_ID),
+            (Some(true), Some(true), PRESENT_ID),
+            // An extension whose feature is missing doesn't rule out the other one.
+            (Some(false), Some(true), PRESENT_ID2),
+            (None, Some(true), PRESENT_ID2),
+            (Some(false), Some(false), None),
+            (Some(false), None, None),
+            (None, Some(false), None),
+        ] {
+            assert_eq!(
+                select(&instance, &device, present_id, present_id2),
+                expected,
+                "{present_id:?}, {present_id2:?}"
+            );
+        }
+
+        let both = (Some(true), Some(true));
+        let old_revision = [(nv::low_latency2::NAME, 1), SWAPCHAIN];
+        assert_eq!(select(&instance, &old_revision, both.0, both.1), None);
+        assert_eq!(select(&instance, &[SWAPCHAIN], both.0, both.1), None);
+        // Headless.
+        assert_eq!(select(&instance, &[REFLEX], both.0, both.1), None);
+        assert_eq!(select(&[], &device, both.0, both.1), None);
+        assert_eq!(select(&[CAPABILITIES2], &device, both.0, both.1), None);
+        // Only `VK_KHR_present_id2` depends on `VK_KHR_get_surface_capabilities2`.
+        assert_eq!(select(&[SURFACE], &device, both.0, both.1), PRESENT_ID);
+        assert_eq!(select(&[SURFACE], &device, None, both.1), None);
+    }
+
+    #[test]
+    fn device_creation_keeps_present_id_features_from_the_caller() {
+        fn count(mut chain: *const core::ffi::c_void, s_type: vk::StructureType) -> usize {
+            let mut count = 0;
+            while let Some(found) = unsafe { find_in_chain(chain, s_type) } {
+                count += 1;
+                let header = unsafe { found.cast::<vk::BaseInStructure>().as_ref() };
+                chain = header.p_next.cast();
+            }
+            count
+        }
+
+        let types = [
+            vk::StructureType::PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+            present_id2::FEATURES_STRUCTURE_TYPE,
+        ];
+        let mut features = present_id_features(Some(true), Some(true));
+        let info =
+            unsafe { features.add_missing_to_device_create(vk::DeviceCreateInfo::default()) };
+        assert_eq!(types.map(|s_type| count(info.p_next, s_type)), [1, 1]);
+
+        let mut caller = present_id_features(Some(true), Some(true));
+        let info = vk::DeviceCreateInfo::default()
+            .push_next(caller.present_id.as_mut().unwrap())
+            .push_next(caller.present_id2.as_mut().unwrap());
+        let info = unsafe { features.add_missing_to_device_create(info) };
+        assert_eq!(types.map(|s_type| count(info.p_next, s_type)), [1, 1]);
+    }
+
+    /// Safe code can store any pointer in `p_next`.
+    #[test]
+    fn adding_features_does_not_read_the_chain() {
+        let caller = core::ptr::NonNull::<core::ffi::c_void>::dangling().as_ptr();
+        let mut features = present_id_features(Some(true), Some(true));
+        let info = features.add_to_device_create(vk::DeviceCreateInfo {
+            p_next: caller,
+            ..Default::default()
+        });
+
+        let mut types = alloc::vec::Vec::new();
+        let mut next = info.p_next;
+        while next != caller {
+            let header = unsafe { &*next.cast::<vk::BaseInStructure>() };
+            types.push(header.s_type);
+            next = header.p_next.cast();
+        }
+        assert_eq!(
+            types,
+            [
+                present_id2::FEATURES_STRUCTURE_TYPE,
+                vk::StructureType::PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+            ]
+        );
+    }
 
     #[test]
     fn robustness2_without_images_preserves_image_robustness() {

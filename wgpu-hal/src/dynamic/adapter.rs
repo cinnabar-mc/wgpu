@@ -45,6 +45,12 @@ pub trait DynAdapter: DynResource {
         surface: &dyn DynSurface,
     ) -> Option<wgt::DisplayHdrInfo>;
 
+    /// Dynamic version of [Adapter::surface_reflex_capabilities]
+    unsafe fn surface_reflex_capabilities(
+        &self,
+        surface: &dyn DynSurface,
+    ) -> wgt::ReflexCapabilities;
+
     /// Dynamic version of [Adapter::get_presentation_timestamp]
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp;
 
@@ -86,6 +92,14 @@ impl<A: Adapter + DynResource> DynAdapter for A {
     ) -> Option<wgt::DisplayHdrInfo> {
         let surface = surface.expect_downcast_ref();
         unsafe { A::surface_display_hdr_info(self, surface) }
+    }
+
+    unsafe fn surface_reflex_capabilities(
+        &self,
+        surface: &dyn DynSurface,
+    ) -> wgt::ReflexCapabilities {
+        let surface = surface.expect_downcast_ref();
+        unsafe { A::surface_reflex_capabilities(self, surface) }
     }
 
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {

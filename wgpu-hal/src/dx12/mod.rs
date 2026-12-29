@@ -85,6 +85,7 @@ mod device;
 mod disk_cache;
 mod instance;
 mod pipeline_desc;
+mod reflex;
 mod sampler;
 mod shader_compilation;
 mod suballocation;
@@ -249,6 +250,7 @@ impl Instance {
             target: SurfaceTarget::Visual(visual.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            reflex: reflex::SurfaceReflex::new(),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -268,6 +270,7 @@ impl Instance {
             target: SurfaceTarget::SurfaceHandle(surface_handle),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            reflex: reflex::SurfaceReflex::new(),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -286,6 +289,7 @@ impl Instance {
             target: SurfaceTarget::SwapChainPanel(swap_chain_panel.to_owned()),
             supports_allow_tearing: self.supports_allow_tearing,
             swap_chain: RwLock::new(None),
+            reflex: reflex::SurfaceReflex::new(),
             options: self.options.clone(),
             hdr_source: None,
         }
@@ -319,6 +323,7 @@ pub struct Surface {
     target: SurfaceTarget,
     supports_allow_tearing: bool,
     swap_chain: RwLock<Option<SwapChain>>,
+    reflex: reflex::SurfaceReflex,
     options: wgt::Dx12BackendOptions,
     /// HDR-info source for HWND-backed targets; `None` for composition /
     /// SwapChainPanel / surface-handle targets, which have no monitor identity.
@@ -392,6 +397,7 @@ struct Workarounds {
 
 pub struct Adapter {
     raw: DxgiAdapter,
+    is_nvidia: bool,
     device: Direct3D12::ID3D12Device,
     library: Arc<D3D12Lib>,
     dcomp_lib: Arc<DCompLib>,
@@ -454,6 +460,7 @@ unsafe impl Sync for DeviceShared {}
 
 pub struct Device {
     raw: Direct3D12::ID3D12Device,
+    reflex: Option<Arc<reflex::Dx12ReflexDevice>>,
     present_queue: Direct3D12::ID3D12CommandQueue,
     idler: Idler,
     features: wgt::Features,
@@ -1160,6 +1167,7 @@ impl crate::Surface for Surface {
 
         // A newly-created waitable object can be awaited `maximum_frame_latency` times before stall.
         let pending_present_count = config.maximum_frame_latency as usize;
+        self.reflex.detach();
         let swap_chain = match self.swap_chain.write().take() {
             //Note: this path doesn't properly re-initialize all of the things
             Some(sc) => {
@@ -1327,6 +1335,18 @@ impl crate::Surface for Surface {
         unsafe { swap_chain.SetMaximumFrameLatency(config.maximum_frame_latency) }
             .into_device_result("SetMaximumFrameLatency")?;
 
+        let mut resources = Vec::with_capacity(swap_chain_buffer as usize);
+        for i in 0..swap_chain_buffer {
+            let resource = unsafe { swap_chain.GetBuffer(i) }
+                .into_device_result("Failed to get swapchain buffer")?;
+            resources.push(resource);
+        }
+
+        // This can fail, so it must come before the waitable object, which needs to be closed.
+        self.reflex
+            .attach(device.reflex.as_ref())
+            .map_err(crate::SurfaceError::Device)?;
+
         let waitable = match device.options.latency_waitable_object {
             wgt::Dx12UseFrameLatencyWaitableObject::None => None,
             wgt::Dx12UseFrameLatencyWaitableObject::Wait
@@ -1335,15 +1355,7 @@ impl crate::Surface for Surface {
             }
         };
 
-        let mut resources = Vec::with_capacity(swap_chain_buffer as usize);
-        for i in 0..swap_chain_buffer {
-            let resource = unsafe { swap_chain.GetBuffer(i) }
-                .into_device_result("Failed to get swapchain buffer")?;
-            resources.push(resource);
-        }
-
-        let mut swapchain = self.swap_chain.write();
-        *swapchain = Some(SwapChain {
+        *self.swap_chain.write() = Some(SwapChain {
             raw: swap_chain,
             resources,
             waitable,
@@ -1358,7 +1370,44 @@ impl crate::Surface for Surface {
         Ok(())
     }
 
+    fn set_reflex_sleep_mode(
+        &self,
+        device: &Device,
+        mode: wgt::ReflexSleepMode,
+    ) -> Result<(), wgt::ReflexError> {
+        self.reflex.set_sleep_mode(device.reflex.as_ref(), mode)
+    }
+
+    fn reflex_sleep_mode(&self, device: &Device) -> wgt::ReflexSleepMode {
+        self.reflex
+            .device(device.reflex.as_ref())
+            .map_or(wgt::ReflexSleepMode::OFF, |device| device.applied_mode())
+    }
+
+    fn reflex_sleep(&self, device: &Device) -> Result<(), wgt::ReflexError> {
+        self.reflex.device(device.reflex.as_ref())?.sleep()
+    }
+
+    fn set_reflex_marker(
+        &self,
+        device: &Device,
+        frame_id: u64,
+        marker: wgt::ReflexMarker,
+    ) -> Result<(), wgt::ReflexError> {
+        self.reflex
+            .device(device.reflex.as_ref())?
+            .set_marker(frame_id, marker)
+    }
+
+    fn reflex_timings(
+        &self,
+        device: &Device,
+    ) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
+        self.reflex.device(device.reflex.as_ref())?.timings()
+    }
+
     unsafe fn unconfigure(&self, device: &Device) {
+        self.reflex.detach();
         if let Some(sc) = self.swap_chain.write().take() {
             unsafe {
                 // While `unconfigure`s contract ensures that no work on the GPU's main queues

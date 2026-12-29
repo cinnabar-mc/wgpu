@@ -1,4 +1,4 @@
-use core::ffi::c_void;
+use core::{ffi::c_void, ptr::NonNull};
 
 use ash::vk;
 
@@ -34,4 +34,24 @@ impl PnextChain {
         }
         self.0.cast()
     }
+}
+
+/// Returns the first struct of type `s_type` in a `pNext` chain.
+///
+/// # Safety
+///
+/// `chain` must be null or point to a valid `pNext` chain.
+pub(crate) unsafe fn find_in_chain(
+    chain: *const c_void,
+    s_type: vk::StructureType,
+) -> Option<NonNull<c_void>> {
+    let mut next = NonNull::new(chain.cast_mut());
+    while let Some(link) = next {
+        let header = unsafe { link.cast::<vk::BaseInStructure>().as_ref() };
+        if header.s_type == s_type {
+            break;
+        }
+        next = NonNull::new(header.p_next.cast_mut().cast());
+    }
+    next
 }

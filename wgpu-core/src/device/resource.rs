@@ -910,6 +910,22 @@ impl Device {
         DeviceError::from_hal(error)
     }
 
+    /// Like [`Self::handle_hal_error`], but adds the device-lost callback to `closures` instead of
+    /// calling it, for callers that hold locks.
+    #[track_caller]
+    pub(crate) fn defer_hal_error(
+        &self,
+        error: hal::DeviceError,
+        closures: &mut UserClosures,
+    ) -> DeviceError {
+        if hal_error_loses_device(&error, false) {
+            closures
+                .device_lost_invocations
+                .extend(self.mark_lost(&error.to_string()));
+        }
+        DeviceError::from_hal(error)
+    }
+
     #[track_caller]
     pub fn handle_hal_error_with_nonfatal_oom(&self, error: hal::DeviceError) -> DeviceError {
         if hal_error_loses_device(&error, true) {
@@ -1096,7 +1112,7 @@ impl Device {
             match wait_result {
                 Ok(succeeded) => Some(succeeded),
                 Err(e) => {
-                    let hal_error: WaitIdleError = self.handle_hal_error(e).into();
+                    let hal_error = self.defer_hal_error(e, &mut user_closures).into();
                     return (user_closures, Err(hal_error));
                 }
             }
@@ -1110,7 +1126,7 @@ impl Device {
         let current_finished_submission = match fence_value_result {
             Ok(fence_value) => fence_value,
             Err(e) => {
-                let hal_error: WaitIdleError = self.handle_hal_error(e).into();
+                let hal_error = self.defer_hal_error(e, &mut user_closures).into();
                 return (user_closures, Err(hal_error));
             }
         };
@@ -1144,13 +1160,10 @@ impl Device {
         // possible and the wait could have been for submissions that finished long ago.
         let mut queue_empty = false;
         if let Some(queue) = self.get_queue() {
-            let queue_result = queue.maintain(current_finished_submission, &snatch_guard);
-            (
-                user_closures.submissions,
-                user_closures.mappings,
-                user_closures.blas_compact_ready,
-                queue_empty,
-            ) = queue_result;
+            let queue_closures;
+            (queue_closures, queue_empty) =
+                queue.maintain(current_finished_submission, &snatch_guard);
+            user_closures.extend(queue_closures);
             // DEADLOCK PREVENTION: We must drop `snatch_guard` before `queue` goes out of scope.
             //
             // `Queue::drop` acquires the snatch guard. If we still hold it when `queue` is dropped
@@ -1413,6 +1426,7 @@ impl Device {
                 final_size - tail_start,
                 MapMode::Write,
                 snatch_guard,
+                |e| self.handle_hal_error(e),
             )?;
             let raw = buffer
                 .raw(snatch_guard)
@@ -1473,7 +1487,9 @@ impl Device {
                     is_coherent: true,
                 }
             } else {
-                map_buffer(&buffer, 0, map_size, MapMode::Write, &snatch_guard)?
+                map_buffer(&buffer, 0, map_size, MapMode::Write, &snatch_guard, |e| {
+                    self.handle_hal_error(e)
+                })?
             };
             drop(snatch_guard);
             *buffer.map_state.write() = resource::BufferMapState::Active {
@@ -5675,8 +5691,18 @@ impl Device {
         Ok(query_set)
     }
 
+    /// Loses the device and calls its device-lost callback, so no lock may be held that the
+    /// callback may need.
     #[track_caller]
     pub(crate) fn lose(&self, message: &str) {
+        if let Some(invocation) = self.mark_lost(message) {
+            invocation.fire();
+        }
+    }
+
+    /// Loses the device, and returns its device-lost callback for the caller to invoke.
+    #[track_caller]
+    fn mark_lost(&self, message: &str) -> Option<DeviceLostInvocation> {
         // Follow the steps at https://gpuweb.github.io/gpuweb/#lose-the-device.
 
         // Mark the device explicitly as invalid. This is checked in various
@@ -5703,9 +5729,12 @@ impl Device {
         }
 
         // 1) Resolve the GPUDevice device.lost promise.
-        if let Some(device_lost_closure) = self.device_lost_closure.lock().take() {
-            device_lost_closure(DeviceLostReason::Unknown, message.to_string());
-        }
+        let closure = self.device_lost_closure.lock().take();
+        let invocation = closure.map(|closure| DeviceLostInvocation {
+            closure,
+            reason: DeviceLostReason::Unknown,
+            message: message.to_string(),
+        });
 
         // 2) Complete any outstanding mapAsync() steps.
         // 3) Complete any outstanding onSubmittedWorkDone() steps.
@@ -5714,6 +5743,8 @@ impl Device {
         // since that will prevent any new work from being added to the queues.
         // Future calls to poll_devices will continue to check the work queues
         // until they are cleared, and then drop the device.
+
+        invocation
     }
 
     fn release_gpu_resources(&self) {

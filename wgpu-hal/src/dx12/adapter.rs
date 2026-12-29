@@ -16,7 +16,7 @@ use windows::{
     },
 };
 
-use super::D3D12Lib;
+use super::{reflex, D3D12Lib};
 use crate::{
     auxil::{
         self,
@@ -120,9 +120,15 @@ impl super::Adapter {
         limits: &wgt::Limits,
         memory_hints: &wgt::MemoryHints,
     ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
+        let reflex = if self.is_nvidia {
+            reflex::Dx12ReflexDevice::new_for_nvidia(raw_device.clone())
+        } else {
+            None
+        };
         let device = super::Device::new(
             self.raw.clone(),
             raw_device,
+            reflex,
             raw_queue.clone(),
             features,
             limits,
@@ -1145,6 +1151,7 @@ impl super::Adapter {
         Some(crate::ExposedAdapter {
             adapter: super::Adapter {
                 raw: adapter,
+                is_nvidia: desc.VendorId == auxil::db::nvidia::VENDOR,
                 device,
                 library: Arc::clone(library),
                 dcomp_lib: Arc::clone(dcomp_lib),
@@ -1369,6 +1376,23 @@ impl crate::Adapter for super::Adapter {
             &surface.target,
             surface.supports_allow_tearing,
         ))
+    }
+
+    unsafe fn surface_reflex_capabilities(
+        &self,
+        _surface: &super::Surface,
+    ) -> wgt::ReflexCapabilities {
+        if self.is_nvidia && reflex::device_supports_sleep(&self.device) {
+            wgt::ReflexCapabilities {
+                supported: true,
+                boost: true,
+                markers: true,
+                timings: true,
+                explicit_submission_ids: false,
+            }
+        } else {
+            wgt::ReflexCapabilities::default()
+        }
     }
 
     unsafe fn surface_display_hdr_info(

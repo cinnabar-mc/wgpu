@@ -47,6 +47,7 @@ pub mod markers;
 pub mod math;
 mod origin_extent;
 mod ray_tracing;
+mod reflex;
 mod render;
 #[doc(hidden)] // without this we get spurious missing_docs warnings
 mod send_sync;
@@ -72,6 +73,7 @@ pub use instance::*;
 pub use limits::*;
 pub use origin_extent::*;
 pub use ray_tracing::*;
+pub use reflex::*;
 pub use render::*;
 #[doc(hidden)]
 pub use send_sync::*;

@@ -3456,6 +3456,34 @@ impl super::DeviceShared {
             .map_err(super::map_host_device_oom_err)?;
         Ok(())
     }
+
+    pub(super) fn wait_for_timeline_semaphore(
+        &self,
+        semaphore: vk::Semaphore,
+        value: u64,
+        timeout_ns: u64,
+    ) -> Result<bool, vk::Result> {
+        let semaphores = [semaphore];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let result = match self.extension_fns.timeline_semaphore {
+            Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
+                ext.wait_semaphores(&info, timeout_ns)
+            },
+            Some(super::ExtensionFn::Promoted) => unsafe {
+                self.raw.wait_semaphores(&info, timeout_ns)
+            },
+            None => unreachable!(),
+        };
+        match result {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     pub(super) fn wait_for_fence(
         &self,
         fence: &super::Fence,
@@ -3464,27 +3492,9 @@ impl super::DeviceShared {
     ) -> Result<bool, crate::DeviceError> {
         profiling::scope!("Device::wait");
         match *fence {
-            super::Fence::TimelineSemaphore(raw) => {
-                let semaphores = [raw];
-                let values = [wait_value];
-                let vk_info = vk::SemaphoreWaitInfo::default()
-                    .semaphores(&semaphores)
-                    .values(&values);
-                let result = match self.extension_fns.timeline_semaphore {
-                    Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
-                        ext.wait_semaphores(&vk_info, timeout_ns)
-                    },
-                    Some(super::ExtensionFn::Promoted) => unsafe {
-                        self.raw.wait_semaphores(&vk_info, timeout_ns)
-                    },
-                    None => unreachable!(),
-                };
-                match result {
-                    Ok(()) => Ok(true),
-                    Err(vk::Result::TIMEOUT) => Ok(false),
-                    Err(other) => Err(super::map_host_device_oom_and_lost_err(other)),
-                }
-            }
+            super::Fence::TimelineSemaphore(raw) => self
+                .wait_for_timeline_semaphore(raw, wait_value, timeout_ns)
+                .map_err(super::map_host_device_oom_and_lost_err),
             super::Fence::FencePool(ref pool) => {
                 let pool = pool.read();
                 let super::FencePool {

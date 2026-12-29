@@ -282,6 +282,15 @@ pub trait QueueInterface: CommonTraits {
     ) {
         self.present(detail);
     }
+
+    fn present_with_damage_and_reflex_frame_id(
+        &self,
+        detail: &DispatchSurfaceOutputDetail,
+        damage_rects: &[wgt::Rect<u32>],
+        _reflex_frame_id: Option<u64>,
+    ) {
+        self.present_with_damage(detail, damage_rects);
+    }
 }
 
 pub trait ShaderModuleInterface: CommonTraits {
@@ -689,6 +698,34 @@ pub trait SurfaceInterface: CommonTraits {
     fn display_hdr_info(&self, adapter: &DispatchAdapter) -> crate::DisplayHdrInfo {
         let _ = adapter;
         crate::DisplayHdrInfo::default()
+    }
+
+    fn reflex_capabilities(&self, _adapter: &DispatchAdapter) -> wgt::ReflexCapabilities {
+        wgt::ReflexCapabilities::default()
+    }
+
+    fn set_reflex_sleep_mode(&self, _mode: wgt::ReflexSleepMode) -> Result<(), wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
+
+    fn reflex_sleep_mode(&self) -> wgt::ReflexSleepMode {
+        wgt::ReflexSleepMode::OFF
+    }
+
+    fn reflex_sleep(&self) -> Result<(), wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
+
+    fn set_reflex_marker(
+        &self,
+        _frame_id: u64,
+        _marker: wgt::ReflexMarker,
+    ) -> Result<(), wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
+
+    fn reflex_timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
     }
 
     fn configure(&self, device: &DispatchDevice, config: &crate::SurfaceConfiguration);

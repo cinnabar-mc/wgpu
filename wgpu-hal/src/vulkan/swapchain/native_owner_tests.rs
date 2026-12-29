@@ -61,6 +61,7 @@ pub(super) fn swapchain(
 ) -> NativeSwapchain {
     NativeSwapchain {
         raw: vk::SwapchainKHR::null(),
+        reflex: None,
         functor: functor.clone(),
         device: Arc::clone(&device.shared),
         images,

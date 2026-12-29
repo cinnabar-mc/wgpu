@@ -1909,8 +1909,20 @@ impl dispatch::QueueInterface for CoreQueue {
         detail: &dispatch::DispatchSurfaceOutputDetail,
         damage_rects: &[wgt::Rect<u32>],
     ) {
+        self.present_with_damage_and_reflex_frame_id(detail, damage_rects, None);
+    }
+
+    fn present_with_damage_and_reflex_frame_id(
+        &self,
+        detail: &dispatch::DispatchSurfaceOutputDetail,
+        damage_rects: &[wgt::Rect<u32>],
+        reflex_frame_id: Option<u64>,
+    ) {
         let detail = detail.as_core();
-        match detail.wgpu_surface.present_with_damage(damage_rects) {
+        match detail
+            .wgpu_surface
+            .present_with_damage_and_reflex_frame_id(damage_rects, reflex_frame_id)
+        {
             Ok(_status) => (),
             Err(err) => {
                 self.wgpu_queue
@@ -3107,16 +3119,52 @@ impl dispatch::SurfaceInterface for CoreSurface {
         self.wgpu_surface.display_hdr_info(&adapter.wgpu_adapter)
     }
 
+    fn reflex_capabilities(&self, adapter: &dispatch::DispatchAdapter) -> wgt::ReflexCapabilities {
+        let Some(adapter) = adapter.as_core_opt() else {
+            return wgt::ReflexCapabilities::default();
+        };
+        self.wgpu_surface.reflex_capabilities(&adapter.wgpu_adapter)
+    }
+
+    fn set_reflex_sleep_mode(&self, mode: wgt::ReflexSleepMode) -> Result<(), wgt::ReflexError> {
+        self.wgpu_surface.set_reflex_sleep_mode(mode)
+    }
+
+    fn reflex_sleep_mode(&self) -> wgt::ReflexSleepMode {
+        self.wgpu_surface.reflex_sleep_mode()
+    }
+
+    fn reflex_sleep(&self) -> Result<(), wgt::ReflexError> {
+        self.wgpu_surface.reflex_sleep()
+    }
+
+    fn set_reflex_marker(
+        &self,
+        frame_id: u64,
+        marker: wgt::ReflexMarker,
+    ) -> Result<(), wgt::ReflexError> {
+        self.wgpu_surface.set_reflex_marker(frame_id, marker)
+    }
+
+    fn reflex_timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
+        self.wgpu_surface.reflex_timings()
+    }
+
     fn configure(&self, device: &dispatch::DispatchDevice, config: &crate::SurfaceConfiguration) {
         let device = device.as_core();
 
         let result = self.wgpu_surface.configure(&device.wgpu_device, config);
-        if let Some(e) = result.err() {
+        {
+            // The device-lost callback may have configured the surface for another device.
+            let mut configured_device = self.configured_device.lock();
+            if let Some(device) = self.wgpu_surface.configured_device() {
+                *configured_device = Some(device);
+            }
+        }
+        if let Err(e) = result {
             device
                 .wgpu_device
                 .handle_error_nolabel(e, "Surface::configure");
-        } else {
-            *self.configured_device.lock() = Some(device.wgpu_device.clone());
         }
     }
 

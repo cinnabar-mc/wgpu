@@ -239,6 +239,8 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
+                reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend,
             });
 
@@ -306,6 +308,8 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
+                reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend,
             });
 
@@ -344,6 +348,8 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
+            reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: core::iter::once((Backend::Metal, raw_surface)).collect(),
         });
 
@@ -361,6 +367,8 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
+            reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: core::iter::once((Backend::Dx12, surface)).collect(),
         });
 
@@ -767,6 +775,17 @@ impl InstanceBuilder {
 
 pub struct Surface {
     pub(crate) presentation: Mutex<Option<Presentation>>,
+    /// The configuration in `presentation`, or the last one while it is being replaced.
+    ///
+    /// It only changes with `presentation` locked, but can be read without waiting for that lock.
+    pub(crate) configuration: Mutex<Option<wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>>>>,
+    /// The device Reflex calls run on: the one this surface is configured for, or `None` while
+    /// it is unconfigured or being reconfigured.
+    ///
+    /// This is separate from `presentation` because `configure` holds that lock while it waits
+    /// for the GPU and creates a swapchain, which can need the window's thread. This lock is only
+    /// held to read or replace the value, so Reflex calls never wait for a configuration.
+    pub(crate) reflex_device: Mutex<Option<Arc<Device>>>,
     pub surface_per_backend: HashMap<Backend, Box<dyn hal::DynSurface>>,
 }
 
@@ -859,10 +878,27 @@ impl Surface {
         unsafe { adapter.adapter.surface_display_hdr_info(suf) }.unwrap_or_default()
     }
 
+    pub fn reflex_capabilities(&self, adapter: &Adapter) -> wgt::ReflexCapabilities {
+        let Some(surface) = self.raw(adapter.raw.backend()) else {
+            return wgt::ReflexCapabilities::default();
+        };
+        unsafe { adapter.raw.adapter.surface_reflex_capabilities(surface) }
+    }
+
     pub fn raw(&self, backend: Backend) -> Option<&dyn hal::DynSurface> {
         self.surface_per_backend
             .get(&backend)
             .map(|surface| surface.as_ref())
+    }
+
+    /// Returns the configuration in use, without waiting for a [`Self::configure`] in progress.
+    pub fn configuration(&self) -> Option<wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>>> {
+        self.configuration.lock().clone()
+    }
+
+    /// Returns the device this surface is configured for, or `None` during [`Self::configure`].
+    pub fn configured_device(&self) -> Option<Arc<Device>> {
+        self.reflex_device.lock().clone()
     }
 
     /// Takes the current configuration, destroys its acquired texture and waits
@@ -874,6 +910,7 @@ impl Surface {
         &self,
         presentation: &mut MutexGuard<'a, Option<Presentation>>,
     ) -> (Option<Arc<Device>>, UserClosures) {
+        *self.reflex_device.lock() = None;
         let mut result = UserClosures::default();
         let mut device = None;
         if let Some(mut present) = presentation.take() {
@@ -935,6 +972,7 @@ impl Surface {
         if let Some(device) = device {
             unsafe { self.unconfigure_raw(&device) };
         }
+        *self.configuration.lock() = None;
         user_callbacks
     }
 
@@ -1050,6 +1088,7 @@ impl Surface {
                 }
                 unsafe { surface_raw.configure(device.raw(), &hal_config) }
             };
+            *self.configuration.lock() = result.is_ok().then(|| config.clone());
             match result {
                 Ok(()) => {
                     *presentation = Some(Presentation {
@@ -1057,21 +1096,25 @@ impl Surface {
                         config: config.clone(),
                         acquired_texture: None,
                     });
+                    *self.reflex_device.lock() = Some(Arc::clone(device));
                     Ok(())
                 }
-                Err(error) => Err(match error {
-                    hal::SurfaceError::Outdated
-                    | hal::SurfaceError::Lost
-                    | hal::SurfaceError::Occluded
-                    | hal::SurfaceError::Timeout => E::InvalidSurface,
-                    hal::SurfaceError::Device(error) => E::Device(device.handle_hal_error(error)),
-                    hal::SurfaceError::Other(message) => {
-                        log::error!("surface configuration failed: {message}");
-                        E::InvalidSurface
-                    }
-                }),
+                Err(error) => Err(error),
             }
         };
+        // Losing the device runs the user's device-lost callback, which may use this surface, so
+        // the error is handled only now that `presentation` is unlocked.
+        let result = result.map_err(|error| match error {
+            hal::SurfaceError::Outdated
+            | hal::SurfaceError::Lost
+            | hal::SurfaceError::Occluded
+            | hal::SurfaceError::Timeout => E::InvalidSurface,
+            hal::SurfaceError::Device(error) => E::Device(device.handle_hal_error(error)),
+            hal::SurfaceError::Other(message) => {
+                log::error!("surface configuration failed: {message}");
+                E::InvalidSurface
+            }
+        });
         user_callbacks.fire();
 
         result
@@ -1585,6 +1628,37 @@ fn normalize_max_resource_per_shader_stage_limits(limits: &mut wgt::Limits) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflex_validation_before_configuration() {
+        let surface = Surface {
+            presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
+            reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
+            surface_per_backend: HashMap::default(),
+        };
+        assert_eq!(surface.reflex_sleep_mode(), wgt::ReflexSleepMode::OFF);
+        assert_eq!(
+            surface.set_reflex_sleep_mode(wgt::ReflexSleepMode::OFF),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.reflex_sleep(),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.reflex_timings(),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.set_reflex_marker(1, wgt::ReflexMarker::InputSample),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.set_reflex_marker(0, wgt::ReflexMarker::InputSample),
+            Err(wgt::ReflexError::InvalidFrameId)
+        );
+    }
 
     #[test]
     fn non_power_of_two_uniform_alignment_always_rejected() {

@@ -28,7 +28,7 @@ use crate::{
     binding_model::{BindGroup, BindingError},
     device::{
         queue, resource::DeferredDestroy, BufferMapPendingClosure, Device, DeviceError,
-        DeviceMismatch, MissingDownlevelFlags, MissingFeatures,
+        DeviceMismatch, MissingDownlevelFlags, MissingFeatures, UserClosures,
     },
     hal_label,
     init_tracker::{BufferInitTracker, TextureInitTracker},
@@ -1006,10 +1006,10 @@ impl Buffer {
         } else {
             // We don't have a queue, so go ahead and map the buffer.
             // We can safely unwrap below since we just set the `map_state` to `BufferMapState::Waiting`.
-            let (mut callback, status) = self.map(&device.snatchable_lock.read()).unwrap();
-            if let Some(callback) = callback.take() {
-                callback(status);
-            }
+            let mut closures = UserClosures::default();
+            let callback = self.map(&device.snatchable_lock.read(), &mut closures);
+            closures.mappings.push(callback.unwrap());
+            closures.fire();
             Ok(0)
         }
     }
@@ -1113,17 +1113,17 @@ impl Buffer {
         }
     }
     /// This function returns [`None`] only if [`Self::map_state`] is not [`BufferMapState::Waiting`].
-    /// Other errors are returned within `BufferMapPendingClosure`.
+    /// Other errors are returned within `BufferMapPendingClosure`. If mapping loses the device,
+    /// its device-lost callback is added to `closures`.
     #[must_use]
-    pub(crate) fn map(&self, snatch_guard: &SnatchGuard) -> Option<BufferMapPendingClosure> {
+    pub(crate) fn map(
+        &self,
+        snatch_guard: &SnatchGuard,
+        closures: &mut UserClosures,
+    ) -> Option<BufferMapPendingClosure> {
         // Hold the lock on `map_state` until we have updated it with the
         // outcome of the mapping, to prevent concurrent activity from
         // observing an intermediate state.
-        //
-        // Unfortunately this does mean that we hold the guard across
-        // `crate::device::map_buffer` and the associated call to
-        // `handle_hal_error`, which may invoke a device loss callback.
-        // See <https://github.com/gfx-rs/wgpu/issues/10031>.
         let mut map_state = self.map_state.write();
         let pending_mapping = match mem::replace(&mut *map_state, BufferMapState::Idle) {
             BufferMapState::Waiting(pending_mapping) => pending_mapping,
@@ -1148,6 +1148,7 @@ impl Buffer {
                 size,
                 host,
                 snatch_guard,
+                |e| self.device.defer_hal_error(e, closures),
             ) {
                 Ok(mapping) => {
                     *map_state = BufferMapState::Active {

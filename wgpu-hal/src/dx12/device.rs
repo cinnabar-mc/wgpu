@@ -41,6 +41,7 @@ impl super::Device {
     pub(super) fn new(
         adapter: auxil::dxgi::factory::DxgiAdapter,
         raw: Direct3D12::ID3D12Device,
+        reflex: Option<Arc<super::reflex::Dx12ReflexDevice>>,
         present_queue: Direct3D12::ID3D12CommandQueue,
         features: wgt::Features,
         limits: &wgt::Limits,
@@ -204,6 +205,7 @@ impl super::Device {
 
         Ok(super::Device {
             raw: raw.clone(),
+            reflex,
             present_queue,
             idler: super::Idler { fence: idle_fence },
             features,

@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Added/New Features
+
+#### General
+
+- Add surface APIs for querying NVIDIA Reflex support, pacing frames, recording latency markers and reading frame timings.
+
 ### Changes
 
 #### General
@@ -67,6 +73,17 @@ Bottom level categories:
 #### GLES / OpenGL
 
 - Support native texture views and distinct samplers, wait for busy WGL contexts and probe Adreno without requesting robust access.
+
+### Bug Fixes
+
+#### General
+
+- Call the device-lost callback without holding surface locks when `Surface::configure` loses the device, so that the callback can use the surface.
+- `Surface::get_configuration` no longer returns a configuration that was replaced from the device-lost callback or, on native backends and WebGL, one that failed.
+
+#### Vulkan
+
+- Report surfaces as unsupported by the adapters of another `Instance`, instead of querying them through the wrong Vulkan instance.
 
 ## v31.0.1 (2026-12-04)
 

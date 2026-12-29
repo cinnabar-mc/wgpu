@@ -31,7 +31,8 @@ pub struct Surface<'window> {
     /// [cs]: crate::dispatch::InstanceInterface::create_surface
     pub(crate) inner: dispatch::DispatchSurface,
 
-    // Stores the latest `SurfaceConfiguration` that was set using `Surface::configure`.
+    // Stores the latest `SurfaceConfiguration` that was passed to `Surface::configure`.
+    // `wgpu-core` keeps track of the one in use itself.
     // It is required to set the attributes of the `SurfaceTexture` in the
     // `Surface::get_current_texture` method.
     // Because the `Surface::configure` method operates on an immutable reference this type has to
@@ -70,6 +71,55 @@ impl Surface<'_> {
     /// returns real data. No other backend has this requirement.
     pub fn display_hdr_info(&self, adapter: &Adapter) -> DisplayHdrInfo {
         self.inner.display_hdr_info(&adapter.inner)
+    }
+
+    /// Returns NVIDIA Reflex support for this surface and adapter, even before configuration.
+    /// All fields are false if the backend or adapter does not support Reflex.
+    pub fn reflex_capabilities(&self, adapter: &Adapter) -> ReflexCapabilities {
+        self.inner.reflex_capabilities(&adapter.inner)
+    }
+
+    /// Sets NVIDIA Reflex scheduling and frame pacing on a configured surface.
+    /// Pass [`ReflexSleepMode::OFF`] to disable both.
+    ///
+    /// The surface keeps its mode when it is configured again.
+    ///
+    /// On DX12, surfaces on the same native device share this setting. The last
+    /// surface to enable it disables it when unconfigured or dropped. Configuring a
+    /// surface again doesn't restore its mode if the setting was changed through
+    /// another surface since.
+    ///
+    /// This and the other Reflex methods don't wait for a [`configure`](Self::configure)
+    /// call in progress on another thread. Until it finishes, they return
+    /// [`ReflexError::SurfaceUnconfigured`].
+    pub fn set_reflex_sleep_mode(&self, mode: ReflexSleepMode) -> Result<(), ReflexError> {
+        self.inner.set_reflex_sleep_mode(mode)
+    }
+
+    /// Returns the current mode, or [`ReflexSleepMode::OFF`] if unavailable.
+    pub fn reflex_sleep_mode(&self) -> ReflexSleepMode {
+        self.inner.reflex_sleep_mode()
+    }
+
+    /// Blocks until NVIDIA Reflex allows the next frame to begin.
+    /// Call once per frame before sampling input and running simulation.
+    pub fn reflex_sleep(&self) -> Result<(), ReflexError> {
+        self.inner.reflex_sleep()
+    }
+
+    /// Records a Reflex marker for a nonzero frame ID.
+    /// Use [`SurfaceTexture::set_reflex_frame_id`] to record presentation markers automatically.
+    pub fn set_reflex_marker(
+        &self,
+        frame_id: u64,
+        marker: ReflexMarker,
+    ) -> Result<(), ReflexError> {
+        self.inner.set_reflex_marker(frame_id, marker)
+    }
+
+    /// Returns recent frame timings reported by the NVIDIA driver.
+    pub fn reflex_timings(&self) -> Result<Vec<ReflexFrameReport>, ReflexError> {
+        self.inner.reflex_timings()
     }
 
     /// Return a default `SurfaceConfiguration` from width and height to use for the [`Surface`] with this adapter.
@@ -116,13 +166,17 @@ impl Surface<'_> {
     ///   (see [`SurfaceCapabilities::format_capabilities`]).
     /// - `config.width` or `config.height` is zero.
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
+        // This comes first, because `configure` can run the device-lost callback, which may
+        // configure the surface again.
+        *self.config.lock() = Some(config.clone());
         self.inner.configure(&device.inner, config);
-
-        let mut conf = self.config.lock();
-        *conf = Some(config.clone());
     }
 
     /// Returns the current configuration of [`Surface`], if configured.
+    ///
+    /// On native backends and WebGL, a [`Surface::configure`] call that is invalid doesn't change
+    /// this, and one that fails later clears it. On WebGPU and custom backends, this may be the last
+    /// configuration passed to [`Surface::configure`], even if that call failed.
     ///
     /// This is similar to [WebGPU `GPUcCanvasContext::getConfiguration`](https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-getconfiguration).
     ///
@@ -131,6 +185,10 @@ impl Surface<'_> {
     /// [`SurfaceColorSpace::Auto`] are returned as-is, not as the concrete
     /// values they resolved to.
     pub fn get_configuration(&self) -> Option<SurfaceConfiguration> {
+        #[cfg(wgpu_core)]
+        if let Some(surface) = self.inner.as_core_opt() {
+            return surface.wgpu_surface.configuration();
+        }
         self.config.lock().clone()
     }
 
@@ -180,6 +238,7 @@ impl Surface<'_> {
                 let surface_texture = SurfaceTexture {
                     texture: Texture { inner: texture },
                     presented: false,
+                    reflex_frame_id: Default::default(),
                     detail,
                 };
                 if suboptimal {
@@ -551,5 +610,77 @@ impl From<wgc::instance::CreateSurfaceError> for CreateSurfaceError {
         Self {
             inner: CreateSurfaceErrorKind::Hal(e),
         }
+    }
+}
+
+#[cfg(all(test, send_sync, custom, noop))]
+mod tests {
+    use alloc::sync::Arc;
+
+    use super::*;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Runs a callback in `configure`, like a backend that loses the previous device there.
+    struct TestSurface(Mutex<Option<Hook>>);
+
+    impl fmt::Debug for TestSurface {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("TestSurface")
+        }
+    }
+
+    impl custom::SurfaceInterface for TestSurface {
+        fn get_capabilities(&self, _adapter: &dispatch::DispatchAdapter) -> SurfaceCapabilities {
+            SurfaceCapabilities::default()
+        }
+        fn configure(&self, _device: &dispatch::DispatchDevice, _config: &SurfaceConfiguration) {
+            let hook = self.0.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        fn get_current_texture(
+            &self,
+            _desc: Option<TextureDescriptor<'static>>,
+        ) -> (
+            Option<dispatch::DispatchTexture>,
+            SurfaceStatus,
+            dispatch::DispatchSurfaceOutputDetail,
+        ) {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn configuring_in_a_callback_supersedes_the_outer_call() {
+        let config = |width| SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: TextureFormat::Bgra8Unorm,
+            color_space: SurfaceColorSpace::Auto,
+            width,
+            height: 4,
+            present_mode: PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+        };
+        let (device, _queue) = Device::noop(&DeviceDescriptor::default());
+        let surface = Arc::new_cyclic(|surface: &alloc::sync::Weak<Surface<'static>>| {
+            let (surface, device) = (surface.clone(), device.clone());
+            let hook: Hook = Box::new(move || {
+                let surface = surface.upgrade().unwrap();
+                surface.configure(&device, &config(2));
+            });
+            Surface {
+                inner: dispatch::DispatchSurface::custom(TestSurface(Mutex::new(Some(hook)))),
+                config: Mutex::new(None),
+                _handle_source: None,
+            }
+        });
+        surface.configure(&device, &config(1));
+        assert_eq!(surface.get_configuration(), Some(config(2)));
+        surface.configure(&device, &config(3));
+        assert_eq!(surface.get_configuration(), Some(config(3)));
     }
 }
