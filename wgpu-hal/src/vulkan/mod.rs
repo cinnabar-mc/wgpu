@@ -257,6 +257,9 @@ pub struct Instance {
 #[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct Surface {
     swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,
+    reflex_target: RwLock<swapchain::reflex::VulkanReflexSurfaceState>,
+    reflex_sleep_gate: Mutex<()>,
+    requested_reflex_mode: Mutex<wgt::ReflexSleepMode>,
     inner: Box<dyn swapchain::Surface>,
 }
 
@@ -438,6 +441,7 @@ struct DeviceExtensionFunctions {
     debug_utils: Option<ext::debug_utils::Device>,
     draw_indirect_count: Option<khr::draw_indirect_count::Device>,
     timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
+    low_latency2: Option<ash::nv::low_latency2::Device>,
     ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
     ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
     mesh_shading: Option<ext::mesh_shader::Device>,
@@ -690,6 +694,7 @@ struct DeviceShared {
     physical_device: vk::PhysicalDevice,
     enabled_extensions: Vec<&'static CStr>,
     extension_fns: DeviceExtensionFunctions,
+    low_latency2_revision: u32,
     vendor_id: u32,
     pipeline_cache_validation_key: [u8; 16],
     timestamp_period: f32,

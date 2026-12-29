@@ -1,6 +1,6 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use wgpu_sync::RwLock;
+use wgpu_sync::{Mutex, RwLock};
 use windows::Win32::Foundation;
 
 use crate::{
@@ -142,6 +142,9 @@ impl crate::Instance for super::Instance {
                     target,
                     supports_allow_tearing: self.supports_allow_tearing,
                     swap_chain: RwLock::new(None),
+                    surface_id: super::Surface::next_id(),
+                    active_reflex: Mutex::new(super::Dx12ReflexSurfaceState::Unconfigured),
+                    requested_reflex_mode: Mutex::new(wgt::ReflexSleepMode::OFF),
                     options: self.options.clone(),
                     hdr_source: Some(auxil::dxgi::hdr::DxgiHdrSource::new(handle)),
                 })

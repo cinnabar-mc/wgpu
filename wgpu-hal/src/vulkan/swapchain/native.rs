@@ -4,8 +4,10 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
 use ash::{google, khr, vk};
+use scopeguard::{guard, ScopeGuard};
 use wgpu_sync::{Mutex, MutexGuard};
 
+use super::reflex::{self, SwapchainReflexState};
 use crate::vulkan::{
     conv, map_host_device_oom_and_lost_err,
     semaphore_list::SemaphoreType,
@@ -254,6 +256,17 @@ impl Surface for NativeSurface {
             info.p_next = unsafe { chain.splice_into(info.p_next) };
         }
 
+        let mut latency_info =
+            vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+        let mut enable_reflex = device.shared.extension_fns.low_latency2.is_some();
+        if enable_reflex {
+            // SAFETY: The caller's chain remains valid through swapchain creation.
+            match unsafe { reflex::latency_mode_enable(info.p_next) } {
+                Some(enabled) => enable_reflex = enabled,
+                None => info = info.push_next(&mut latency_info),
+            }
+        }
+
         let result = {
             profiling::scope!("vkCreateSwapchainKHR");
             unsafe { functor.create_swapchain(&info, None) }
@@ -275,8 +288,29 @@ impl Surface for NativeSurface {
             }
         };
 
-        let images = unsafe { functor.get_swapchain_images(raw) }
+        let raw = guard(raw, |raw| unsafe { functor.destroy_swapchain(raw, None) });
+        let reflex = enable_reflex
+            .then(|| SwapchainReflexState::new(&device.shared))
+            .transpose()?;
+        let images = unsafe { functor.get_swapchain_images(*raw) }
             .map_err(crate::vulkan::map_host_device_oom_err)?;
+
+        // Both sets are indexed by swapchain image.
+        let mut semaphores = guard(
+            (
+                Vec::with_capacity(images.len()),
+                Vec::with_capacity(images.len()),
+            ),
+            |(mut acquire, mut present)| {
+                destroy_swapchain_semaphores(&mut acquire, &mut present, device)
+            },
+        );
+        let (acquire, present) = &mut *semaphores;
+        for i in 0..images.len() {
+            let semaphore = SwapchainAcquireSemaphore::new(&device.shared, i)?;
+            acquire.push(Arc::new(Mutex::new(semaphore)));
+            present.push(Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))));
+        }
 
         // This fence is only used to throttle FIFO acquisition on Windows. It is very important to
         // avoid bad frame pacing when the Vulkan driver is using a DXGI swapchain. See
@@ -300,22 +334,11 @@ impl Surface for NativeSurface {
             None
         };
 
-        // NOTE: It's important that we define the same number of acquire/present semaphores
-        // as we will need to index into them with the image index.
-        let acquire_semaphores = (0..images.len())
-            .map(|i| {
-                SwapchainAcquireSemaphore::new(&device.shared, i)
-                    .map(Mutex::new)
-                    .map(Arc::new)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let present_semaphores = (0..images.len())
-            .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
-            .collect::<Vec<_>>();
+        let (acquire_semaphores, present_semaphores) = ScopeGuard::into_inner(semaphores);
 
         Ok(Box::new(NativeSwapchain {
-            raw,
+            raw: ScopeGuard::into_inner(raw),
+            reflex,
             functor,
             device: Arc::clone(&device.shared),
             images,
@@ -341,6 +364,7 @@ impl Surface for NativeSurface {
 
 pub(crate) struct NativeSwapchain {
     raw: vk::SwapchainKHR,
+    pub(super) reflex: Option<Arc<SwapchainReflexState>>,
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
@@ -402,6 +426,7 @@ pub(crate) struct NativeSwapchain {
 
 impl Drop for NativeSwapchain {
     fn drop(&mut self) {
+        drop(self.reflex.take());
         // Like the fence and semaphores, the kept views are destroyed only after the wait in
         // `release_resources`; the device keeps them until its next one.
         self.device.retire_swapchain_views(&self.images);

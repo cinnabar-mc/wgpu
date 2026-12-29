@@ -825,6 +825,30 @@ pub trait Surface: WasmNotSendSync {
     /// [`SurfaceTexture`]: Api::SurfaceTexture
     /// [`self.acquire_texture`]: Surface::acquire_texture
     unsafe fn discard_texture(&self, texture: <Self::A as Api>::SurfaceTexture);
+
+    fn set_reflex_sleep_mode(&self, _mode: wgt::ReflexSleepMode) -> Result<(), wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
+
+    fn reflex_sleep_mode(&self) -> wgt::ReflexSleepMode {
+        wgt::ReflexSleepMode::OFF
+    }
+
+    fn reflex_sleep(&self) -> Result<(), wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
+
+    fn set_reflex_marker(
+        &self,
+        _frame_id: u64,
+        _marker: wgt::ReflexMarker,
+    ) -> Result<(), wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
+
+    fn reflex_timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
+        Err(wgt::ReflexError::Unsupported)
+    }
 }
 
 pub trait Adapter: WasmNotSendSync {
@@ -866,6 +890,14 @@ pub trait Adapter: WasmNotSendSync {
     ) -> Option<wgt::DisplayHdrInfo> {
         let _ = surface;
         None
+    }
+
+    /// Returns NVIDIA Reflex support for this adapter and surface.
+    unsafe fn surface_reflex_capabilities(
+        &self,
+        _surface: &<Self::A as Api>::Surface,
+    ) -> wgt::ReflexCapabilities {
+        wgt::ReflexCapabilities::default()
     }
 
     /// Creates a [`PresentationTimestamp`] using the adapter's WSI.

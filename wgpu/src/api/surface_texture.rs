@@ -1,4 +1,6 @@
-use crate::*;
+use wgpu_sync::Arc;
+
+use crate::{util::Mutex, *};
 
 /// Surface texture that can be rendered to.
 /// Result of a successful call to [`Surface::get_current_texture`].
@@ -11,6 +13,7 @@ pub struct SurfaceTexture {
     /// Accessible view of the frame.
     pub texture: Texture,
     pub(crate) presented: bool,
+    pub(crate) reflex_frame_id: Arc<Mutex<Option<u64>>>,
     pub(crate) detail: dispatch::DispatchSurfaceOutputDetail,
 }
 #[cfg(send_sync)]
@@ -19,6 +22,20 @@ static_assertions::assert_impl_all!(SurfaceTexture: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(SurfaceTexture => .texture.inner);
 
 impl SurfaceTexture {
+    /// Requests automatic NVIDIA Reflex presentation markers for this frame.
+    ///
+    /// [`Queue::present`] and [`Queue::present_with_damage`] record the markers on a
+    /// best-effort basis. Passing zero clears the ID and disables the markers.
+    /// Clones of the same surface texture share this ID.
+    pub fn set_reflex_frame_id(&self, frame_id: u64) {
+        *self.reflex_frame_id.lock() = (frame_id != 0).then_some(frame_id);
+    }
+
+    /// Returns the frame ID for automatic Reflex presentation markers, if set.
+    pub fn reflex_frame_id(&self) -> Option<u64> {
+        *self.reflex_frame_id.lock()
+    }
+
     #[cfg(custom)]
     /// Returns custom implementation of SurfaceTexture (if custom backend and is internally T)
     pub fn as_custom<T: crate::custom::SurfaceOutputDetailInterface>(&self) -> Option<&T> {

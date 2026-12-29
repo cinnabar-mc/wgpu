@@ -72,6 +72,47 @@ impl Surface<'_> {
         self.inner.display_hdr_info(&adapter.inner)
     }
 
+    /// Returns NVIDIA Reflex support for this surface and adapter, even before configuration.
+    /// All fields are false if the backend or adapter does not support Reflex.
+    pub fn reflex_capabilities(&self, adapter: &Adapter) -> ReflexCapabilities {
+        self.inner.reflex_capabilities(&adapter.inner)
+    }
+
+    /// Sets NVIDIA Reflex scheduling and frame pacing on a configured surface.
+    /// Pass [`ReflexSleepMode::OFF`] to disable both.
+    ///
+    /// On DX12, surfaces on the same native device share this setting. The last
+    /// surface to enable it disables it when unconfigured or dropped.
+    pub fn set_reflex_sleep_mode(&self, mode: ReflexSleepMode) -> Result<(), ReflexError> {
+        self.inner.set_reflex_sleep_mode(mode)
+    }
+
+    /// Returns the current mode, or [`ReflexSleepMode::OFF`] if unavailable.
+    pub fn reflex_sleep_mode(&self) -> ReflexSleepMode {
+        self.inner.reflex_sleep_mode()
+    }
+
+    /// Blocks until NVIDIA Reflex allows the next frame to begin.
+    /// Call once per frame before sampling input and running simulation.
+    pub fn reflex_sleep(&self) -> Result<(), ReflexError> {
+        self.inner.reflex_sleep()
+    }
+
+    /// Records a Reflex marker for a nonzero frame ID.
+    /// Use [`SurfaceTexture::set_reflex_frame_id`] to record presentation markers automatically.
+    pub fn set_reflex_marker(
+        &self,
+        frame_id: u64,
+        marker: ReflexMarker,
+    ) -> Result<(), ReflexError> {
+        self.inner.set_reflex_marker(frame_id, marker)
+    }
+
+    /// Returns recent frame timings reported by the NVIDIA driver.
+    pub fn reflex_timings(&self) -> Result<Vec<ReflexFrameReport>, ReflexError> {
+        self.inner.reflex_timings()
+    }
+
     /// Return a default `SurfaceConfiguration` from width and height to use for the [`Surface`] with this adapter.
     ///
     /// The returned configuration requests the surface's preferred format and
@@ -180,6 +221,7 @@ impl Surface<'_> {
                 let surface_texture = SurfaceTexture {
                     texture: Texture { inner: texture },
                     presented: false,
+                    reflex_frame_id: Default::default(),
                     detail,
                 };
                 if suboptimal {

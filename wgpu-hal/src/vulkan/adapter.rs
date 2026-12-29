@@ -1,12 +1,16 @@
 use alloc::{borrow::ToOwned as _, boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{ffi::CStr, marker::PhantomData};
 
-use ash::{ext, google, khr, vk};
+use ash::{ext, google, khr, nv, vk};
 use wgpu_sync::Mutex;
 
 use crate::{vulkan::semaphore_list::SemaphoreList, AllocationSizes};
 
 use super::semaphore_list::SemaphoreListMode;
+use super::swapchain::reflex;
+
+// VK_KHR_present_id2 postdates ash 0.38.
+const PRESENT_ID2: &CStr = c"VK_KHR_present_id2";
 
 fn depth_stencil_required_flags() -> vk::FormatFeatureFlags {
     vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
@@ -142,6 +146,7 @@ pub struct PhysicalDeviceFeatures {
 
     /// Features provided by `VK_KHR_timeline_semaphore`, promoted to Vulkan 1.2
     timeline_semaphore: Option<vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR<'static>>,
+    present_id: Option<vk::PhysicalDevicePresentIdFeaturesKHR<'static>>,
 
     /// Features provided by `VK_EXT_image_robustness`, promoted to Vulkan 1.3
     image_robustness: Option<vk::PhysicalDeviceImageRobustnessFeaturesEXT<'static>>,
@@ -269,6 +274,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.timeline_semaphore {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.present_id {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.image_robustness {
@@ -498,6 +506,15 @@ impl PhysicalDeviceFeatures {
             } else {
                 None
             },
+            present_id: enabled_extensions
+                .contains(&khr::present_id::NAME)
+                .then(|| {
+                    vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(
+                        phd_features
+                            .present_id
+                            .is_some_and(|f| f.present_id == vk::TRUE),
+                    )
+                }),
             image_robustness: if device_api_version >= vk::API_VERSION_1_3
                 || enabled_extensions.contains(&ext::image_robustness::NAME)
             {
@@ -1369,6 +1386,13 @@ impl PhysicalDeviceProperties {
         self.supported_extensions
             .iter()
             .any(|ep| ep.extension_name_as_c_str() == Ok(extension))
+    }
+
+    pub(super) fn extension_revision(&self, extension: &CStr) -> u32 {
+        self.supported_extensions
+            .iter()
+            .find(|ep| ep.extension_name_as_c_str() == Ok(extension))
+            .map_or(0, |ep| ep.spec_version)
     }
 
     pub fn is_driver(&self, id: vk::DriverId) -> bool {
@@ -2285,12 +2309,19 @@ impl super::InstanceShared {
                 features2 = features2.push_next(next);
             }
 
-            // `VK_KHR_timeline_semaphore` is promoted to 1.2, but has no
-            // changes, so we can keep using the extension unconditionally.
-            if capabilities.supports_extension(khr::timeline_semaphore::NAME) {
+            if capabilities.device_api_version >= vk::API_VERSION_1_2
+                || capabilities.supports_extension(khr::timeline_semaphore::NAME)
+            {
                 let next = features
                     .timeline_semaphore
                     .insert(vk::PhysicalDeviceTimelineSemaphoreFeaturesKHR::default());
+                features2 = features2.push_next(next);
+            }
+
+            if capabilities.supports_extension(khr::present_id::NAME) {
+                let next = features
+                    .present_id
+                    .insert(vk::PhysicalDevicePresentIdFeaturesKHR::default());
                 features2 = features2.push_next(next);
             }
 
@@ -2658,12 +2689,9 @@ impl super::Instance {
             timeline_semaphores: phd_capabilities.properties.vendor_id != db::verisilicon::VENDOR
                 && !phd_capabilities.is_driver(vk::DriverId::IMAGINATION_PROPRIETARY)
                 && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
-                && match phd_features.timeline_semaphore {
-                    Some(features) => features.timeline_semaphore == vk::TRUE,
-                    None => phd_features
-                        .timeline_semaphore
-                        .is_some_and(|ext| ext.timeline_semaphore != 0),
-                },
+                && phd_features
+                    .timeline_semaphore
+                    .is_some_and(|f| f.timeline_semaphore == vk::TRUE),
             texture_d24: supports_format(
                 &self.shared.raw,
                 phd,
@@ -2809,8 +2837,28 @@ impl super::Adapter {
         &self.instance
     }
 
+    fn supports_low_latency2(&self) -> bool {
+        let caps = &self.phd_capabilities;
+        if !self.private_caps.timeline_semaphores
+            || caps.extension_revision(nv::low_latency2::NAME) < reflex::MIN_REVISION
+        {
+            return false;
+        }
+        if caps.supports_extension(khr::present_id::NAME) {
+            self.phd_features
+                .present_id
+                .is_some_and(|f| f.present_id == vk::TRUE)
+        } else {
+            caps.supports_extension(PRESENT_ID2)
+                && self
+                    .instance
+                    .extensions
+                    .contains(&khr::get_surface_capabilities2::NAME)
+        }
+    }
+
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {
-        let (supported_extensions, unsupported_extensions) = self
+        let (mut supported_extensions, unsupported_extensions) = self
             .phd_capabilities
             .get_required_extensions(features)
             .iter()
@@ -2820,6 +2868,15 @@ impl super::Adapter {
 
         if !unsupported_extensions.is_empty() {
             log::debug!("Missing extensions: {unsupported_extensions:?}");
+        }
+
+        if self.supports_low_latency2() {
+            supported_extensions.push(nv::low_latency2::NAME);
+            supported_extensions.push(if self.phd_features.present_id.is_some() {
+                khr::present_id::NAME
+            } else {
+                PRESENT_ID2
+            });
         }
 
         log::debug!("Supported extensions: {supported_extensions:?}");
@@ -2927,6 +2984,20 @@ impl super::Adapter {
         } else {
             None
         };
+        let (low_latency2, low_latency2_revision) =
+            if enabled_extensions.contains(&nv::low_latency2::NAME) && self.supports_low_latency2()
+            {
+                (
+                    Some(nv::low_latency2::Device::new(
+                        &self.instance.raw,
+                        &raw_device,
+                    )),
+                    self.phd_capabilities
+                        .extension_revision(nv::low_latency2::NAME),
+                )
+            } else {
+                (None, 0)
+            };
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
         {
@@ -3254,10 +3325,12 @@ impl super::Adapter {
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,
             enabled_extensions: enabled_extensions.into(),
+            low_latency2_revision,
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
                 timeline_semaphore: timeline_semaphore_fn,
+                low_latency2,
                 ray_tracing: ray_tracing_fns,
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
                 mesh_shading: mesh_shading_fns,
@@ -3564,6 +3637,26 @@ impl crate::Adapter for super::Adapter {
         surface: &super::Surface,
     ) -> Option<crate::SurfaceCapabilities> {
         surface.inner.surface_capabilities(self)
+    }
+
+    unsafe fn surface_reflex_capabilities(
+        &self,
+        surface: &super::Surface,
+    ) -> wgt::ReflexCapabilities {
+        if self.supports_low_latency2()
+            && surface
+                .inner
+                .as_any()
+                .is::<super::swapchain::NativeSurface>()
+            && unsafe { self.surface_capabilities(surface) }.is_some()
+        {
+            reflex::capabilities(
+                self.phd_capabilities
+                    .extension_revision(nv::low_latency2::NAME),
+            )
+        } else {
+            wgt::ReflexCapabilities::default()
+        }
     }
 
     unsafe fn surface_display_hdr_info(

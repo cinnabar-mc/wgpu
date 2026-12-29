@@ -6,6 +6,7 @@ use core::{
 
 use hashbrown::HashMap;
 use thiserror::Error;
+use wgpu_sync::atomic::AtomicU64;
 
 use crate::{
     api_log, api_log_debug,
@@ -239,6 +240,7 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                config_generation: AtomicU64::new(0),
                 surface_per_backend,
             });
 
@@ -306,6 +308,7 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                config_generation: AtomicU64::new(0),
                 surface_per_backend,
             });
 
@@ -344,6 +347,7 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            config_generation: AtomicU64::new(0),
             surface_per_backend: core::iter::once((Backend::Metal, raw_surface)).collect(),
         });
 
@@ -361,6 +365,7 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            config_generation: AtomicU64::new(0),
             surface_per_backend: core::iter::once((Backend::Dx12, surface)).collect(),
         });
 
@@ -767,6 +772,7 @@ impl InstanceBuilder {
 
 pub struct Surface {
     pub(crate) presentation: Mutex<Option<Presentation>>,
+    pub(crate) config_generation: AtomicU64,
     pub surface_per_backend: HashMap<Backend, Box<dyn hal::DynSurface>>,
 }
 
@@ -859,6 +865,13 @@ impl Surface {
         unsafe { adapter.adapter.surface_display_hdr_info(suf) }.unwrap_or_default()
     }
 
+    pub fn reflex_capabilities(&self, adapter: &Adapter) -> wgt::ReflexCapabilities {
+        let Some(surface) = self.raw(adapter.raw.backend()) else {
+            return wgt::ReflexCapabilities::default();
+        };
+        unsafe { adapter.raw.adapter.surface_reflex_capabilities(surface) }
+    }
+
     pub fn raw(&self, backend: Backend) -> Option<&dyn hal::DynSurface> {
         self.surface_per_backend
             .get(&backend)
@@ -874,6 +887,7 @@ impl Surface {
         &self,
         presentation: &mut MutexGuard<'a, Option<Presentation>>,
     ) -> (Option<Arc<Device>>, UserClosures) {
+        self.config_generation.fetch_add(1, Ordering::Release);
         let mut result = UserClosures::default();
         let mut device = None;
         if let Some(mut present) = presentation.take() {
@@ -1585,6 +1599,36 @@ fn normalize_max_resource_per_shader_stage_limits(limits: &mut wgt::Limits) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflex_validation_before_configuration() {
+        let surface = Surface {
+            presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            config_generation: AtomicU64::new(0),
+            surface_per_backend: HashMap::default(),
+        };
+        assert_eq!(surface.reflex_sleep_mode(), wgt::ReflexSleepMode::OFF);
+        assert_eq!(
+            surface.set_reflex_sleep_mode(wgt::ReflexSleepMode::OFF),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.reflex_sleep(),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.reflex_timings(),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.set_reflex_marker(1, wgt::ReflexMarker::InputSample),
+            Err(wgt::ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            surface.set_reflex_marker(0, wgt::ReflexMarker::InputSample),
+            Err(wgt::ReflexError::InvalidFrameId)
+        );
+    }
 
     #[test]
     fn non_power_of_two_uniform_alignment_always_rejected() {

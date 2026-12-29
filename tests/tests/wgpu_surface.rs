@@ -36,30 +36,36 @@ fn main() {
     not(target_os = "android"),
 ))]
 mod native {
-    use std::sync::Arc;
+    use std::cell::RefCell;
 
+    use libtest_mimic::{Completion, Failed, Trial};
+    use wgpu::{ReflexError, ReflexMarker, ReflexMode, ReflexSleepMode};
     use winit::{
         application::ApplicationHandler,
-        event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle},
+        dpi::PhysicalSize,
+        event_loop::{ActiveEventLoop, EventLoop},
         platform::run_on_demand::EventLoopExtRunOnDemand,
         window::{Window, WindowAttributes},
     };
 
+    type SurfaceTest = fn(&ActiveEventLoop, &wgpu::Instance) -> Completion;
+
     struct Harness {
-        failure: Option<String>,
+        test: SurfaceTest,
+        result: Option<Result<Completion, Failed>>,
     }
 
     impl ApplicationHandler for Harness {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            let window = Arc::new(
-                event_loop
-                    .create_window(WindowAttributes::default().with_visible(false))
-                    .expect("failed to create window"),
-            );
-            let display_handle = event_loop.owned_display_handle();
-            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                surface_configure(window, display_handle)
-            })) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let instance = wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+                        event_loop.owned_display_handle(),
+                    )),
+                );
+                (self.test)(event_loop, &instance)
+            }));
+            self.result = Some(result.map_err(|e| {
                 let message = if let Some(s) = e.downcast_ref::<&str>() {
                     (*s).to_owned()
                 } else if let Some(s) = e.downcast_ref::<String>() {
@@ -67,8 +73,8 @@ mod native {
                 } else {
                     "panic with non-string payload".to_owned()
                 };
-                self.failure = Some(message);
-            }
+                Failed::from(message)
+            }));
             event_loop.exit();
         }
 
@@ -81,19 +87,30 @@ mod native {
         }
     }
 
-    fn surface_configure(window: Arc<Window>, display_handle: OwnedDisplayHandle) {
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display_handle)),
-        );
+    fn create_window(event_loop: &ActiveEventLoop) -> Window {
+        event_loop
+            .create_window(
+                WindowAttributes::default()
+                    .with_visible(false)
+                    .with_inner_size(PhysicalSize::new(256, 256)),
+            )
+            .expect("failed to create window")
+    }
 
-        let surface = instance.create_surface(window).unwrap();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .expect("no adapter supports the window surface");
+    fn resize(
+        window: &Window,
+        surface: &wgpu::Surface<'_>,
+        device: &wgpu::Device,
+        mut config: wgpu::SurfaceConfiguration,
+    ) {
+        config.width = 512;
+        config.height = 512;
+        let _ = window.request_inner_size(PhysicalSize::new(config.width, config.height));
+        surface.configure(device, &config);
+    }
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    fn request_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits:
@@ -103,21 +120,40 @@ mod native {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
-        .unwrap();
+        .unwrap()
+    }
 
-        let mut config = surface.get_default_config(&adapter, 256, 256).unwrap();
+    fn surface_configure(event_loop: &ActiveEventLoop, instance: &wgpu::Instance) -> Completion {
+        let window = create_window(event_loop);
+        let surface = instance.create_surface(&window).unwrap();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("no adapter supports the window surface");
+        let (device, queue) = request_device(&adapter);
+
+        let config = surface.get_default_config(&adapter, 256, 256).unwrap();
         surface.configure(&device, &config);
 
         // Reconfigure the surface (regression test for https://github.com/gfx-rs/wgpu/issues/10410).
-        config.width = 512;
-        config.height = 512;
-        surface.configure(&device, &config);
+        resize(&window, &surface, &device, config);
 
+        let frame = acquire(&surface);
+        render(&device, &queue, &frame);
+        queue.present(frame);
+        Completion::Completed
+    }
+
+    fn acquire(surface: &wgpu::Surface<'_>) -> wgpu::SurfaceTexture {
         let current = surface.get_current_texture();
         let wgpu::CurrentSurfaceTexture::Success(frame) = current else {
             panic!("Unexpected get_current_texture result: {:?}", current);
         };
+        frame
+    }
 
+    fn render(device: &wgpu::Device, queue: &wgpu::Queue, frame: &wgpu::SurfaceTexture) {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -139,15 +175,144 @@ mod native {
             multiview_mask: None,
         });
         queue.submit(Some(enc.finish()));
+    }
+
+    const ON: ReflexSleepMode = ReflexSleepMode::new(ReflexMode::On, 0);
+
+    fn assert_reflex_unavailable(surface: &wgpu::Surface<'_>, error: ReflexError) {
+        assert_eq!(surface.set_reflex_sleep_mode(ON), Err(error));
+        assert_eq!(surface.reflex_sleep_mode(), ReflexSleepMode::OFF);
+        assert_eq!(surface.reflex_sleep(), Err(error));
+        assert_eq!(
+            surface.set_reflex_marker(1, ReflexMarker::SimulationStart),
+            Err(error)
+        );
+        assert_eq!(surface.reflex_timings(), Err(error));
+    }
+
+    fn reflex_unconfigured(event_loop: &ActiveEventLoop, instance: &wgpu::Instance) -> Completion {
+        let surface = instance.create_surface(create_window(event_loop)).unwrap();
+        assert_reflex_unavailable(&surface, ReflexError::SurfaceUnconfigured);
+        Completion::Completed
+    }
+
+    fn reflex_configured(
+        event_loop: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+        supported: bool,
+    ) -> Completion {
+        let mut result = Completion::ignored_with("no matching surface adapter");
+        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+            let window = create_window(event_loop);
+            let surface = instance.create_surface(&window).unwrap();
+            if !adapter.is_surface_supported(&surface) {
+                continue;
+            }
+            let caps = surface.reflex_capabilities(&adapter);
+            if caps.supported != supported {
+                continue;
+            }
+            let info = adapter.get_info();
+            eprintln!("{:?} / {}: {caps:?}", info.backend, info.name);
+            let (device, queue) = request_device(&adapter);
+            let config = surface.get_default_config(&adapter, 256, 256).unwrap();
+            surface.configure(&device, &config);
+            assert_eq!(surface.reflex_capabilities(&adapter), caps);
+            if supported {
+                assert!(caps.boost && caps.markers && caps.timings);
+                if info.backend == wgpu::Backend::Dx12 {
+                    let other_surface = || {
+                        let other = instance.create_surface(create_window(event_loop)).unwrap();
+                        other.configure(&device, &config);
+                        other
+                    };
+                    surface.set_reflex_sleep_mode(ON).unwrap();
+                    let other = other_surface();
+                    assert_eq!(other.reflex_sleep_mode(), ON);
+                    drop(other);
+                    assert_eq!(surface.reflex_sleep_mode(), ON);
+
+                    let other = other_surface();
+                    let boost = ReflexSleepMode::new(ReflexMode::OnBoost, 0);
+                    other.set_reflex_sleep_mode(boost).unwrap();
+                    assert_eq!(surface.reflex_sleep_mode(), boost);
+                    drop(other);
+                    assert_eq!(surface.reflex_sleep_mode(), ReflexSleepMode::OFF);
+                }
+                reflex_lifecycle(&window, &surface, &device, &queue, config);
+            } else {
+                assert_eq!(caps, wgpu::ReflexCapabilities::default());
+                assert_reflex_unavailable(&surface, ReflexError::Unsupported);
+                let frame = acquire(&surface);
+                render(&device, &queue, &frame);
+                queue.present(frame);
+            }
+            result = Completion::Completed;
+        }
+        result
+    }
+
+    fn reflex_lifecycle(
+        window: &Window,
+        surface: &wgpu::Surface<'_>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: wgpu::SurfaceConfiguration,
+    ) {
+        assert_eq!(
+            surface.set_reflex_marker(0, ReflexMarker::SimulationStart),
+            Err(ReflexError::InvalidFrameId)
+        );
+        assert_eq!(surface.reflex_sleep_mode(), ReflexSleepMode::OFF);
+        for mode in [
+            ON,
+            ReflexSleepMode::new(ReflexMode::OnBoost, 0),
+            ReflexSleepMode::new(ReflexMode::On, 10_000),
+            ReflexSleepMode::OFF,
+        ] {
+            surface.set_reflex_sleep_mode(mode).unwrap();
+            assert_eq!(surface.reflex_sleep_mode(), mode);
+        }
+
+        surface.set_reflex_sleep_mode(ON).unwrap();
+        reflex_frame(surface, device, queue, 1);
+        resize(window, surface, device, config);
+        assert_eq!(surface.reflex_sleep_mode(), ON);
+        for frame_id in 2..=4 {
+            reflex_frame(surface, device, queue, frame_id);
+        }
+        surface.reflex_timings().unwrap();
+        surface.set_reflex_sleep_mode(ReflexSleepMode::OFF).unwrap();
+    }
+
+    fn reflex_frame(
+        surface: &wgpu::Surface<'_>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_id: u64,
+    ) {
+        let mark = |marker| surface.set_reflex_marker(frame_id, marker).unwrap();
+        surface.reflex_sleep().unwrap();
+        mark(ReflexMarker::SimulationStart);
+        mark(ReflexMarker::InputSample);
+        mark(ReflexMarker::SimulationEnd);
+
+        let frame = acquire(surface);
+        assert_eq!(frame.reflex_frame_id(), None);
+        frame.set_reflex_frame_id(frame_id);
+        assert_eq!(frame.reflex_frame_id(), Some(frame_id));
+        frame.set_reflex_frame_id(0);
+        assert_eq!(frame.reflex_frame_id(), None);
+        frame.set_reflex_frame_id(frame_id);
+        mark(ReflexMarker::RenderSubmitStart);
+        render(device, queue, &frame);
+        mark(ReflexMarker::RenderSubmitEnd);
         queue.present(frame);
     }
 
-    pub fn main() {
-        let mut args = libtest_mimic::Arguments::from_args();
-        // `winit` requires the main thread; this makes libtest-mimic run inline.
-        args.test_threads = Some(1);
-
-        let trial = libtest_mimic::Trial::test("surface_configure", || {
+    thread_local! {
+        // winit allows only one event loop per process.
+        static EVENT_LOOP: RefCell<EventLoop<()>> = {
             let mut builder = EventLoop::builder();
             #[cfg(target_os = "macos")]
             {
@@ -156,17 +321,16 @@ mod native {
                 builder.with_activation_policy(ActivationPolicy::Prohibited);
             }
 
-            let mut event_loop = match builder.build() {
-                Ok(event_loop) => event_loop,
-                Err(e) => panic!("could not create event loop (no display?): {e}"),
-            };
+            RefCell::new(builder.build().expect("could not create event loop (no display?)"))
+        };
+    }
 
-            let mut harness = Harness { failure: None };
-            event_loop.run_app_on_demand(&mut harness).unwrap();
-            match harness.failure {
-                Some(failure) => Err(libtest_mimic::Failed::from(failure)),
-                None => Ok(()),
-            }
+    fn trial(name: &str, test: SurfaceTest) -> Trial {
+        let trial = Trial::ignorable_test(name, move || {
+            let mut harness = Harness { test, result: None };
+            EVENT_LOOP
+                .with_borrow_mut(|event_loop| event_loop.run_app_on_demand(&mut harness).unwrap());
+            harness.result.expect("event loop did not resume")
         });
         // Similar to logic in [`winit::event_loop::EventLoop::new`][winit], but we do it
         // up front so we can mark the test as ignored if there is no display.
@@ -185,6 +349,23 @@ mod native {
             trial.with_ignored_flag(!have_display)
         };
 
-        libtest_mimic::run(&args, vec![trial]).exit_if_failed();
+        trial
+    }
+
+    pub fn main() {
+        let mut args = libtest_mimic::Arguments::from_args();
+        // `winit` requires the main thread; this makes libtest-mimic run inline.
+        args.test_threads = Some(1);
+        let trials = vec![
+            trial("surface_configure", surface_configure),
+            trial("reflex_unconfigured", reflex_unconfigured),
+            trial("reflex_unsupported", |event_loop, instance| {
+                reflex_configured(event_loop, instance, false)
+            }),
+            trial("reflex_lifecycle", |event_loop, instance| {
+                reflex_configured(event_loop, instance, true)
+            }),
+        ];
+        libtest_mimic::run(&args, trials).exit_if_failed();
     }
 }

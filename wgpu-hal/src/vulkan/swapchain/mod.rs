@@ -11,6 +11,7 @@ pub(super) use dxgi::*;
 #[cfg(windows)]
 mod dxgi;
 mod native;
+pub(super) mod reflex;
 
 /// Win32 `HWND`, handed to a Win32 [`NativeSurface`] at construction so it can
 /// build its [`DxgiHdrSource`](crate::auxil::dxgi::hdr::DxgiHdrSource) for the

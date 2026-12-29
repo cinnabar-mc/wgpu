@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Added/New Features
+
+#### General
+
+- Add surface APIs for querying NVIDIA Reflex support, pacing frames, recording latency markers and reading frame timings.
+
 ### Changes
 
 #### General

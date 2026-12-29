@@ -390,8 +390,11 @@ impl Queue {
         damage_rects: &[wgt::Rect<u32>],
     ) {
         surface_texture.presented = true;
-        self.inner
-            .present_with_damage(&surface_texture.detail, damage_rects);
+        self.inner.present_with_damage_and_reflex_frame_id(
+            &surface_texture.detail,
+            damage_rects,
+            surface_texture.reflex_frame_id(),
+        );
     }
 
     /// Compact a BLAS, it must have had [`Blas::prepare_compaction_async`] called on it and had the
