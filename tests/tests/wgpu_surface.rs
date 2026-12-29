@@ -58,12 +58,7 @@ mod native {
     impl ApplicationHandler for Harness {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let instance = wgpu::Instance::new(
-                    wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
-                        event_loop.owned_display_handle(),
-                    )),
-                );
-                (self.test)(event_loop, &instance)
+                (self.test)(event_loop, &create_instance(event_loop))
             }));
             self.result = Some(result.map_err(|e| {
                 let message = if let Some(s) = e.downcast_ref::<&str>() {
@@ -85,6 +80,12 @@ mod native {
             _: winit::event::WindowEvent,
         ) {
         }
+    }
+
+    fn create_instance(event_loop: &ActiveEventLoop) -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+            Box::new(event_loop.owned_display_handle()),
+        ))
     }
 
     fn create_window(event_loop: &ActiveEventLoop) -> Window {
@@ -196,6 +197,25 @@ mod native {
         Completion::Completed
     }
 
+    /// Vulkan forbids querying a surface with a physical device of another instance.
+    fn reflex_other_instance(
+        event_loop: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+    ) -> Completion {
+        let surface = instance.create_surface(create_window(event_loop)).unwrap();
+        let other = create_instance(event_loop);
+        let mut result = Completion::ignored_with("no Vulkan adapter");
+        for adapter in pollster::block_on(other.enumerate_adapters(wgpu::Backends::VULKAN)) {
+            assert_eq!(
+                surface.reflex_capabilities(&adapter),
+                wgpu::ReflexCapabilities::default()
+            );
+            assert!(!adapter.is_surface_supported(&surface));
+            result = Completion::Completed;
+        }
+        result
+    }
+
     fn reflex_configured(
         event_loop: &ActiveEventLoop,
         instance: &wgpu::Instance,
@@ -236,7 +256,11 @@ mod native {
                     let boost = ReflexSleepMode::new(ReflexMode::OnBoost, 0);
                     other.set_reflex_sleep_mode(boost).unwrap();
                     assert_eq!(surface.reflex_sleep_mode(), boost);
+                    resize(&window, &surface, &device, config.clone());
+                    assert_eq!(surface.reflex_sleep_mode(), boost);
                     drop(other);
+                    assert_eq!(surface.reflex_sleep_mode(), ReflexSleepMode::OFF);
+                    resize(&window, &surface, &device, config.clone());
                     assert_eq!(surface.reflex_sleep_mode(), ReflexSleepMode::OFF);
                 }
                 reflex_lifecycle(&window, &surface, &device, &queue, config);
@@ -359,6 +383,7 @@ mod native {
         let trials = vec![
             trial("surface_configure", surface_configure),
             trial("reflex_unconfigured", reflex_unconfigured),
+            trial("reflex_other_instance", reflex_other_instance),
             trial("reflex_unsupported", |event_loop, instance| {
                 reflex_configured(event_loop, instance, false)
             }),

@@ -6,7 +6,6 @@ use core::{
 
 use hashbrown::HashMap;
 use thiserror::Error;
-use wgpu_sync::atomic::AtomicU64;
 
 use crate::{
     api_log, api_log_debug,
@@ -240,7 +239,7 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
-                config_generation: AtomicU64::new(0),
+                reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend,
             });
 
@@ -308,7 +307,7 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
-                config_generation: AtomicU64::new(0),
+                reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend,
             });
 
@@ -347,7 +346,7 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
-            config_generation: AtomicU64::new(0),
+            reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: core::iter::once((Backend::Metal, raw_surface)).collect(),
         });
 
@@ -365,7 +364,7 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
-            config_generation: AtomicU64::new(0),
+            reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: core::iter::once((Backend::Dx12, surface)).collect(),
         });
 
@@ -772,7 +771,13 @@ impl InstanceBuilder {
 
 pub struct Surface {
     pub(crate) presentation: Mutex<Option<Presentation>>,
-    pub(crate) config_generation: AtomicU64,
+    /// The device Reflex calls run on: the one this surface is configured for, or `None` while
+    /// it is unconfigured or being reconfigured.
+    ///
+    /// This is separate from `presentation` because `configure` holds that lock while it waits
+    /// for the GPU and creates a swapchain, which can need the window's thread. This lock is only
+    /// held to read or replace the value, so Reflex calls never wait for a configuration.
+    pub(crate) reflex_device: Mutex<Option<Arc<Device>>>,
     pub surface_per_backend: HashMap<Backend, Box<dyn hal::DynSurface>>,
 }
 
@@ -887,7 +892,7 @@ impl Surface {
         &self,
         presentation: &mut MutexGuard<'a, Option<Presentation>>,
     ) -> (Option<Arc<Device>>, UserClosures) {
-        self.config_generation.fetch_add(1, Ordering::Release);
+        *self.reflex_device.lock() = None;
         let mut result = UserClosures::default();
         let mut device = None;
         if let Some(mut present) = presentation.take() {
@@ -1071,21 +1076,25 @@ impl Surface {
                         config: config.clone(),
                         acquired_texture: None,
                     });
+                    *self.reflex_device.lock() = Some(Arc::clone(device));
                     Ok(())
                 }
-                Err(error) => Err(match error {
-                    hal::SurfaceError::Outdated
-                    | hal::SurfaceError::Lost
-                    | hal::SurfaceError::Occluded
-                    | hal::SurfaceError::Timeout => E::InvalidSurface,
-                    hal::SurfaceError::Device(error) => E::Device(device.handle_hal_error(error)),
-                    hal::SurfaceError::Other(message) => {
-                        log::error!("surface configuration failed: {message}");
-                        E::InvalidSurface
-                    }
-                }),
+                Err(error) => Err(error),
             }
         };
+        // Losing the device runs the user's device-lost callback, which may use this surface, so
+        // the error is handled only now that `presentation` is unlocked.
+        let result = result.map_err(|error| match error {
+            hal::SurfaceError::Outdated
+            | hal::SurfaceError::Lost
+            | hal::SurfaceError::Occluded
+            | hal::SurfaceError::Timeout => E::InvalidSurface,
+            hal::SurfaceError::Device(error) => E::Device(device.handle_hal_error(error)),
+            hal::SurfaceError::Other(message) => {
+                log::error!("surface configuration failed: {message}");
+                E::InvalidSurface
+            }
+        });
         user_callbacks.fire();
 
         result
@@ -1604,7 +1613,7 @@ mod tests {
     fn reflex_validation_before_configuration() {
         let surface = Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
-            config_generation: AtomicU64::new(0),
+            reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: HashMap::default(),
         };
         assert_eq!(surface.reflex_sleep_mode(), wgt::ReflexSleepMode::OFF);

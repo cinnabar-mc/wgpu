@@ -1379,27 +1379,35 @@ impl crate::Surface for super::Surface {
         };
     }
 
-    fn set_reflex_sleep_mode(&self, mode: wgt::ReflexSleepMode) -> Result<(), wgt::ReflexError> {
-        reflex::set_mode(self, mode)
+    fn set_reflex_sleep_mode(
+        &self,
+        device: &super::Device,
+        mode: wgt::ReflexSleepMode,
+    ) -> Result<(), wgt::ReflexError> {
+        reflex::set_mode(self, device, mode)
     }
 
-    fn reflex_sleep_mode(&self) -> wgt::ReflexSleepMode {
-        self.reflex_target.read().applied_mode()
+    fn reflex_sleep_mode(&self, device: &super::Device) -> wgt::ReflexSleepMode {
+        reflex::mode(self, device)
     }
 
-    fn reflex_sleep(&self) -> Result<(), wgt::ReflexError> {
-        reflex::sleep(self)
+    fn reflex_sleep(&self, device: &super::Device) -> Result<(), wgt::ReflexError> {
+        reflex::sleep(self, device)
     }
 
     fn set_reflex_marker(
         &self,
+        device: &super::Device,
         frame_id: u64,
         marker: wgt::ReflexMarker,
     ) -> Result<(), wgt::ReflexError> {
-        reflex::set_marker(self, frame_id, marker)
+        reflex::set_marker(self, device, frame_id, marker)
     }
 
-    fn reflex_timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
-        reflex::timings(self)
+    fn reflex_timings(
+        &self,
+        device: &super::Device,
+    ) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
+        reflex::timings(self, device)
     }
 }

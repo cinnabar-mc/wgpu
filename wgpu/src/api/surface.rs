@@ -81,8 +81,16 @@ impl Surface<'_> {
     /// Sets NVIDIA Reflex scheduling and frame pacing on a configured surface.
     /// Pass [`ReflexSleepMode::OFF`] to disable both.
     ///
+    /// The surface keeps its mode when it is configured again.
+    ///
     /// On DX12, surfaces on the same native device share this setting. The last
-    /// surface to enable it disables it when unconfigured or dropped.
+    /// surface to enable it disables it when unconfigured or dropped. Configuring a
+    /// surface again doesn't restore its mode if the setting was changed through
+    /// another surface since.
+    ///
+    /// This and the other Reflex methods don't wait for a [`configure`](Self::configure)
+    /// call in progress on another thread. Until it finishes, they return
+    /// [`ReflexError::SurfaceUnconfigured`].
     pub fn set_reflex_sleep_mode(&self, mode: ReflexSleepMode) -> Result<(), ReflexError> {
         self.inner.set_reflex_sleep_mode(mode)
     }

@@ -74,6 +74,16 @@ Bottom level categories:
 
 - Support native texture views and distinct samplers, wait for busy WGL contexts and probe Adreno without requesting robust access.
 
+### Bug Fixes
+
+#### General
+
+- Call the device-lost callback without holding surface locks when `Surface::configure` loses the device, so that the callback can use the surface.
+
+#### Vulkan
+
+- Report surfaces as unsupported by the adapters of another `Instance`, instead of querying them through the wrong Vulkan instance.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes

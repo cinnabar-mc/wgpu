@@ -1,6 +1,8 @@
-use wgpu_sync::Arc;
+use core::sync::atomic::Ordering;
 
-use crate::{util::Mutex, *};
+use wgpu_sync::{atomic::AtomicU64, Arc};
+
+use crate::*;
 
 /// Surface texture that can be rendered to.
 /// Result of a successful call to [`Surface::get_current_texture`].
@@ -13,7 +15,8 @@ pub struct SurfaceTexture {
     /// Accessible view of the frame.
     pub texture: Texture,
     pub(crate) presented: bool,
-    pub(crate) reflex_frame_id: Arc<Mutex<Option<u64>>>,
+    /// Zero if unset.
+    pub(crate) reflex_frame_id: Arc<AtomicU64>,
     pub(crate) detail: dispatch::DispatchSurfaceOutputDetail,
 }
 #[cfg(send_sync)]
@@ -28,12 +31,12 @@ impl SurfaceTexture {
     /// best-effort basis. Passing zero clears the ID and disables the markers.
     /// Clones of the same surface texture share this ID.
     pub fn set_reflex_frame_id(&self, frame_id: u64) {
-        *self.reflex_frame_id.lock() = (frame_id != 0).then_some(frame_id);
+        self.reflex_frame_id.store(frame_id, Ordering::Relaxed);
     }
 
     /// Returns the frame ID for automatic Reflex presentation markers, if set.
     pub fn reflex_frame_id(&self) -> Option<u64> {
-        *self.reflex_frame_id.lock()
+        Some(self.reflex_frame_id.load(Ordering::Relaxed)).filter(|&id| id != 0)
     }
 
     #[cfg(custom)]

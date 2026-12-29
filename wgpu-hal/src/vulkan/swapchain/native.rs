@@ -80,6 +80,11 @@ impl Surface for NativeSurface {
         if !adapter.private_caps.can_present {
             return None;
         }
+        // The queries below need a surface and physical device from the same instance.
+        if adapter.instance.raw.handle() != self.instance.raw.handle() {
+            log::debug!("The surface and adapter belong to different Vulkan instances");
+            return None;
+        }
         let queue_family_index = 0; //TODO
         {
             profiling::scope!("vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -426,6 +431,7 @@ pub(crate) struct NativeSwapchain {
 
 impl Drop for NativeSwapchain {
     fn drop(&mut self) {
+        // For a swapchain dropped without a release. The driver signals sleeps for a live swapchain.
         drop(self.reflex.take());
         // Like the fence and semaphores, the kept views are destroyed only after the wait in
         // `release_resources`; the device keeps them until its next one.
@@ -482,6 +488,10 @@ impl Swapchain for NativeSwapchain {
                     .map_err(map_host_device_oom_and_lost_err)
             }
         };
+
+        // The driver signals sleeps for a live swapchain, so finish the last one before this one is
+        // replaced or destroyed.
+        drop(self.reflex.take());
 
         if let Some(fence) = self.fence {
             unsafe { device.shared.raw.destroy_fence(fence, None) }
@@ -565,6 +575,7 @@ impl Swapchain for NativeSwapchain {
         // will block if no image is available
         let (index, suboptimal) = match unsafe {
             profiling::scope!("vkAcquireNextImageKHR");
+            let _synchronized = self.synchronize();
             self.functor.acquire_next_image(
                 self.raw,
                 timeout_ns,
@@ -729,6 +740,7 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
+            let _synchronized = self.synchronize();
             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
@@ -762,6 +774,13 @@ impl Swapchain for NativeSwapchain {
 impl NativeSwapchain {
     pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
         self.raw
+    }
+
+    /// Keeps Reflex calls from using the swapchain while the returned guard is held.
+    fn synchronize(&self) -> impl Sized + '_ {
+        self.reflex
+            .as_ref()
+            .map(|reflex| reflex.synchronize_swapchain())
     }
 
     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {

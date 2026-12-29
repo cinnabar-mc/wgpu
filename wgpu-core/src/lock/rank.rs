@@ -139,6 +139,7 @@ define_lock_ranks! {
         DEVICE_LOST_CLOSURE,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
         STAGING_BUFFER_POOL,
+        SURFACE_REFLEX_DEVICE,
     }
     rank DEVICE_SNATCHABLE_LOCK "Device::snatchable_lock" followed by {
         COMMAND_ALLOCATOR_FREE_PASS_RECORDERS,
@@ -262,6 +263,7 @@ define_lock_ranks! {
     rank RESOURCE_POOL_INNER "ResourcePool::inner" followed by { }
     rank SHARED_TRACKER_INDEX_ALLOCATOR_INNER "SharedTrackerIndexAllocator::inner" followed by { }
     rank STAGING_BUFFER_POOL "Device::staging_buffers" followed by { }
+    rank SURFACE_REFLEX_DEVICE "Surface::reflex_device" followed by { }
     rank TEXTURE_BIND_GROUPS "Texture::bind_groups" followed by { }
     rank TEXTURE_CLEAR_MODE "Texture::clear_mode" followed by { }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by { }

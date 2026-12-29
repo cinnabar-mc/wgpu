@@ -5703,7 +5703,9 @@ impl Device {
         }
 
         // 1) Resolve the GPUDevice device.lost promise.
-        if let Some(device_lost_closure) = self.device_lost_closure.lock().take() {
+        // The closure may call back into wgpu, so it must not run with its own lock held.
+        let device_lost_closure = self.device_lost_closure.lock().take();
+        if let Some(device_lost_closure) = device_lost_closure {
             device_lost_closure(DeviceLostReason::Unknown, message.to_string());
         }
 

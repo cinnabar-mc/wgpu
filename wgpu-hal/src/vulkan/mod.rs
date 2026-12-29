@@ -263,6 +263,14 @@ pub struct Surface {
     inner: Box<dyn swapchain::Surface>,
 }
 
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // Leave the swapchain with the last reference to its Reflex state, which has to be
+        // destroyed first.
+        swapchain::reflex::clear_target(self);
+    }
+}
+
 impl Surface {
     /// Returns the raw Vulkan surface handle.
     ///
@@ -361,9 +369,15 @@ impl Surface {
     /// [`vk::SwapchainCreateInfoKHR`] used by the next configuration of this surface.
     ///
     /// This supports swapchain extensions that `wgpu-hal` has no dedicated support
-    /// for. One example is `VkSwapchainLatencyCreateInfoNV` from [VK_NV_low_latency2].
+    /// for. One example is `VkSwapchainPresentBarrierCreateInfoNV` from
+    /// [VK_NV_present_barrier].
     /// The device extension itself must be enabled at device creation, for example
     /// with [`Adapter::open_with_callback()`](super::vulkan::Adapter::open_with_callback).
+    ///
+    /// `wgpu-hal` enables [VK_NV_low_latency2] itself where it is supported, and then adds a
+    /// `VkSwapchainLatencyCreateInfoNV` to every swapchain. If `chain` contains that struct,
+    /// it is used instead. With `latencyModeEnable` set to `VK_FALSE`, the surface doesn't
+    /// support the Reflex methods of [`crate::Surface`] until it is configured again.
     ///
     /// The next configuration consumes the chain. A later call replaces a chain that
     /// hasn't been consumed yet. If the surface is dropped first, the chain is
@@ -384,6 +398,7 @@ impl Surface {
     /// - If the surface isn't a native Vulkan surface, such as a DXGI surface.
     ///
     /// [VK_NV_low_latency2]: https://registry.khronos.org/vulkan/specs/latest/man/html/VK_NV_low_latency2.html
+    /// [VK_NV_present_barrier]: https://registry.khronos.org/vulkan/specs/latest/man/html/VK_NV_present_barrier.html
     #[track_caller]
     pub unsafe fn set_next_swapchain_create_chain(&self, chain: *mut c_void) {
         let surface = self
@@ -709,6 +724,10 @@ struct DeviceShared {
     /// Views of released swapchain images, and their framebuffers, that a dropped swapchain
     /// could not destroy; the next release on this device or the device's drop destroys them.
     retired_swapchain_views: Mutex<Vec<RetiredSwapchainView>>,
+    /// Reflex sleep semaphores whose signal hadn't arrived when their swapchain was released.
+    /// Creating another Reflex swapchain destroys those that are done, and the device's drop
+    /// destroys the rest.
+    retired_sleep_semaphores: Mutex<Vec<swapchain::reflex::RetiredSleepSemaphore>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     /// Held across the calls named by [`Workarounds::SERIALIZE_SHADER_COMPILATION`] on drivers
     /// with unsafe concurrent compiles.
@@ -737,6 +756,7 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        self.destroy_retired_sleep_semaphores();
         for raw in self.framebuffers.get_mut().drain() {
             unsafe { self.raw.destroy_framebuffer(raw, None) };
         }
@@ -1882,8 +1902,10 @@ impl Queue {
     ///
     /// This supports submission extensions that `wgpu-hal` has no dedicated support
     /// for. One example is `VkLatencySubmissionPresentIdNV` from `VK_NV_low_latency2`.
-    /// The device extension itself must be enabled at device creation, for example
-    /// with [`Adapter::open_with_callback()`](super::vulkan::Adapter::open_with_callback).
+    /// `wgpu-hal` enables that device extension itself where it is supported, but doesn't
+    /// tag submissions with present IDs. Other extensions must be enabled at device
+    /// creation, for example with
+    /// [`Adapter::open_with_callback()`](super::vulkan::Adapter::open_with_callback).
     ///
     /// The next submission on this queue consumes the chain, and a later call
     /// replaces a chain that hasn't been submitted yet. One `wgpu` or `wgpu-core`

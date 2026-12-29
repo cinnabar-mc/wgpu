@@ -826,27 +826,54 @@ pub trait Surface: WasmNotSendSync {
     /// [`self.acquire_texture`]: Surface::acquire_texture
     unsafe fn discard_texture(&self, texture: <Self::A as Api>::SurfaceTexture);
 
-    fn set_reflex_sleep_mode(&self, _mode: wgt::ReflexSleepMode) -> Result<(), wgt::ReflexError> {
+    /// Sets the NVIDIA Reflex mode of a surface configured for `device`.
+    ///
+    /// The Reflex calls may run concurrently with every other call on this surface. They must
+    /// return [`SurfaceUnconfigured`] without reaching the driver unless the surface is
+    /// configured for `device`, so that [`DeviceLost`] always means `device` was lost.
+    ///
+    /// [`DeviceLost`]: wgt::ReflexError::DeviceLost
+    /// [`SurfaceUnconfigured`]: wgt::ReflexError::SurfaceUnconfigured
+    fn set_reflex_sleep_mode(
+        &self,
+        _device: &<Self::A as Api>::Device,
+        _mode: wgt::ReflexSleepMode,
+    ) -> Result<(), wgt::ReflexError> {
         Err(wgt::ReflexError::Unsupported)
     }
 
-    fn reflex_sleep_mode(&self) -> wgt::ReflexSleepMode {
+    /// Returns the current NVIDIA Reflex mode, or [`OFF`](wgt::ReflexSleepMode::OFF) if the
+    /// surface isn't configured for `device`.
+    fn reflex_sleep_mode(&self, _device: &<Self::A as Api>::Device) -> wgt::ReflexSleepMode {
         wgt::ReflexSleepMode::OFF
     }
 
-    fn reflex_sleep(&self) -> Result<(), wgt::ReflexError> {
+    /// Blocks until NVIDIA Reflex allows the next frame to begin.
+    ///
+    /// See [`set_reflex_sleep_mode`](Surface::set_reflex_sleep_mode) for the meaning of `device`.
+    fn reflex_sleep(&self, _device: &<Self::A as Api>::Device) -> Result<(), wgt::ReflexError> {
         Err(wgt::ReflexError::Unsupported)
     }
 
+    /// Records an NVIDIA Reflex marker for a nonzero frame ID.
+    ///
+    /// See [`set_reflex_sleep_mode`](Surface::set_reflex_sleep_mode) for the meaning of `device`.
     fn set_reflex_marker(
         &self,
+        _device: &<Self::A as Api>::Device,
         _frame_id: u64,
         _marker: wgt::ReflexMarker,
     ) -> Result<(), wgt::ReflexError> {
         Err(wgt::ReflexError::Unsupported)
     }
 
-    fn reflex_timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
+    /// Returns recent frame timings reported by the NVIDIA driver.
+    ///
+    /// See [`set_reflex_sleep_mode`](Surface::set_reflex_sleep_mode) for the meaning of `device`.
+    fn reflex_timings(
+        &self,
+        _device: &<Self::A as Api>::Device,
+    ) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
         Err(wgt::ReflexError::Unsupported)
     }
 }
