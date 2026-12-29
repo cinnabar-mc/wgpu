@@ -47,7 +47,7 @@ Bottom level categories:
 #### General
 
 - Cinnabar reports device loss during polling, recovers from staging and bind group allocation failures, and reuses staging buffers and pass recordings.
-- `StoreOp::Discard` now resets every array layer of an attachment and is respected by command buffers that were already finished. It keeps the contents of textures imported from `hal`, which cannot be zeroed.
+- `StoreOp::Discard` now resets every array layer of an attachment, is respected by command buffers that were already finished, and works on textures imported from `hal`.
 
 #### naga
 

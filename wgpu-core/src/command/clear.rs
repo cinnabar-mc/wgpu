@@ -395,11 +395,25 @@ pub(crate) fn clear_texture<T: TextureTrackerSetSingle>(
         ),
         TextureClearMode::Surface { .. } => {
             drop(clear_mode);
-            clear_texture_via_render_passes(dst_texture, range, true, encoder, instance_flags)?
+            clear_texture_via_render_passes(
+                dst_texture,
+                range,
+                depth_slice,
+                true,
+                encoder,
+                instance_flags,
+            )?
         }
         TextureClearMode::RenderPass { is_color, .. } => {
             drop(clear_mode);
-            clear_texture_via_render_passes(dst_texture, range, is_color, encoder, instance_flags)?
+            clear_texture_via_render_passes(
+                dst_texture,
+                range,
+                depth_slice,
+                is_color,
+                encoder,
+                instance_flags,
+            )?
         }
         TextureClearMode::None => {
             return Err(ClearError::NoValidTextureClearMode(
@@ -534,17 +548,31 @@ fn clear_texture_via_buffer_copies(
 fn clear_texture_via_render_passes(
     dst_texture: &Texture,
     range: TextureInitRange,
+    depth_slice: Option<u32>,
     is_color: bool,
     encoder: &mut dyn hal::DynCommandEncoder,
     instance_flags: wgt::InstanceFlags,
 ) -> Result<(), ClearError> {
-    assert_eq!(dst_texture.desc.dimension, wgt::TextureDimension::D2);
+    let is_3d = dst_texture.desc.dimension == wgt::TextureDimension::D3;
+    assert!(is_3d || depth_slice.is_none());
 
     let clear_mode = dst_texture.clear_mode.read();
 
     for mip_level in range.mip_range {
-        for depth_or_layer in range.layer_range.clone() {
-            for (aspect, view) in clear_mode.render_pass_views(mip_level, depth_or_layer) {
+        let depth_slices = match depth_slice {
+            Some(slice) => slice..slice + 1,
+            None if is_3d => {
+                let mip_size = dst_texture.desc.mip_level_size(mip_level).unwrap();
+                0..mip_size.depth_or_array_layers
+            }
+            None => 0..1,
+        };
+        let layers_and_slices = range
+            .layer_range
+            .clone()
+            .flat_map(|layer| depth_slices.clone().map(move |slice| (layer, slice)));
+        for (layer, slice) in layers_and_slices {
+            for (aspect, view) in clear_mode.render_pass_views(mip_level, layer) {
                 let extent = dst_texture
                     .desc
                     .compute_render_extent(mip_level, aspect.to_plane());
@@ -555,7 +583,7 @@ fn clear_texture_via_render_passes(
                             view,
                             usage: wgt::TextureUses::COLOR_TARGET,
                         },
-                        depth_slice: None,
+                        depth_slice: is_3d.then_some(slice),
                         resolve_target: None,
                         ops: hal::AttachmentOps::STORE | hal::AttachmentOps::LOAD_CLEAR,
                         clear_value: wgt::Color::TRANSPARENT,

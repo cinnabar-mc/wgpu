@@ -1673,13 +1673,26 @@ impl Device {
             }
         };
 
+        // Attachments can be discarded, and have to be zeroed before they are read again.
+        let clear_mode = if desc.usage.contains(wgt::TextureUsages::RENDER_ATTACHMENT) {
+            match self.create_render_pass_clear_mode(hal_texture.as_ref(), desc) {
+                Ok(clear_mode) => clear_mode,
+                Err(error) => {
+                    unsafe { self.raw().destroy_texture(hal_texture) };
+                    return Err(error.into());
+                }
+            }
+        } else {
+            resource::TextureClearMode::None
+        };
+
         let texture = Texture::new(
             self,
             resource::TextureInner::Native { raw: hal_texture },
             conv::map_texture_usage(desc.usage, desc.format.into(), format_features.flags),
             desc,
             format_features,
-            resource::TextureClearMode::None,
+            clear_mode,
             !cleared, // inverted so it marks the tracker properly
             self.resolve_texture_binding_view_dimension(desc),
         );
@@ -2177,6 +2190,47 @@ impl Device {
         }
     }
 
+    /// Creates the views for zeroing `raw_texture`, a render attachment, with render passes.
+    fn create_render_pass_clear_mode(
+        &self,
+        raw_texture: &dyn hal::DynTexture,
+        desc: &resource::TextureDescriptor,
+    ) -> Result<resource::TextureClearMode, DeviceError> {
+        let (is_color, usage) = if desc.format.is_depth_stencil_format() {
+            (
+                false,
+                wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE,
+            )
+        } else {
+            (true, wgt::TextureUses::COLOR_TARGET)
+        };
+
+        let clear_label = hal_label(
+            Some("(wgpu internal) clear texture view"),
+            self.instance_flags,
+        );
+
+        let clear_views = resource::ClearViews::new(
+            clear_label,
+            usage,
+            desc.format,
+            match desc.dimension {
+                wgt::TextureDimension::D3 => TextureViewDimension::D3,
+                _ => TextureViewDimension::D2,
+            },
+            desc.mip_level_count,
+            desc.array_layer_count(),
+            |desc| {
+                unsafe { self.raw().create_texture_view(raw_texture, desc) }
+                    .map_err(|e| self.handle_hal_error(e))
+            },
+        )?;
+        Ok(resource::TextureClearMode::RenderPass {
+            clear_views,
+            is_color,
+        })
+    }
+
     fn create_texture_inner(
         self: &Arc<Self>,
         desc: &resource::TextureDescriptor,
@@ -2208,35 +2262,7 @@ impl Device {
             || hal_usage.contains(wgt::TextureUses::COLOR_TARGET)
                 && desc.dimension == wgt::TextureDimension::D2
         {
-            let (is_color, usage) = if desc.format.is_depth_stencil_format() {
-                (
-                    false,
-                    wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE,
-                )
-            } else {
-                (true, wgt::TextureUses::COLOR_TARGET)
-            };
-
-            let clear_label = hal_label(
-                Some("(wgpu internal) clear texture view"),
-                self.instance_flags,
-            );
-
-            let clear_views = resource::ClearViews::new(
-                clear_label,
-                usage,
-                desc.format,
-                desc.mip_level_count,
-                desc.size.depth_or_array_layers,
-                |desc| {
-                    unsafe { self.raw().create_texture_view(raw_texture.as_ref(), desc) }
-                        .map_err(|e| self.handle_hal_error(e))
-                },
-            )?;
-            resource::TextureClearMode::RenderPass {
-                clear_views,
-                is_color,
-            }
+            self.create_render_pass_clear_mode(raw_texture.as_ref(), desc)?
         } else {
             resource::TextureClearMode::BufferCopy
         };

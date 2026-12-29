@@ -1792,6 +1792,8 @@ impl TextureInner {
 ///
 /// Multi-planar textures have a clear view per plane. The number of views is (mip level
 /// count) * (array layer count) * (plane count).
+///
+/// 3D textures have a clear view per mip level, which covers all of its depth slices.
 #[derive(Debug)]
 pub struct ClearViews {
     views: SmallVec<[Box<dyn hal::DynTextureView>; 1]>,
@@ -1807,6 +1809,7 @@ impl ClearViews {
         label: hal::Label<'_>,
         usage: wgt::TextureUses,
         format: wgt::TextureFormat,
+        dimension: wgt::TextureViewDimension,
         mip_level_count: u32,
         array_layer_count: u32,
         mut create_view: impl FnMut(
@@ -1830,7 +1833,7 @@ impl ClearViews {
                     let desc = hal::TextureViewDescriptor {
                         label,
                         format: format.aspect_specific_format(aspect).unwrap(),
-                        dimension: wgt::TextureViewDimension::D2,
+                        dimension,
                         usage,
                         range: wgt::ImageSubresourceRange {
                             aspect,

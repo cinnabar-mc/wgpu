@@ -1471,8 +1471,8 @@ fn planar_copy_texture_buffer() {
     );
 }
 
-/// Discarded contents have to be zeroed before they are read again, but textures imported from
-/// `hal` cannot be zeroed. Ensures that using them after a discard is still possible.
+/// Discarded contents have to be zeroed before they are read again. Ensures that this is
+/// possible for textures imported from `hal`.
 #[test]
 fn use_after_discarding_imported_texture() {
     use wgpu_hal::Device as _;

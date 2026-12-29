@@ -65,6 +65,8 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         DISCARDING_DEPTH_TARGET_RESETS_TEXTURE_INIT_STATE_DEPTH32FLOAT_STENCIL8,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_AT_NONZERO_MIP_AND_LAYER,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_TEST,
+        DISCARDING_IMPORTED_3D_TARGET_RESETS_ONLY_ITS_DEPTH_SLICE,
+        DISCARDING_IMPORTED_TARGET_RESETS_TEXTURE_INIT_STATE,
         DISCARDING_MULTIVIEW_COLOR_TARGET_RESETS_EVERY_LAYER,
         DISCARDING_MULTIVIEW_DEPTH_TARGET_RESETS_EVERY_LAYER,
         DISCARDING_TARGET_USED_BY_FINISHED_COMMAND_BUFFER,
@@ -73,6 +75,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         RENDER_PASS_STORE_INITS_ONLY_TARGET_COLOR_SUBRESOURCE,
         RENDER_PASS_STORE_INITS_ONLY_TARGET_DEPTH_STENCIL_SUBRESOURCE,
         RENDER_PASS_STORE_TO_3D_DEPTH_SLICE_INITS_OTHER_SLICES,
+        STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS,
         WRITE_TEXTURE_PLANE0_LEAVES_PLANE1_UNINIT_NV12,
         WRITE_TEXTURE_PLANE0_LEAVES_PLANE1_UNINIT_P010,
         WRITE_TEXTURE_PLANE1_LEAVES_PLANE0_UNINIT_NV12,
@@ -1266,7 +1269,44 @@ static DISCARDING_TARGET_USED_BY_FINISHED_COMMAND_BUFFER: GpuTestConfiguration =
                 TextureFormat::Rgba8Unorm,
                 TextureFormat::Depth32FloatStencil8,
             ] {
-                check_discard_of_every_layer(&ctx, format, 1).await;
+                check_discard_of_every_layer(&ctx, format, 1, TextureSource::Wgpu).await;
+            }
+        });
+
+// Checks that discarded textures are also zeroed if they were imported from `hal`.
+#[apply(gpu_test!)]
+static DISCARDING_IMPORTED_TARGET_RESETS_TEXTURE_INIT_STATE: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .features(Features::DEPTH32FLOAT_STENCIL8)
+                .downlevel_flags(DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES)
+                .skip(FailureCase::backend(!IMPORT_BACKENDS))
+                .skip(FailureCase::molten_vk()),
+        )
+        .run_async(|ctx| async move {
+            for format in [
+                TextureFormat::Rgba8Unorm,
+                TextureFormat::Depth32FloatStencil8,
+            ] {
+                check_discard_of_every_layer(&ctx, format, 1, TextureSource::Hal).await;
+            }
+        });
+
+// As above, for a 3D texture that cannot be zeroed by copies, since it lacks `COPY_DST`.
+#[apply(gpu_test!)]
+static DISCARDING_IMPORTED_3D_TARGET_RESETS_ONLY_ITS_DEPTH_SLICE: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .skip(FailureCase::backend(!IMPORT_BACKENDS))
+                .skip(FailureCase::molten_vk()),
+        )
+        .run_async(|ctx| async move {
+            for load in [LoadOp::Clear(Color::WHITE), dont_care()] {
+                for reload in [false, true] {
+                    check_discard_of_imported_depth_slice(&ctx, load, reload).await;
+                }
             }
         });
 
@@ -1281,11 +1321,15 @@ static DISCARDING_MULTIVIEW_COLOR_TARGET_RESETS_EVERY_LAYER: GpuTestConfiguratio
                     max_multiview_view_count: 2,
                     ..Limits::defaults()
                 })
+                .skip(FailureCase::backend(!IMPORT_BACKENDS))
+                .skip(FailureCase::molten_vk())
                 // llvmpipe crashes when it poisons a discarded color target with several layers.
                 .skip(FailureCase::lvp_poison_memory("")),
         )
         .run_async(|ctx| async move {
-            check_discard_of_every_layer(&ctx, TextureFormat::Rgba8Unorm, 2).await;
+            for source in [TextureSource::Wgpu, TextureSource::Hal] {
+                check_discard_of_every_layer(&ctx, TextureFormat::Rgba8Unorm, 2, source).await;
+            }
         });
 
 // As above, for depth/stencil targets.
@@ -1299,21 +1343,138 @@ static DISCARDING_MULTIVIEW_DEPTH_TARGET_RESETS_EVERY_LAYER: GpuTestConfiguratio
                 .limits(Limits {
                     max_multiview_view_count: 2,
                     ..Limits::defaults()
-                }),
+                })
+                .skip(FailureCase::backend(!IMPORT_BACKENDS))
+                .skip(FailureCase::molten_vk()),
         )
         .run_async(|ctx| async move {
-            check_discard_of_every_layer(&ctx, TextureFormat::Depth32FloatStencil8, 2).await;
+            let format = TextureFormat::Depth32FloatStencil8;
+            for source in [TextureSource::Wgpu, TextureSource::Hal] {
+                check_discard_of_every_layer(&ctx, format, 2, source).await;
+            }
         });
 
-async fn check_discard_of_every_layer(ctx: &TestingContext, format: TextureFormat, layers: u32) {
+/// Where a texture comes from.
+#[derive(Clone, Copy, Debug)]
+enum TextureSource {
+    Wgpu,
+    /// Created by `hal` and imported with [`Device::create_texture_from_hal`].
+    Hal,
+}
+
+/// The backends that [`TextureSource::Hal`] supports. It does not support Vulkan on macOS.
+const IMPORT_BACKENDS: Backends = Backends::VULKAN
+    .union(Backends::DX12)
+    .union(Backends::METAL);
+
+impl TextureSource {
+    fn create_texture(self, ctx: &TestingContext, desc: &TextureDescriptor) -> Texture {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn import<A: hal::Api>(ctx: &TestingContext, desc: &TextureDescriptor) -> Texture {
+            use hal::Device as _;
+
+            let attachment_uses = if desc.format.is_depth_stencil_format() {
+                TextureUses::DEPTH_READ
+                    | TextureUses::DEPTH_WRITE
+                    | TextureUses::STENCIL_READ
+                    | TextureUses::STENCIL_WRITE
+            } else {
+                TextureUses::COLOR_TARGET
+            };
+            assert_eq!(
+                desc.usage,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC
+            );
+            let hal_desc = hal::TextureDescriptor {
+                label: desc.label,
+                size: desc.size,
+                mip_level_count: desc.mip_level_count,
+                sample_count: desc.sample_count,
+                dimension: desc.dimension,
+                format: desc.format,
+                usage: attachment_uses | TextureUses::COPY_SRC,
+                memory_flags: hal::MemoryFlags::empty(),
+                view_formats: desc.view_formats.to_vec(),
+                texture_binding_view_dimension: desc.texture_binding_view_dimension,
+            };
+            // SAFETY: The texture is created on this device and matches `desc`. All tests
+            // fill it before they read it.
+            unsafe {
+                let texture = ctx
+                    .device
+                    .as_hal::<A>()
+                    .unwrap()
+                    .create_texture(&hal_desc)
+                    .unwrap();
+                ctx.device.create_texture_from_hal::<A>(
+                    texture,
+                    desc,
+                    TextureUses::UNINITIALIZED,
+                    true,
+                )
+            }
+        }
+
+        match (self, ctx.adapter_info.backend) {
+            (Self::Wgpu, _) => ctx.device.create_texture(desc),
+            #[cfg(not(any(target_vendor = "apple", target_arch = "wasm32")))]
+            (Self::Hal, Backend::Vulkan) => import::<hal::api::Vulkan>(ctx, desc),
+            #[cfg(windows)]
+            (Self::Hal, Backend::Dx12) => import::<hal::api::Dx12>(ctx, desc),
+            #[cfg(target_vendor = "apple")]
+            (Self::Hal, Backend::Metal) => import::<hal::api::Metal>(ctx, desc),
+            (Self::Hal, backend) => unreachable!("not in `IMPORT_BACKENDS`: {backend}"),
+        }
+    }
+}
+
+fn dont_care<V>() -> LoadOp<V> {
+    // SAFETY: The tests do not read the contents before they are discarded or cleared.
+    LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
+}
+
+/// The load ops of a pass that discards its attachments.
+#[derive(Clone, Copy, Debug)]
+struct DiscardLoadOps {
+    color: LoadOp<Color>,
+    depth: LoadOp<f32>,
+    stencil: LoadOp<u32>,
+}
+
+impl DiscardLoadOps {
+    /// Clears to values other than zero.
+    const FILL: Self = Self {
+        color: LoadOp::Clear(Color::WHITE),
+        depth: LoadOp::Clear(1.0),
+        stencil: LoadOp::Clear(0xff),
+    };
+}
+
+async fn check_discard_of_every_layer(
+    ctx: &TestingContext,
+    format: TextureFormat,
+    layers: u32,
+    source: TextureSource,
+) {
     for next_use in [
         UseAfterDiscard::SameEncoderReads,
         UseAfterDiscard::FinishedBufferReads,
         UseAfterDiscard::FinishedBufferOverwrites,
     ] {
-        // Depth and stencil discards are tracked separately if their load ops differ.
-        for stencil_load in [LoadOp::Clear(0xff), LoadOp::Load] {
-            check_use_after_discard(ctx, format, layers, stencil_load, next_use).await;
+        for load in [
+            DiscardLoadOps::FILL,
+            DiscardLoadOps {
+                color: dont_care(),
+                depth: dont_care(),
+                stencil: dont_care(),
+            },
+            // Depth and stencil discards are tracked separately if their load ops differ.
+            DiscardLoadOps {
+                stencil: LoadOp::Load,
+                ..DiscardLoadOps::FILL
+            },
+        ] {
+            check_use_after_discard(ctx, format, layers, source, load, next_use).await;
         }
     }
 }
@@ -1322,24 +1483,28 @@ async fn check_use_after_discard(
     ctx: &TestingContext,
     format: TextureFormat,
     layers: u32,
-    stencil_load: LoadOp<u32>,
+    source: TextureSource,
+    discard_load: DiscardLoadOps,
     next_use: UseAfterDiscard,
 ) {
-    let texture = ctx.device.create_texture(&TextureDescriptor {
-        label: Some("Discarded target"),
-        size: Extent3d {
-            width: 64,
-            height: 64,
-            depth_or_array_layers: layers,
+    let texture = source.create_texture(
+        ctx,
+        &TextureDescriptor {
+            label: Some("Discarded target"),
+            size: Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
+    );
     let view = texture.create_view(&TextureViewDescriptor {
         dimension: (layers > 1).then_some(TextureViewDimension::D2Array),
         ..Default::default()
@@ -1347,25 +1512,25 @@ async fn check_use_after_discard(
     let readback = ReadbackBuffers::new(&ctx.device, &texture);
 
     let new_encoder = || ctx.device.create_command_encoder(&Default::default());
-    let fill = |encoder: &mut CommandEncoder, stencil_load, store| {
+    let pass = |encoder: &mut CommandEncoder, load: DiscardLoadOps, store| {
         let is_color = !format.is_depth_stencil_format();
         let color = is_color.then_some(RenderPassColorAttachment {
             view: &view,
             depth_slice: None,
             resolve_target: None,
             ops: Operations {
-                load: LoadOp::Clear(Color::WHITE),
+                load: load.color,
                 store,
             },
         });
         let depth_stencil = (!is_color).then_some(RenderPassDepthStencilAttachment {
             view: &view,
             depth_ops: Some(Operations {
-                load: LoadOp::Clear(1.0),
+                load: load.depth,
                 store,
             }),
             stencil_ops: Some(Operations {
-                load: stencil_load,
+                load: load.stencil,
                 store,
             }),
         });
@@ -1379,18 +1544,18 @@ async fn check_use_after_discard(
     };
 
     let mut encoder = new_encoder();
-    fill(&mut encoder, LoadOp::Clear(0xff), StoreOp::Store);
+    pass(&mut encoder, DiscardLoadOps::FILL, StoreOp::Store);
     ctx.queue.submit([encoder.finish()]);
 
     let mut encoder = new_encoder();
     let mut command_buffers = Vec::new();
-    fill(&mut encoder, stencil_load, StoreOp::Discard);
+    pass(&mut encoder, discard_load, StoreOp::Discard);
     if next_use != UseAfterDiscard::SameEncoderReads {
         command_buffers.push(encoder.finish());
         encoder = new_encoder();
     }
     if next_use == UseAfterDiscard::FinishedBufferOverwrites {
-        fill(&mut encoder, LoadOp::Clear(0xff), StoreOp::Store);
+        pass(&mut encoder, DiscardLoadOps::FILL, StoreOp::Store);
         command_buffers.push(encoder.finish());
         ctx.queue.submit(command_buffers.drain(..));
         encoder = new_encoder();
@@ -1417,12 +1582,159 @@ async fn check_use_after_discard(
             let mut texels = contents.subresource(0, layer).chunks(expected.len());
             assert!(
                 texels.all(|texel| texel == expected),
-                "expected layer {layer} of {layers} of {format:?} {aspect:?} to be {expected:?}, \
-                 with {next_use:?} and stencil {stencil_load:?}"
+                "expected layer {layer} of {layers} of {source:?} {format:?} {aspect:?} to be \
+                 {expected:?}, with {next_use:?} after {discard_load:?}"
             );
         }
     }
 }
+
+/// Fills an imported 3D texture, discards its second depth slice and checks that only this
+/// slice is zeroed. If `reload` is set, a pass in the same encoder loads the slice first.
+async fn check_discard_of_imported_depth_slice(
+    ctx: &TestingContext,
+    discard_load: LoadOp<Color>,
+    reload: bool,
+) {
+    let texture = TextureSource::Hal.create_texture(
+        ctx,
+        &TextureDescriptor {
+            label: Some("Discarded 3D target"),
+            size: Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 3,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D3,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        },
+    );
+    let view = texture.create_view(&Default::default());
+    let readback = ReadbackBuffers::new(&ctx.device, &texture);
+    let pass = |encoder: &mut CommandEncoder, slice, load, store| {
+        encoder.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &view,
+                depth_slice: Some(slice),
+                resolve_target: None,
+                ops: Operations { load, store },
+            })],
+            ..Default::default()
+        });
+    };
+
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    for slice in 0..3 {
+        pass(
+            &mut encoder,
+            slice,
+            LoadOp::Clear(Color::WHITE),
+            StoreOp::Store,
+        );
+    }
+    ctx.queue.submit([encoder.finish()]);
+
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    pass(&mut encoder, 1, discard_load, StoreOp::Discard);
+    if reload {
+        pass(&mut encoder, 1, LoadOp::Load, StoreOp::Store);
+    }
+    ctx.queue.submit([encoder.finish()]);
+
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    ctx.queue.submit([encoder.finish()]);
+
+    let contents = readback.retrieve(ctx, TextureAspect::All).await;
+    for (slice, expected) in [(0, 0xff), (1, 0), (2, 0xff)] {
+        assert!(
+            contents
+                .subresource(0, slice)
+                .iter()
+                .all(|&b| b == expected),
+            "expected slice {slice} to be {expected}, with {discard_load:?} and reload {reload}"
+        );
+    }
+}
+
+// Checks that a stored depth or stencil aspect is kept if the pass clears it but does not care
+// about the previous contents of the other aspect.
+#[apply(gpu_test!)]
+static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .features(Features::DEPTH32FLOAT_STENCIL8)
+                .downlevel_flags(DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES),
+        )
+        .run_async(|ctx| async move {
+            for (depth, stencil, aspect, expected) in [
+                (
+                    LoadOp::Clear(1.0),
+                    dont_care(),
+                    TextureAspect::DepthOnly,
+                    &1.0f32.to_le_bytes()[..],
+                ),
+                (
+                    dont_care(),
+                    LoadOp::Clear(0xff),
+                    TextureAspect::StencilOnly,
+                    &[0xff],
+                ),
+            ] {
+                let texture = ctx.device.create_texture(&TextureDescriptor {
+                    label: Some("Depth/stencil target"),
+                    size: Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Depth32FloatStencil8,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let readback = ReadbackBuffers::new(&ctx.device, &texture);
+
+                let mut encoder = ctx.device.create_command_encoder(&Default::default());
+                encoder.begin_render_pass(&RenderPassDescriptor {
+                    depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                        view: &texture.create_view(&Default::default()),
+                        depth_ops: Some(Operations {
+                            load: depth,
+                            store: StoreOp::Store,
+                        }),
+                        stencil_ops: Some(Operations {
+                            load: stencil,
+                            store: StoreOp::Store,
+                        }),
+                    }),
+                    ..Default::default()
+                });
+                ctx.queue.submit([encoder.finish()]);
+
+                let mut encoder = ctx.device.create_command_encoder(&Default::default());
+                readback.copy_from(&ctx.device, &mut encoder, &texture);
+                ctx.queue.submit([encoder.finish()]);
+
+                let contents = readback.retrieve(&ctx, aspect).await;
+                assert!(
+                    contents
+                        .all()
+                        .chunks(expected.len())
+                        .all(|texel| texel == expected),
+                    "expected {aspect:?} to be {expected:?}"
+                );
+            }
+        });
 
 #[apply(gpu_test!)]
 static DISCARDING_DEPTH_TARGET_AT_NONZERO_MIP_AND_LAYER: GpuTestConfiguration =
