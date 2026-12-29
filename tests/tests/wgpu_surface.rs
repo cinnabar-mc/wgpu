@@ -210,12 +210,17 @@ mod native {
     }
 
     /// Vulkan forbids querying a surface with a physical device of another instance.
-    fn reflex_other_instance(
-        event_loop: &ActiveEventLoop,
-        instance: &wgpu::Instance,
-    ) -> Completion {
+    fn reflex_other_instance(event_loop: &ActiveEventLoop, _: &wgpu::Instance) -> Completion {
+        let create_instance = || {
+            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+                event_loop.owned_display_handle(),
+            ));
+            // DXGI swapchains work with the adapters of any instance.
+            desc.backend_options.vulkan.swapchain_kind = wgpu::VulkanSwapchainKind::Native;
+            wgpu::Instance::new(desc)
+        };
+        let (instance, other) = (create_instance(), create_instance());
         let surface = instance.create_surface(create_window(event_loop)).unwrap();
-        let other = create_instance(event_loop);
         let mut result = Completion::ignored_with("no Vulkan adapter");
         for adapter in pollster::block_on(other.enumerate_adapters(wgpu::Backends::VULKAN)) {
             assert_eq!(

@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{ptr, sync::atomic::Ordering, time::Duration};
 
-use wgpu_sync::atomic::{AtomicU64, AtomicU8};
+use wgpu_sync::atomic::AtomicU64;
 
 use crate::TlasInstance;
 
@@ -18,32 +18,7 @@ pub struct Api;
 #[derive(Debug)]
 pub struct Context {
     options: Arc<wgt::NoopBackendOptions>,
-    /// The [`DeviceCall`] that fails, or 0. A `Mutex` would only be `Sync` with `std`.
-    lost_in: AtomicU8,
 }
-
-/// A device call that can be made to fail with [`Context::lose_in`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceCall {
-    Wait = 1,
-    GetFenceValue,
-    MapBuffer,
-}
-
-impl Context {
-    /// Makes `call` report from now on that this device is lost, to test how that is handled.
-    pub fn lose_in(&self, call: DeviceCall) {
-        self.lost_in.store(call as u8, Ordering::Release);
-    }
-
-    fn check(&self, call: DeviceCall) -> DeviceResult<()> {
-        if self.lost_in.load(Ordering::Acquire) == call as u8 {
-            return Err(crate::DeviceError::Lost);
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug)]
 pub struct Encoder;
 #[derive(Debug)]
@@ -123,10 +98,7 @@ impl crate::Instance for Context {
     unsafe fn init(desc: &crate::InstanceDescriptor<'_>) -> Result<Self, crate::InstanceError> {
         let options = Arc::new(desc.backend_options.noop.clone());
         if options.enable {
-            Ok(Context {
-                options,
-                lost_in: AtomicU8::default(),
-            })
+            Ok(Context { options })
         } else {
             Err(crate::InstanceError::new(String::from(
                 "noop backend disabled because NoopBackendOptions::enable is false",
@@ -140,7 +112,6 @@ impl crate::Instance for Context {
     ) -> Result<Context, crate::InstanceError> {
         Ok(Context {
             options: Arc::clone(&self.options),
-            lost_in: AtomicU8::default(),
         })
     }
     unsafe fn enumerate_adapters(
@@ -177,7 +148,6 @@ impl crate::Instance for Context {
         vec![crate::ExposedAdapter {
             adapter: Context {
                 options: Arc::clone(&self.options),
-                lost_in: AtomicU8::default(),
             },
             info,
             features,
@@ -261,11 +231,9 @@ impl crate::Adapter for Context {
         Ok(crate::OpenDevice {
             device: Context {
                 options: Arc::clone(&self.options),
-                lost_in: AtomicU8::default(),
             },
             queue: Context {
                 options: Arc::clone(&self.options),
-                lost_in: AtomicU8::default(),
             },
         })
     }
@@ -352,7 +320,6 @@ impl crate::Device for Context {
         buffer: &Buffer,
         range: crate::MemoryRange,
     ) -> DeviceResult<crate::BufferMapping> {
-        self.check(DeviceCall::MapBuffer)?;
         // Safety: the `wgpu-core` validation layer will prevent any user-accessible aliasing
         // mappings from being created, so we don’t need to perform any checks here, except for
         // bounds checks on the range which are built into `get_slice_ptr()`.
@@ -471,7 +438,6 @@ impl crate::Device for Context {
     }
     unsafe fn destroy_fence(&self, fence: Fence) {}
     unsafe fn get_fence_value(&self, fence: &Fence) -> DeviceResult<crate::FenceValue> {
-        self.check(DeviceCall::GetFenceValue)?;
         Ok(fence.value.load(Ordering::Acquire))
     }
     unsafe fn wait(
@@ -480,7 +446,6 @@ impl crate::Device for Context {
         value: crate::FenceValue,
         timeout: Option<Duration>,
     ) -> DeviceResult<bool> {
-        self.check(DeviceCall::Wait)?;
         // The relevant commands must have already been submitted, and noop-backend commands are
         // executed synchronously, so there is no waiting — either it is already done,
         // or this method was called incorrectly.

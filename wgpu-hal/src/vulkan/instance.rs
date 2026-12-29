@@ -11,7 +11,7 @@ use arrayvec::ArrayVec;
 use ash::{ext, khr, vk};
 use wgpu_sync::RwLock;
 
-use super::swapchain::reflex::{self, VulkanReflexSurfaceState};
+use super::swapchain::reflex::{swapchain_state, SurfaceReflex};
 
 /// Name of the `VK_OHOS_surface` extension. Used with [`super::Instance::create_surface_ohos`].
 #[cfg(target_env = "ohos")]
@@ -727,10 +727,8 @@ impl super::Instance {
                     },
                 };
                 return Ok(super::Surface {
+                    reflex: SurfaceReflex::new(),
                     swapchain: RwLock::new(None),
-                    reflex_target: RwLock::new(VulkanReflexSurfaceState::Unconfigured),
-                    reflex_sleep_gate: wgpu_sync::Mutex::new(()),
-                    requested_reflex_mode: wgpu_sync::Mutex::new(wgt::ReflexSleepMode::OFF),
                     inner: Box::new(super::swapchain::DxgiSurface::new(
                         Arc::clone(&self.shared),
                         target,
@@ -805,10 +803,8 @@ impl super::Instance {
             crate::vulkan::swapchain::NativeSurface::from_vk_surface_khr(self, surface, hwnd);
 
         super::Surface {
+            reflex: SurfaceReflex::new(),
             swapchain: RwLock::new(None),
-            reflex_target: RwLock::new(VulkanReflexSurfaceState::Unconfigured),
-            reflex_sleep_gate: wgpu_sync::Mutex::new(()),
-            requested_reflex_mode: wgpu_sync::Mutex::new(wgt::ReflexSleepMode::OFF),
             inner: Box::new(native_surface),
         }
     }
@@ -1326,31 +1322,25 @@ impl crate::Surface for super::Surface {
         let mut swap_chain = self.swapchain.write();
 
         let mut old = swap_chain.take();
-        reflex::clear_target(self);
+        self.reflex.clear();
         if let Some(ref mut old) = old {
             unsafe { old.release_resources(device) };
         }
 
         let mut swapchain = unsafe { self.inner.create_swapchain(device, config, old)? };
-        let target = VulkanReflexSurfaceState::configured(&*swapchain);
-        let mode = *self.requested_reflex_mode.lock();
-        if let Err(err) = reflex::restore_mode(&target, mode) {
-            if err == wgt::ReflexError::DeviceLost {
-                unsafe { swapchain.release_resources(device) };
-                return Err(crate::SurfaceError::Device(crate::DeviceError::Lost));
-            }
-            log::warn!("Failed to restore NVIDIA Reflex mode: {err}");
-            *self.requested_reflex_mode.lock() = wgt::ReflexSleepMode::OFF;
+        let reflex = swapchain_state(&*swapchain);
+        if let Err(err) = self.reflex.attach(&device.shared, reflex) {
+            unsafe { swapchain.release_resources(device) };
+            return Err(crate::SurfaceError::Device(err));
         }
         *swap_chain = Some(swapchain);
-        *self.reflex_target.write() = target;
 
         Ok(())
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
         let mut swapchain = self.swapchain.write();
-        reflex::clear_target(self);
+        self.reflex.clear();
         if let Some(mut sc) = swapchain.take() {
             // SAFETY: `unconfigure`'s contract guarantees there are no resources derived from the swapchain in use.
             unsafe { sc.release_resources(device) };
@@ -1384,15 +1374,17 @@ impl crate::Surface for super::Surface {
         device: &super::Device,
         mode: wgt::ReflexSleepMode,
     ) -> Result<(), wgt::ReflexError> {
-        reflex::set_mode(self, device, mode)
+        self.reflex.set_mode(&device.shared, mode)
     }
 
     fn reflex_sleep_mode(&self, device: &super::Device) -> wgt::ReflexSleepMode {
-        reflex::mode(self, device)
+        self.reflex
+            .mode(&device.shared)
+            .unwrap_or(wgt::ReflexSleepMode::OFF)
     }
 
     fn reflex_sleep(&self, device: &super::Device) -> Result<(), wgt::ReflexError> {
-        reflex::sleep(self, device)
+        self.reflex.sleep(&device.shared)
     }
 
     fn set_reflex_marker(
@@ -1401,13 +1393,13 @@ impl crate::Surface for super::Surface {
         frame_id: u64,
         marker: wgt::ReflexMarker,
     ) -> Result<(), wgt::ReflexError> {
-        reflex::set_marker(self, device, frame_id, marker)
+        self.reflex.set_marker(&device.shared, frame_id, marker)
     }
 
     fn reflex_timings(
         &self,
         device: &super::Device,
     ) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
-        reflex::timings(self, device)
+        self.reflex.timings(&device.shared)
     }
 }

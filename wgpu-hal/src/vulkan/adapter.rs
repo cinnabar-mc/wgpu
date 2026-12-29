@@ -3086,20 +3086,19 @@ impl super::Adapter {
         } else {
             None
         };
-        let (low_latency2, low_latency2_revision) = if enabled_extensions
-            .contains(&nv::low_latency2::NAME)
+        let low_latency2 = if enabled_extensions.contains(&nv::low_latency2::NAME)
+            && timeline_semaphore_fn.is_some()
+            && [khr::present_id::NAME, present_id2::NAME]
+                .iter()
+                .any(|present_id| enabled_extensions.contains(present_id))
             && self.low_latency2_present_id().is_some()
         {
-            (
-                Some(nv::low_latency2::Device::new(
-                    &self.instance.raw,
-                    &raw_device,
-                )),
-                self.phd_capabilities
-                    .extension_revision(nv::low_latency2::NAME),
-            )
+            Some(nv::low_latency2::Device::new(
+                &self.instance.raw,
+                &raw_device,
+            ))
         } else {
-            (None, 0)
+            None
         };
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
@@ -3428,7 +3427,6 @@ impl super::Adapter {
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,
             enabled_extensions: enabled_extensions.into(),
-            low_latency2_revision,
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
@@ -3757,10 +3755,12 @@ impl crate::Adapter for super::Adapter {
                 .is::<super::swapchain::NativeSurface>()
             && unsafe { self.surface_capabilities(surface) }.is_some()
         {
-            reflex::capabilities(
-                self.phd_capabilities
-                    .extension_revision(nv::low_latency2::NAME),
-            )
+            wgt::ReflexCapabilities {
+                supported: true,
+                boost: true,
+                markers: true,
+                timings: true,
+            }
         } else {
             wgt::ReflexCapabilities::default()
         }

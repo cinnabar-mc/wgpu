@@ -6,11 +6,11 @@ use alloc::{
     vec::Vec,
 };
 use arrayvec::ArrayVec;
-use core::{ffi, num::NonZeroU32, ptr, time::Duration};
+use core::{ffi, num::NonZeroU32, ptr, sync::atomic::Ordering, time::Duration};
 use std::time::Instant;
 
 use bytemuck::TransparentWrapper;
-use wgpu_sync::Mutex;
+use wgpu_sync::{atomic::AtomicU64, Mutex};
 use windows::{
     core::Interface as _,
     Win32::{
@@ -203,8 +203,10 @@ impl super::Device {
             )
         };
 
+        static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
         Ok(super::Device {
             raw: raw.clone(),
+            device_id: NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed),
             reflex,
             present_queue,
             idler: super::Idler { fence: idle_fence },

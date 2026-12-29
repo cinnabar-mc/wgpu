@@ -1388,7 +1388,6 @@ impl crate::Adapter for super::Adapter {
                 boost: true,
                 markers: true,
                 timings: true,
-                explicit_submission_ids: false,
             }
         } else {
             wgt::ReflexCapabilities::default()

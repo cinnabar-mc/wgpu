@@ -31,14 +31,14 @@ pub struct Surface<'window> {
     /// [cs]: crate::dispatch::InstanceInterface::create_surface
     pub(crate) inner: dispatch::DispatchSurface,
 
-    // Stores the latest `SurfaceConfiguration` that was passed to `Surface::configure`.
-    // `wgpu-core` keeps track of the one in use itself.
+    // Stores the latest `SurfaceConfiguration` that was set using `Surface::configure`, and how
+    // many there were. Unused with `wgpu-core`, which keeps track of the one in use itself.
     // It is required to set the attributes of the `SurfaceTexture` in the
     // `Surface::get_current_texture` method.
     // Because the `Surface::configure` method operates on an immutable reference this type has to
     // be wrapped in a mutex and since the configuration is only supplied after the surface has
     // been created is is additionally wrapped in an option.
-    pub(crate) config: Mutex<Option<SurfaceConfiguration>>,
+    pub(crate) config: Mutex<(u64, Option<SurfaceConfiguration>)>,
 
     /// Optionally, keep the source of the handle used for the surface alive.
     ///
@@ -108,6 +108,7 @@ impl Surface<'_> {
     }
 
     /// Records a Reflex marker for a nonzero frame ID.
+    /// Use one ID for all markers of a frame, and a strictly greater one for each new frame.
     /// Use [`SurfaceTexture::set_reflex_frame_id`] to record presentation markers automatically.
     pub fn set_reflex_marker(
         &self,
@@ -166,17 +167,24 @@ impl Surface<'_> {
     ///   (see [`SurfaceCapabilities::format_capabilities`]).
     /// - `config.width` or `config.height` is zero.
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
-        // This comes first, because `configure` can run the device-lost callback, which may
-        // configure the surface again.
-        *self.config.lock() = Some(config.clone());
+        #[cfg(wgpu_core)]
+        if self.inner.as_core_opt().is_some() {
+            return self.inner.configure(&device.inner, config);
+        }
+        let count = self.config.lock().0;
         self.inner.configure(&device.inner, config);
+        let mut current = self.config.lock();
+        // A callback that ran in `configure` may have configured the surface again.
+        if current.0 == count {
+            *current = (count + 1, Some(config.clone()));
+        }
     }
 
     /// Returns the current configuration of [`Surface`], if configured.
     ///
     /// On native backends and WebGL, a [`Surface::configure`] call that is invalid doesn't change
-    /// this, and one that fails later clears it. On WebGPU and custom backends, this may be the last
-    /// configuration passed to [`Surface::configure`], even if that call failed.
+    /// this, and one that fails later clears it. On WebGPU and custom backends, only a call that
+    /// panics is known to have failed, and doesn't change this.
     ///
     /// This is similar to [WebGPU `GPUcCanvasContext::getConfiguration`](https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-getconfiguration).
     ///
@@ -189,7 +197,7 @@ impl Surface<'_> {
         if let Some(surface) = self.inner.as_core_opt() {
             return surface.wgpu_surface.configuration();
         }
-        self.config.lock().clone()
+        self.config.lock().1.clone()
     }
 
     /// Returns the next texture to be presented by the surface for drawing.
@@ -205,7 +213,7 @@ impl Surface<'_> {
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
         let desc = {
             let guard = self.config.lock();
-            guard.as_ref().map(|config| TextureDescriptor {
+            guard.1.as_ref().map(|config| TextureDescriptor {
                 label: None,
                 size: Extent3d {
                     width: config.width,
@@ -670,11 +678,13 @@ mod tests {
             let (surface, device) = (surface.clone(), device.clone());
             let hook: Hook = Box::new(move || {
                 let surface = surface.upgrade().unwrap();
+                // The outer call hasn't succeeded yet.
+                assert_eq!(surface.get_configuration(), None);
                 surface.configure(&device, &config(2));
             });
             Surface {
                 inner: dispatch::DispatchSurface::custom(TestSurface(Mutex::new(Some(hook)))),
-                config: Mutex::new(None),
+                config: Mutex::default(),
                 _handle_source: None,
             }
         });
