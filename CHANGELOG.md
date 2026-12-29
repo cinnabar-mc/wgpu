@@ -47,10 +47,15 @@ Bottom level categories:
 #### General
 
 - Cinnabar reports device loss during polling, recovers from staging and bind group allocation failures, and reuses staging buffers and pass recordings.
+- `StoreOp::Discard` on an attachment with several array layers now marks all of them as uninitialized, not only the first.
 
 #### naga
 
 - Support shader-pack GLSL overloads, opaque types, layout conversions, constant expressions, atomics, barriers and texture operations across shader backends.
+
+#### DX12
+
+- Discard attachments for `LoadOp::DontCare` and `StoreOp::Discard`, and keep descriptor heaps bound between passes.
 
 #### Vulkan
 

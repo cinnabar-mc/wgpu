@@ -62,6 +62,26 @@ impl crate::BufferTextureCopy {
     }
 }
 
+impl crate::DepthStencilAttachment<'_, super::TextureView> {
+    /// The planes that `op` discards, which is one of `LOAD_DONT_CARE` and `STORE_DISCARD`.
+    fn discards(
+        &self,
+        op: crate::AttachmentOps,
+    ) -> impl Iterator<Item = super::view::AttachedSubresources> {
+        let aspects = self.target.view.aspects;
+        let usage = self.target.usage;
+        let discard_depth = self.depth_ops.contains(op);
+        let discard_stencil = self.stencil_ops.contains(op);
+        self.target
+            .view
+            .discardable
+            .into_iter()
+            .flat_map(move |subresources| {
+                subresources.depth_stencil_planes(aspects, usage, discard_depth, discard_stencil)
+            })
+    }
+}
+
 impl super::Temp {
     fn prepare_marker(&mut self, marker: &str) -> (&[u16], u32) {
         self.marker.clear();
@@ -1143,6 +1163,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
 
         self.pass.resolves.clear();
+        self.pass.store_discards.clear();
         for (rtv, cat) in color_views.iter().zip(desc.color_attachments.iter()) {
             if let Some(cat) = cat.as_ref() {
                 if cat.ops.contains(crate::AttachmentOps::LOAD_CLEAR) {
@@ -1153,6 +1174,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         cat.clear_value.a as f32,
                     ];
                     unsafe { list.ClearRenderTargetView(*rtv, &value, None) };
+                }
+                if let Some(subresources) = cat.target.view.discardable {
+                    if cat.ops.contains(crate::AttachmentOps::LOAD_DONT_CARE) {
+                        unsafe { subresources.discard(list, &cat.target.view.texture) };
+                    }
+                    if cat.ops.contains(crate::AttachmentOps::STORE_DISCARD) {
+                        self.pass.store_discards.push(super::PassDiscard {
+                            resource: cat.target.view.texture.clone(),
+                            subresources,
+                        });
+                    }
                 }
                 if let Some(ref target) = cat.resolve_target {
                     self.pass.resolves.push(super::PassResolve {
@@ -1168,6 +1200,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if let Some(ref ds) = desc.depth_stencil_attachment {
+            for subresources in ds.discards(crate::AttachmentOps::LOAD_DONT_CARE) {
+                unsafe { subresources.discard(list, &ds.target.view.texture) };
+            }
+
             let mut flags = Direct3D12::D3D12_CLEAR_FLAGS::default();
             let aspects = ds.target.view.aspects;
             if ds.depth_ops.contains(crate::AttachmentOps::LOAD_CLEAR)
@@ -1193,6 +1229,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         )
                     }
                 }
+            }
+
+            for subresources in ds.discards(crate::AttachmentOps::STORE_DISCARD) {
+                self.pass.store_discards.push(super::PassDiscard {
+                    resource: ds.target.view.texture.clone(),
+                    subresources,
+                });
             }
         }
 
@@ -1295,6 +1338,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 profiling::scope!("ID3D12GraphicsCommandList::ResourceBarrier");
                 unsafe { list.ResourceBarrier(&self.temp.barriers) };
             }
+        }
+
+        // The resolves read their sources and return them to `COLOR_TARGET`, so
+        // discards have to come after them.
+        let list = self.list.as_ref().unwrap();
+        for discard in self.pass.store_discards.drain(..) {
+            unsafe { discard.subresources.discard(list, &discard.resource) };
         }
 
         self.write_pass_end_timestamp_if_requested();

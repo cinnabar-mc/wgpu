@@ -671,6 +671,7 @@ impl crate::Device for super::Device {
                 desc.range.base_array_layer,
                 view_desc.plane_slice(),
             ),
+            discardable: view_desc.discardable_subresources(texture, desc.usage),
             mip_slice: desc.range.base_mip_level,
             handle_srv: if desc.usage.intersects(wgt::TextureUses::RESOURCE) {
                 match unsafe { view_desc.to_srv() } {

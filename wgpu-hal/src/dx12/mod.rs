@@ -624,9 +624,19 @@ enum PassKind {
     Transfer,
 }
 
+struct PassDiscard {
+    resource: Direct3D12::ID3D12Resource,
+    subresources: view::AttachedSubresources,
+}
+
+/// Every color attachment, and the depth and stencil planes.
+const MAX_PASS_DISCARDS: usize = crate::MAX_COLOR_ATTACHMENTS + 2;
+
 struct PassState {
     has_label: bool,
     resolves: ArrayVec<PassResolve, { crate::MAX_COLOR_ATTACHMENTS }>,
+    /// Attachments whose contents are discarded when the pass ends.
+    store_discards: ArrayVec<PassDiscard, MAX_PASS_DISCARDS>,
     layout: PipelineLayoutShared,
     root_elements: [RootElement; MAX_ROOT_ELEMENTS],
     immediates: [u32; MAX_IMMEDIATES],
@@ -645,6 +655,7 @@ impl PassState {
         PassState {
             has_label: false,
             resolves: ArrayVec::new(),
+            store_discards: ArrayVec::new(),
             layout: PipelineLayoutShared {
                 signature: None,
                 total_root_elements: 0,
@@ -869,6 +880,9 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture: Direct3D12::ID3D12Resource,
     subresource_index: u32,
+    /// The subresources a render pass may discard through this view, or `None`
+    /// if discarding them would affect more than the attachment.
+    discardable: Option<view::AttachedSubresources>,
     mip_slice: u32,
     handle_srv: Option<descriptor::Handle>,
     handle_uav: Option<descriptor::Handle>,
