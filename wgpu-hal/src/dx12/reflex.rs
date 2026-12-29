@@ -896,6 +896,10 @@ mod tests {
             assert_eq!(surface.set_sleep_mode(device, ON), Err(ERROR));
             assert_eq!(surface.sleep(device), Err(ERROR));
         };
+        // The adapter may support Reflex.
+        for device in &mut devices {
+            device.reflex = None;
+        }
         assert_rejected(&devices[0]);
         surface.attach(&devices[0]).unwrap();
         assert_rejected(&devices[1]);
@@ -921,14 +925,21 @@ mod tests {
         other.attach(&devices[0]).unwrap();
         // The other surface keeps Reflex on.
         other.set_sleep_mode(&devices[0], ON).unwrap();
-        let _other_sleep = reflex.sleep_gate.lock();
+        let (sender, results) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| surface.sleep(&devices[0]));
+            // Dropped before the waiter is joined, so that a failure doesn't hang.
+            let _other_sleep = reflex.sleep_gate.lock();
+            scope.spawn(|| {
+                sender.send(None).unwrap();
+                sender.send(Some(surface.sleep(&devices[0]))).unwrap();
+            });
+            assert_eq!(results.recv(), Ok(None));
+            // The call waits for longer than a slice.
+            assert!(results.recv_timeout(Duration::from_millis(150)).is_err());
             surface.detach();
-            assert_eq!(
-                waiting.join().unwrap(),
-                Err(wgt::ReflexError::SurfaceUnconfigured)
-            );
+            let result = results.recv_timeout(Duration::from_secs(10));
+            let expected = Err(wgt::ReflexError::SurfaceUnconfigured);
+            assert_eq!(result, Ok(Some(expected)));
         });
     }
 }

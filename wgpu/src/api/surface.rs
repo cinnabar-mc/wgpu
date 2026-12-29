@@ -31,14 +31,14 @@ pub struct Surface<'window> {
     /// [cs]: crate::dispatch::InstanceInterface::create_surface
     pub(crate) inner: dispatch::DispatchSurface,
 
-    // Stores the latest `SurfaceConfiguration` that was set using `Surface::configure`, and how
-    // many there were. Unused with `wgpu-core`, which keeps track of the one in use itself.
+    // Stores the latest `SurfaceConfiguration` that was set using `Surface::configure`.
+    // Unused with `wgpu-core`, which keeps track of the one in use itself.
     // It is required to set the attributes of the `SurfaceTexture` in the
     // `Surface::get_current_texture` method.
     // Because the `Surface::configure` method operates on an immutable reference this type has to
     // be wrapped in a mutex and since the configuration is only supplied after the surface has
     // been created is is additionally wrapped in an option.
-    pub(crate) config: Mutex<(u64, Option<SurfaceConfiguration>)>,
+    pub(crate) config: Mutex<LatestConfiguration>,
 
     /// Optionally, keep the source of the handle used for the surface alive.
     ///
@@ -47,6 +47,31 @@ pub struct Surface<'window> {
     ///
     /// SAFETY: This field must be dropped *after* all other fields to ensure proper cleanup.
     pub(crate) _handle_source: Option<Box<dyn WindowHandle + 'window>>,
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(std)] {
+        type ThreadId = std::thread::ThreadId;
+        fn current_thread() -> ThreadId {
+            std::thread::current().id()
+        }
+    } else {
+        // Surfaces can't be shared between threads without `std`.
+        type ThreadId = u8;
+        fn current_thread() -> ThreadId {
+            0
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LatestConfiguration {
+    config: Option<SurfaceConfiguration>,
+    /// How many [`Surface::configure`] calls have set `config`.
+    count: u64,
+    /// The `count` after the last such call on each thread, to tell the calls that a callback makes
+    /// during `configure` from those of other threads.
+    last_on_thread: Vec<(ThreadId, u64)>,
 }
 
 impl Surface<'_> {
@@ -171,13 +196,21 @@ impl Surface<'_> {
         if self.inner.as_core_opt().is_some() {
             return self.inner.configure(&device.inner, config);
         }
-        let count = self.config.lock().0;
+        let thread = current_thread();
+        let count = self.config.lock().count;
         self.inner.configure(&device.inner, config);
-        let mut current = self.config.lock();
+        let mut latest = self.config.lock();
+        latest
+            .last_on_thread
+            .retain(|&(id, last)| id != thread || last > count);
         // A callback that ran in `configure` may have configured the surface again.
-        if current.0 == count {
-            *current = (count + 1, Some(config.clone()));
+        if latest.last_on_thread.iter().any(|&(id, _)| id == thread) {
+            return;
         }
+        latest.count += 1;
+        let count = latest.count;
+        latest.last_on_thread.push((thread, count));
+        latest.config = Some(config.clone());
     }
 
     /// Returns the current configuration of [`Surface`], if configured.
@@ -197,7 +230,7 @@ impl Surface<'_> {
         if let Some(surface) = self.inner.as_core_opt() {
             return surface.wgpu_surface.configuration();
         }
-        self.config.lock().1.clone()
+        self.config.lock().config.clone()
     }
 
     /// Returns the next texture to be presented by the surface for drawing.
@@ -213,7 +246,7 @@ impl Surface<'_> {
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
         let desc = {
             let guard = self.config.lock();
-            guard.1.as_ref().map(|config| TextureDescriptor {
+            guard.config.as_ref().map(|config| TextureDescriptor {
                 label: None,
                 size: Extent3d {
                     width: config.width,
@@ -320,7 +353,7 @@ impl fmt::Debug for Surface<'_> {
                 },
             )
             .field("inner", &self.inner)
-            .field("config", &self.config)
+            .field("config", &self.get_configuration())
             .finish()
     }
 }
@@ -624,6 +657,7 @@ impl From<wgc::instance::CreateSurfaceError> for CreateSurfaceError {
 #[cfg(all(test, send_sync, custom, noop))]
 mod tests {
     use alloc::sync::Arc;
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -660,9 +694,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn configuring_in_a_callback_supersedes_the_outer_call() {
-        let config = |width| SurfaceConfiguration {
+    /// Creates a surface that runs `hook` in the first `configure`.
+    fn surface(hook: Hook) -> Surface<'static> {
+        Surface {
+            inner: dispatch::DispatchSurface::custom(TestSurface(Mutex::new(Some(hook)))),
+            config: Mutex::default(),
+            _handle_source: None,
+        }
+    }
+
+    fn config(width: u32) -> SurfaceConfiguration {
+        SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format: TextureFormat::Bgra8Unorm,
             color_space: SurfaceColorSpace::Auto,
@@ -672,21 +714,43 @@ mod tests {
             desired_maximum_frame_latency: 2,
             alpha_mode: CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn the_last_thread_to_configure_wins() {
         let (device, _queue) = Device::noop(&DeviceDescriptor::default());
-        let surface = Arc::new_cyclic(|surface: &alloc::sync::Weak<Surface<'static>>| {
-            let (surface, device) = (surface.clone(), device.clone());
-            let hook: Hook = Box::new(move || {
-                let surface = surface.upgrade().unwrap();
+        let (started, first_started) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let surface = surface(Box::new(move || {
+            started.send(()).unwrap();
+            resumed.recv().unwrap();
+        }));
+        std::thread::scope(|scope| {
+            // Dropped before the threads are joined, so that a failure doesn't hang.
+            let resume = resume;
+            let first = scope.spawn(|| surface.configure(&device, &config(1)));
+            first_started.recv().unwrap();
+            // This starts and finishes during the first call, but not in a callback.
+            surface.configure(&device, &config(2));
+            assert_eq!(surface.get_configuration(), Some(config(2)));
+            resume.send(()).unwrap();
+            first.join().unwrap();
+        });
+        assert_eq!(surface.get_configuration(), Some(config(1)));
+    }
+
+    #[test]
+    fn configuring_in_a_callback_supersedes_the_outer_call() {
+        let (device, _queue) = Device::noop(&DeviceDescriptor::default());
+        let surface = Arc::new_cyclic(|weak: &alloc::sync::Weak<Surface<'static>>| {
+            let (weak, device) = (weak.clone(), device.clone());
+            surface(Box::new(move || {
+                let surface = weak.upgrade().unwrap();
                 // The outer call hasn't succeeded yet.
                 assert_eq!(surface.get_configuration(), None);
                 surface.configure(&device, &config(2));
-            });
-            Surface {
-                inner: dispatch::DispatchSurface::custom(TestSurface(Mutex::new(Some(hook)))),
-                config: Mutex::default(),
-                _handle_source: None,
-            }
+            }))
         });
         surface.configure(&device, &config(1));
         assert_eq!(surface.get_configuration(), Some(config(2)));

@@ -646,8 +646,9 @@ fn query_timings(
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
-    use core::sync::atomic::AtomicU64;
     use std::{sync::mpsc, thread};
+
+    use wgpu_sync::atomic::AtomicU64;
 
     use super::*;
 
@@ -1082,7 +1083,6 @@ mod tests {
     #[test]
     fn waiting_for_another_sleep_ends_with_reflex_or_the_swapchain() {
         let (device, reflex, _state) = fixture();
-        let _other_sleep = reflex.sleep_gate.lock();
         let off = || reflex.set_mode(&device, ReflexSleepMode::OFF).unwrap();
         let release = || *reflex.target.write() = VulkanReflexSurfaceState::Unconfigured;
         let steps: [(&dyn Fn(), _); 2] = [
@@ -1091,10 +1091,21 @@ mod tests {
         ];
         for (end, expected) in steps {
             reflex.set_mode(&device, ON).unwrap();
+            let (sender, results) = mpsc::channel();
             thread::scope(|scope| {
-                let waiting = scope.spawn(|| reflex.sleep(&device));
+                // Dropped before the waiter is joined, so that a failure doesn't hang.
+                let _other_sleep = reflex.sleep_gate.lock();
+                scope.spawn(|| {
+                    sender.send(None).unwrap();
+                    sender.send(Some(reflex.sleep(&device))).unwrap();
+                });
+                assert_eq!(results.recv(), Ok(None));
+                // The call waits for longer than a slice.
+                let slice = Duration::from_nanos(WAIT_SLICE_NS);
+                assert!(results.recv_timeout(slice * 3 / 2).is_err());
                 end();
-                assert_eq!(waiting.join().unwrap(), expected);
+                let result = results.recv_timeout(Duration::from_secs(10));
+                assert_eq!(result, Ok(Some(expected)));
             });
         }
         assert!(!device.take_calls().contains(&Call::Sleep));

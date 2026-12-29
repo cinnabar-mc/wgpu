@@ -256,10 +256,17 @@ pub struct Instance {
 
 #[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct Surface {
-    /// Dropped before `swapchain`, which has to destroy its Reflex state before itself.
     reflex: swapchain::reflex::SurfaceReflex,
     swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,
     inner: Box<dyn swapchain::Surface>,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // Leave the swapchain with the last reference to its Reflex state, which has to be
+        // destroyed first.
+        self.reflex.clear();
+    }
 }
 
 impl Surface {
