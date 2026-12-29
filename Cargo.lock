@@ -4974,6 +4974,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
+ "dispatch2",
  "drm",
  "env_logger",
  "glam",

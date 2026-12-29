@@ -571,7 +571,13 @@ impl crate::Adapter for super::Adapter {
                 2..=2
             },
             // We enable Immediate mode using `-[CAMetalLayer setDisplaySyncEnabled: false]`.
-            present_modes: if OsFeatures::display_sync() {
+            present_modes: if surface.supports_mailbox() {
+                vec![
+                    wgt::PresentMode::Fifo,
+                    wgt::PresentMode::Immediate,
+                    wgt::PresentMode::Mailbox,
+                ]
+            } else if OsFeatures::display_sync() {
                 vec![wgt::PresentMode::Fifo, wgt::PresentMode::Immediate]
             } else {
                 vec![wgt::PresentMode::Fifo]
