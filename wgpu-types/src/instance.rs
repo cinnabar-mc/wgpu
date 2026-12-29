@@ -259,6 +259,11 @@ bitflags::bitflags! {
         ///
         /// `Immediate` presents the newest submitted image whenever a drawable is free, and can
         /// tear. `Mailbox` presents the newest finished image once per display refresh.
+        ///
+        /// Both need an opaque alpha mode and a layer that does not present with transactions.
+        /// `Mailbox` must also be configured on the main thread for a layer in a window, and
+        /// otherwise falls back to FIFO with a warning.
+        ///
         /// FIFO and transaction-based presentation keep their direct path.
         const METAL_ASYNC_WINDOWED_PRESENTATION = 1 << 9;
     }

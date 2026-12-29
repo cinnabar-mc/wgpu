@@ -1,14 +1,17 @@
 //! FIFO drawable delivery on Metal's display schedule, independent of main-thread work.
 
 mod queue;
-use alloc::sync::Arc;
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 use objc2::{
     define_class, msg_send,
-    rc::{autoreleasepool, Retained, Weak},
+    rc::{autoreleasepool, Retained, Weak as WeakObject},
     runtime::{AnyObject, NSObject, ProtocolObject},
     sel, AnyThread, DefinedClass, MainThreadMarker, Message,
 };
@@ -26,7 +29,7 @@ use queue::{Frame, Inbox};
 use std::{thread::JoinHandle, time::Instant};
 use wgpu_sync::{Condvar, CondvarMutex as Mutex};
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Drawable(pub Retained<ProtocolObject<dyn CAMetalDrawable>>);
 // SAFETY: Metal drawables may be retained and transferred between encoding and presentation threads.
 unsafe impl Send for Drawable {}
@@ -50,23 +53,54 @@ pub(super) struct Turnstile {
     changed: Condvar,
 }
 
+/// Every gate in use, by the address of its layer. Whoever is inside a gate keeps its layer alive,
+/// so a reused address can only find an idle one.
+static TURNSTILES: Mutex<Vec<(usize, Weak<Turnstile>)>> = Mutex::new(Vec::new());
+
 /// Admission through a [`Turnstile`], ended on drop.
 #[derive(Debug)]
 pub(super) struct Turn(Arc<Turnstile>);
 
 impl Turnstile {
-    /// Waits for the previous worker to leave, or returns `None` once `cancelled`.
+    /// The gate shared by every surface on `layer`, including ones already dropped.
+    pub fn of(layer: &CAMetalLayer) -> Arc<Self> {
+        let address = core::ptr::from_ref(layer) as usize;
+        let mut turnstiles = TURNSTILES.lock();
+        turnstiles.retain(|(_, turnstile)| turnstile.strong_count() > 0);
+        let known = turnstiles.iter().find(|(known, _)| *known == address);
+        known
+            .and_then(|(_, turnstile)| turnstile.upgrade())
+            .unwrap_or_else(|| {
+                let turnstile = Arc::new(Self::default());
+                turnstiles.push((address, Arc::downgrade(&turnstile)));
+                turnstile
+            })
+    }
+
+    /// Waits for the previous worker to leave, or returns `None` on timeout or once `cancelled`.
     /// Call [`Self::recheck`] after cancelling.
-    pub fn enter(self: &Arc<Self>, cancelled: impl Fn() -> bool) -> Option<Turn> {
+    pub fn enter(
+        self: &Arc<Self>,
+        timeout: Option<Duration>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Turn> {
+        let until = timeout.map(|timeout| Instant::now() + timeout);
         let mut occupied = self.occupied.lock();
-        while !cancelled() {
-            if !*occupied {
-                *occupied = true;
-                return Some(Turn(self.clone()));
+        while *occupied && !cancelled() {
+            match until {
+                Some(until) => {
+                    if self.changed.wait_until(&mut occupied, until).timed_out() {
+                        break;
+                    }
+                }
+                None => self.changed.wait(&mut occupied),
             }
-            self.changed.wait(&mut occupied);
         }
-        None
+        if *occupied || cancelled() {
+            return None;
+        }
+        *occupied = true;
+        Some(Turn(self.clone()))
     }
 
     /// Makes waiting workers check whether they were cancelled.
@@ -235,7 +269,7 @@ impl Target {
 
 struct ScreenState {
     receiver: Arc<Receiver>,
-    window: Weak<NSObject>,
+    window: WeakObject<NSObject>,
 }
 
 define_class!(
@@ -274,7 +308,7 @@ impl Observer {
     fn new(receiver: Arc<Receiver>, window: &NSObject) -> Self {
         let state = ScreenState {
             receiver,
-            window: Weak::new(window),
+            window: WeakObject::new(window),
         };
         let object = ScreenObserver::alloc().set_ivars(state);
         // SAFETY: NSObject initialization accepts the initialized observer allocation.
@@ -378,7 +412,7 @@ impl DisplayLink {
 
 /// Owns the native link and registration on one run loop until cancellation.
 fn run(layer: Layer, receiver: Arc<Receiver>, turnstile: Arc<Turnstile>, latency: f32) {
-    let Some(_turn) = turnstile.enter(|| receiver.inbox.lock().is_stopped()) else {
+    let Some(_turn) = turnstile.enter(None, || receiver.inbox.lock().is_stopped()) else {
         return;
     };
     let target = Target::new(receiver.clone());

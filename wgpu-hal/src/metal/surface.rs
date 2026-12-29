@@ -37,6 +37,8 @@ fn hosting_window(
 impl super::Surface {
     pub fn new(layer: Retained<CAMetalLayer>) -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            drawables: super::display_link::Turnstile::of(&layer),
             render_layer: Mutex::new(layer),
             swapchain_format: RwLock::new(None),
             extent: RwLock::new(wgt::Extent3d::default()),
@@ -46,8 +48,6 @@ impl super::Surface {
             display_link: Mutex::new(None),
             #[cfg(target_os = "macos")]
             mailbox: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            drawables: Default::default(),
             #[cfg(target_os = "macos")]
             async_windowed: false,
         }
@@ -70,9 +70,17 @@ impl super::Surface {
     /// Whether this surface can present the newest finished frame at each refresh.
     pub(super) fn supports_mailbox(&self) -> bool {
         #[cfg(target_os = "macos")]
-        return self.async_windowed && super::display_link_delivery_supported();
+        return self.presents_asynchronously(&self.render_layer.lock());
         #[cfg(not(target_os = "macos"))]
         false
+    }
+
+    /// Whether `layer`, this surface's own, may be presented by another thread.
+    #[cfg(target_os = "macos")]
+    fn presents_asynchronously(&self, layer: &CAMetalLayer) -> bool {
+        self.async_windowed
+            && super::display_link_delivery_supported()
+            && !layer.presentsWithTransaction()
     }
 
     pub fn from_layer(layer: &CAMetalLayer) -> Self {
@@ -400,19 +408,20 @@ impl crate::Surface for super::Surface {
         }
 
         #[cfg(target_os = "macos")]
-        if self.supports_mailbox()
-            && config.present_mode != wgt::PresentMode::Fifo
-            && !render_layer.presentsWithTransaction()
-            && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque
-        {
+        if config.present_mode != wgt::PresentMode::Fifo {
+            let immediate = config.present_mode == wgt::PresentMode::Immediate;
+            let eligible = self.presents_asynchronously(&render_layer)
+                && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque;
             let layer = render_layer.clone();
             let turnstile = self.drawables.clone();
-            let allows_timeout = layer.allowsNextDrawableTimeout();
-            layer.setFramebufferOnly(false);
-            let mailbox = if config.present_mode == wgt::PresentMode::Immediate {
+            let mailbox = if !eligible {
+                None
+            } else if immediate {
+                layer.setFramebufferOnly(false);
                 layer.setAllowsNextDrawableTimeout(true);
                 super::mailbox::Mailbox::immediate(layer, device_raw, config, turnstile)
             } else {
+                layer.setFramebufferOnly(false);
                 // AppKit display properties are read on main.
                 objc2::MainThreadMarker::new().and_then(|main| {
                     let window = hosting_window(Retained::into_super(layer.clone()))?;
@@ -423,8 +432,16 @@ impl crate::Surface for super::Surface {
             };
             if mailbox.is_none() {
                 render_layer.setFramebufferOnly(framebuffer_only);
-                render_layer.setAllowsNextDrawableTimeout(allows_timeout);
-                log::warn!("Metal asynchronous presentation unavailable; using direct drawables");
+                if !immediate {
+                    log::warn!(
+                        "Metal Mailbox presentation needs an opaque layer in a window, without \
+                         transactions and configured on the main thread; using FIFO"
+                    );
+                } else if eligible {
+                    log::warn!(
+                        "Metal asynchronous presentation unavailable; using direct drawables"
+                    );
+                }
             }
             *self.mailbox.lock() = mailbox;
         }
@@ -520,6 +537,15 @@ impl crate::Surface for super::Surface {
         let acquired = if let Some(clock) = clock {
             clock.take(_timeout)
         } else {
+            // A stopped presenter, even of an earlier surface, may still be in `nextDrawable`. It
+            // needed the timeout that `configure` left enabled; this call must not have one.
+            let _turn = self
+                .drawables
+                .enter(_timeout, || false)
+                .ok_or(crate::SurfaceError::Timeout)?;
+            if render_layer.allowsNextDrawableTimeout() {
+                render_layer.setAllowsNextDrawableTimeout(false);
+            }
             autoreleasepool(|_| {
                 render_layer
                     .nextDrawable()
@@ -646,8 +672,9 @@ mod display_link_tests {
         metal::command::tests::open_device, CommandEncoder as _, Device as _, Queue as _,
         Surface as _,
     };
-    use core::{sync::atomic, time::Duration};
+    use core::{borrow::Borrow as _, sync::atomic, time::Duration};
     use objc2::{define_class, msg_send, runtime::NSObject, AnyThread, DefinedClass};
+    use objc2_metal::{MTLDevice as _, MTLSharedEvent as _};
     use objc2_quartz_core::CALayerDelegate;
 
     define_class!(
@@ -782,40 +809,96 @@ mod display_link_tests {
             .with_flags(wgt::InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION)
     }
 
-    /// Submits real work to `frame` followed by an empty buffer, as wgpu-core often does.
+    /// What a submission uses, which must outlast its GPU work.
+    struct Rendering {
+        encoder: super::super::CommandEncoder,
+        commands: alloc::vec::Vec<super::super::CommandBuffer>,
+        view: super::super::TextureView,
+    }
+
+    /// Clears `frame` in one buffer followed by an empty one, as wgpu-core often submits.
     unsafe fn render(
         device: &super::super::Device,
         queue: &super::super::Queue,
         fence: &super::super::Fence,
         value: crate::FenceValue,
         frame: &super::super::SurfaceTexture,
-    ) {
-        let mut encoder = unsafe {
-            device.create_command_encoder(&crate::CommandEncoderDescriptor { label: None, queue })
-        }
-        .unwrap();
-        let mut commands = alloc::vec::Vec::new();
-        for work in [true, false] {
-            unsafe { encoder.begin_encoding(None) }.unwrap();
-            if work {
-                let (buffer, _) = unsafe {
-                    device.create_buffer(&crate::BufferDescriptor {
+    ) -> Rendering {
+        let texture: &super::super::Texture = frame.borrow();
+        let extent = config(wgt::PresentMode::Fifo).extent;
+        unsafe {
+            let view = device
+                .create_texture_view(
+                    texture,
+                    &crate::TextureViewDescriptor {
                         label: None,
-                        size: 1 << 20,
-                        usage: wgt::BufferUses::COPY_DST,
-                        memory_flags: crate::MemoryFlags::empty(),
-                    })
-                }
+                        format: wgt::TextureFormat::Bgra8Unorm,
+                        dimension: wgt::TextureViewDimension::D2,
+                        usage: wgt::TextureUses::COLOR_TARGET,
+                        range: wgt::ImageSubresourceRange::default(),
+                        swizzle: wgt::TextureComponentSwizzle::default(),
+                    },
+                )
                 .unwrap();
-                unsafe { encoder.clear_buffer(&buffer, 0..1 << 20) };
+            let mut encoder = device
+                .create_command_encoder(&crate::CommandEncoderDescriptor { label: None, queue })
+                .unwrap();
+            encoder.begin_encoding(None).unwrap();
+            encoder
+                .begin_render_pass(&crate::RenderPassDescriptor {
+                    label: None,
+                    extent,
+                    sample_count: 1,
+                    color_attachments: &[Some(crate::ColorAttachment {
+                        target: crate::Attachment {
+                            view: &view,
+                            usage: wgt::TextureUses::COLOR_TARGET,
+                        },
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: crate::AttachmentOps::LOAD_CLEAR | crate::AttachmentOps::STORE,
+                        clear_value: wgt::Color::RED,
+                    })],
+                    depth_stencil_attachment: None,
+                    multiview_mask: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                })
+                .unwrap();
+            encoder.end_render_pass();
+            let mut commands = alloc::vec![encoder.end_encoding().unwrap()];
+            encoder.begin_encoding(None).unwrap();
+            commands.push(encoder.end_encoding().unwrap());
+            let submitted = [&commands[0], &commands[1]];
+            queue.submit(&submitted, &[frame], (fence, value)).unwrap();
+            Rendering {
+                encoder,
+                commands,
+                view,
             }
-            commands.push(unsafe { encoder.end_encoding() }.unwrap());
         }
-        let commands = commands.iter().collect::<alloc::vec::Vec<_>>();
-        unsafe { queue.submit(&commands, &[frame], (fence, value)) }.unwrap();
     }
 
-    /// Metal aborts if a link is attached while a stopped presenter may still call `nextDrawable`.
+    /// Waits for `renderings`, the last of which signals `value`, and destroys what they used.
+    unsafe fn finish(
+        device: &super::super::Device,
+        fence: &super::super::Fence,
+        value: crate::FenceValue,
+        renderings: alloc::vec::Vec<Rendering>,
+    ) {
+        unsafe {
+            let done = device.wait(fence, value, Some(Duration::from_secs(5)));
+            assert!(done.unwrap());
+            for mut rendering in renderings {
+                rendering.encoder.reset_all(rendering.commands.into_iter());
+                drop(rendering.encoder);
+                device.destroy_texture_view(rendering.view);
+            }
+        }
+    }
+
+    /// Metal aborts if a link is attached while a stopped presenter may still call `nextDrawable`,
+    /// including one left behind by an earlier surface on the same layer.
     #[test]
     fn display_links_attach_only_after_a_stuck_presenter_leaves() {
         if !super::super::display_link_delivery_supported() {
@@ -826,11 +909,51 @@ mod display_link_tests {
             eprintln!("missing fixture: this test requires a Metal device");
             return;
         };
+        for new_surface in [false, true] {
+            let stuck = StuckLayer::new();
+            let layer: &CAMetalLayer = &stuck;
+            let host = Host::hidden(layer);
+            host.set_visible(true);
+            let mut surface = async_surface(layer);
+            unsafe {
+                let fence = device.create_fence().unwrap();
+                surface
+                    .configure(&device, &config(wgt::PresentMode::Immediate))
+                    .unwrap();
+                let frame = surface.acquire_texture(None, &fence).unwrap().texture;
+                queue.present(&surface, frame, &[]).unwrap();
+                stuck.wait_until_stuck();
+
+                if new_surface {
+                    drop(surface);
+                    surface = async_surface(layer);
+                }
+                configure(&surface, &device, &host);
+                assert!(
+                    layer.allowsNextDrawableTimeout(),
+                    "the stopped presenter must still be able to time out"
+                );
+                let early = surface.acquire_texture(Some(Duration::from_millis(100)), &fence);
+                assert!(matches!(early, Err(crate::SurfaceError::Timeout)));
+
+                stuck.open();
+                let timeout = Some(Duration::from_secs(5));
+                drop(surface.acquire_texture(timeout, &fence).unwrap());
+                device.destroy_fence(fence);
+            }
+        }
+    }
+
+    /// Without a link, drawables come from `nextDrawable` directly, which must neither overlap a
+    /// stopped presenter's call nor keep the timeout that one needed.
+    #[test]
+    fn direct_drawables_wait_for_a_stuck_presenter_to_leave() {
+        let Some(crate::OpenDevice { device, queue }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
         let stuck = StuckLayer::new();
-        let layer: &CAMetalLayer = &stuck;
-        let host = Host::hidden(layer);
-        host.set_visible(true);
-        let surface = async_surface(layer);
+        let surface = async_surface(&stuck);
         unsafe {
             let fence = device.create_fence().unwrap();
             surface
@@ -840,17 +963,50 @@ mod display_link_tests {
             queue.present(&surface, frame, &[]).unwrap();
             stuck.wait_until_stuck();
 
-            configure(&surface, &device, &host);
-            assert!(
-                layer.allowsNextDrawableTimeout(),
-                "the stopped presenter must still be able to time out"
-            );
+            surface
+                .configure(&device, &config(wgt::PresentMode::Fifo))
+                .unwrap();
+            assert!(surface.display_link.lock().is_none());
             let early = surface.acquire_texture(Some(Duration::from_millis(100)), &fence);
             assert!(matches!(early, Err(crate::SurfaceError::Timeout)));
+            assert_eq!(stuck.calls(), 1);
 
             stuck.open();
             let timeout = Some(Duration::from_secs(5));
             drop(surface.acquire_texture(timeout, &fence).unwrap());
+            assert_eq!(stuck.calls(), 2);
+            assert!(!stuck.allowsNextDrawableTimeout());
+            device.destroy_fence(fence);
+        }
+    }
+
+    /// Whoever a fence wakes must find the images of that submission already returned.
+    #[test]
+    fn fences_signal_only_after_images_are_returned() {
+        let Some(crate::OpenDevice { device, queue }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let surface = async_surface(&CAMetalLayer::new());
+        unsafe {
+            let fence = device.create_fence().unwrap();
+            surface
+                .configure(&device, &config(wgt::PresentMode::Immediate))
+                .unwrap();
+            let gate = device.shared.device.newSharedEvent().unwrap();
+            queue.add_wait_event(gate.clone(), 1);
+            let frame = surface.acquire_texture(None, &fence).unwrap().texture;
+            let rendering = render(&device, &queue, &fence, 1, &frame);
+            {
+                let mailbox = surface.mailbox.lock();
+                let _pool = mailbox.as_ref().unwrap().hold_pool();
+                gate.setSignaledValue(1);
+                let early = device.wait(&fence, 1, Some(Duration::from_millis(100)));
+                assert!(!early.unwrap());
+            }
+            finish(&device, &fence, 1, alloc::vec![rendering]);
+            drop(frame);
+            drop(surface);
             device.destroy_fence(fence);
         }
     }
@@ -881,19 +1037,20 @@ mod display_link_tests {
                 assert!(surface.mailbox.lock().is_some());
                 assert!(surface.display_link.lock().is_none());
                 assert!(!layer.displaySyncEnabled() && layer.allowsNextDrawableTimeout());
+                let mut renderings = alloc::vec::Vec::new();
                 for _ in 0..20 {
                     let frame = surface.acquire_texture(timeout, &fence).unwrap().texture;
                     value += 1;
-                    render(&device, &queue, &fence, value, &frame);
+                    renderings.push(render(&device, &queue, &fence, value, &frame));
                     queue.present(&surface, frame, &[]).unwrap();
                 }
+                finish(&device, &fence, value, renderings);
                 configure(&surface, &device, &host);
                 assert!(surface.mailbox.lock().is_none() && layer.displaySyncEnabled());
                 drop(surface.acquire_texture(timeout, &fence).unwrap());
                 assert!(attached(&surface));
             }
             drop(surface);
-            device.wait(&fence, value, timeout).unwrap();
             device.destroy_fence(fence);
         }
     }
@@ -915,6 +1072,9 @@ mod display_link_tests {
         let host = Host::hidden(&layer);
         host.set_visible(true);
         let surface = async_surface(&layer);
+        layer.setPresentsWithTransaction(true);
+        assert!(!surface.supports_mailbox());
+        layer.setPresentsWithTransaction(false);
         assert!(surface.supports_mailbox());
         let config = config(wgt::PresentMode::Mailbox);
         unsafe {
@@ -939,16 +1099,17 @@ mod display_link_tests {
             .unwrap();
             assert!(mailbox.has_display_link());
             *surface.mailbox.lock() = Some(mailbox);
+            let mut renderings = alloc::vec::Vec::new();
             for value in 1..=20 {
                 let frame = surface.acquire_texture(timeout, &fence).unwrap().texture;
-                render(&device, &queue, &fence, value, &frame);
+                renderings.push(render(&device, &queue, &fence, value, &frame));
                 queue.present(&surface, frame, &[]).unwrap();
             }
+            finish(&device, &fence, 20, renderings);
             surface.unconfigure(&device);
             assert!(!surface.drawables.is_occupied(), "the link is detached");
             layer.setAllowsNextDrawableTimeout(true);
             drop(layer.nextDrawable());
-            device.wait(&fence, 20, timeout).unwrap();
             device.destroy_fence(fence);
         }
     }

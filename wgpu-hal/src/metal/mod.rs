@@ -711,7 +711,7 @@ pub struct Surface {
     display_link: Mutex<Option<display_link::DisplayLink>>,
     #[cfg(target_os = "macos")]
     mailbox: Mutex<Option<mailbox::Mailbox>>,
-    /// Keeps consecutive configurations from consuming the layer's drawables at once.
+    /// Shared by every surface on this layer, so that only one consumes its drawables at a time.
     #[cfg(target_os = "macos")]
     drawables: Arc<display_link::Turnstile>,
     #[cfg(target_os = "macos")]
@@ -841,15 +841,16 @@ impl crate::Queue for Queue {
                 let fence_sync = Arc::clone(&signal_fence.sync);
                 let block = block2::RcBlock::new(
                     move |_cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                        let mut value = fence_sync.0.lock();
-                        *value = (*value).max(signal_value);
-                        drop(value);
-                        fence_sync.1.notify_all();
+                        // First, so that whoever the fence wakes can acquire a freed image.
                         #[cfg(target_os = "macos")]
                         for render in &renders {
                             // SAFETY: Metal passes the live command buffer to its handler.
                             render.complete(unsafe { _cmd_buf.as_ref() });
                         }
+                        let mut value = fence_sync.0.lock();
+                        *value = (*value).max(signal_value);
+                        drop(value);
+                        fence_sync.1.notify_all();
                     },
                 );
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };

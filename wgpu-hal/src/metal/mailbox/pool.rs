@@ -162,10 +162,17 @@ impl Pool {
         Some((key, slot.submitted))
     }
 
-    /// Ends an acquisition, unless it was published or ended already.
-    pub fn abandon(&mut self, key: Key) -> bool {
-        let slot = self.owned(key, Owner::Renderer);
-        slot.map(|slot| slot.owner = Owner::None).is_some()
+    /// Whether an image being copied may still be shown: not stopped, and no failed render.
+    pub fn is_presentable(&self, key: Key) -> bool {
+        let slot = &self.slots[key.index];
+        !self.stopped && slot.serial == key.serial && !slot.failed
+    }
+
+    /// Ends an acquisition that was not published.
+    pub fn abandon(&mut self, key: Key) {
+        if let Some(slot) = self.owned(key, Owner::Renderer) {
+            slot.owner = Owner::None;
+        }
     }
 
     /// Ends a presenter's use of an image.
@@ -312,12 +319,15 @@ mod tests {
         pool.begin_render(taken);
         pool.publish(taken);
         assert_eq!(pool.take(), Some((taken, 3)));
+        assert!(pool.is_presentable(taken));
         assert_eq!(
             pool.end_render(taken.index, false),
             None,
             "the GPU may still signal a later value"
         );
+        assert!(!pool.is_presentable(taken), "a taken image can still fail");
         assert_eq!(pool.end_render(taken.index, true), Some(3));
+        assert!(!pool.is_presentable(taken));
     }
 
     #[test]

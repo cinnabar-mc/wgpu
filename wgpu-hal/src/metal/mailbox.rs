@@ -8,9 +8,10 @@ use pool::{Admission, Key, Pool, SLOTS};
 
 use super::display_link::{DisplayLink, Drawable, Layer, Receiver, Turnstile};
 use alloc::{sync::Arc, vec::Vec};
-use core::{ptr::NonNull, time::Duration};
+use core::{cell::Cell, ptr::NonNull, time::Duration};
 use dispatch2::{
-    DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained, GlobalQueueIdentifier,
+    DispatchGroup, DispatchGroupGuard, DispatchQoS, DispatchQueue, DispatchQueueAttr,
+    DispatchRetained, DispatchTime, GlobalQueueIdentifier,
 };
 use objc2::{
     rc::{autoreleasepool, Retained},
@@ -31,6 +32,7 @@ use wgpu_sync::{Condvar, CondvarMutex as Mutex};
 const DRAWABLE_RETRY: Duration = Duration::from_millis(100);
 
 type CompletedBuffer = NonNull<ProtocolObject<dyn MTLCommandBuffer>>;
+type CopyBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 #[derive(Debug)]
 struct Image {
@@ -67,9 +69,11 @@ impl Shared {
         }
         descriptor.setPixelFormat(layer.pixelFormat());
         descriptor.setStorageMode(MTLStorageMode::Private);
+        // Frames never rendered to are cleared by a render pass, whatever usage was configured.
         descriptor.setUsage(
             super::conv::map_texture_usage(config.format, config.usage)
-                | MTLTextureUsage::PixelFormatView,
+                | MTLTextureUsage::PixelFormatView
+                | MTLTextureUsage::RenderTarget,
         );
         let images = (0..SLOTS)
             .map(|_| {
@@ -97,6 +101,7 @@ impl Shared {
                 return Some(Frame {
                     shared: self.clone(),
                     key,
+                    published: false,
                 });
             }
             let remaining = until.map(|until| until.saturating_duration_since(Instant::now()));
@@ -138,51 +143,66 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    /// Returns an image after its copy has finished, or was never started.
-    fn release(&self, key: Key) {
-        self.pool.lock().release(key);
-        self.changed.notify_all();
-    }
-
     /// Encodes a copy of the newest image into `target`, which waits on the GPU for its render.
-    /// `None` when there is nothing to copy or `target` has another size.
+    /// `None` when there is nothing to copy or `target` has another size or format.
     fn encode_copy(
         self: &Arc<Self>,
         queue: &PresentQueue,
         target: &ProtocolObject<dyn MTLTexture>,
-    ) -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+    ) -> Option<(CopyBuffer, Arc<Reading>)> {
         let (key, rendered) = self.pool.lock().take()?;
+        let reading = Arc::new(Reading {
+            shared: self.clone(),
+            key,
+        });
         let image = &self.images[key.index];
         let source = &image.texture;
-        let encoded = (source.width() == target.width() && source.height() == target.height())
-            .then(|| queue.0.commandBuffer())
-            .flatten()
-            .and_then(|buffer| {
-                buffer.setLabel(Some(ns_string!("(wgpu internal) Latest image present")));
-                buffer.encodeWaitForEvent_value(ProtocolObject::from_ref(&*image.rendered), rendered);
-                let blit = buffer.blitCommandEncoder()?;
-                let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-                let size = MTLSize {
-                    width: source.width(),
-                    height: source.height(),
-                    depth: 1,
-                };
-                unsafe {
-                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        source, 0, 0, origin, size, target, 0, 0, origin);
-                }
-                blit.endEncoding();
-                Some(buffer)
-            });
-        let Some(buffer) = encoded else {
-            self.release(key);
+        if source.width() != target.width()
+            || source.height() != target.height()
+            || source.pixelFormat() != target.pixelFormat()
+        {
             return None;
+        }
+        let buffer = queue.0.commandBuffer()?;
+        buffer.setLabel(Some(ns_string!("(wgpu internal) Latest image present")));
+        buffer.encodeWaitForEvent_value(ProtocolObject::from_ref(&*image.rendered), rendered);
+        let blit = buffer.blitCommandEncoder()?;
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let size = MTLSize {
+            width: source.width(),
+            height: source.height(),
+            depth: 1,
         };
-        let shared = self.clone();
-        let completed = block2::RcBlock::new(move |_: CompletedBuffer| shared.release(key));
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                source, 0, 0, origin, size, target, 0, 0, origin);
+        }
+        blit.endEncoding();
+        let copied = Cell::new(Some(reading.clone()));
+        let completed = block2::RcBlock::new(move |_: CompletedBuffer| drop(copied.take()));
         // SAFETY: Metal copies this block; retained state outlives its completion callback.
         unsafe { buffer.addCompletedHandler(block2::RcBlock::as_ptr(&completed)) };
-        Some(buffer)
+        Some((buffer, reading))
+    }
+}
+
+/// A presenter's hold on the image it copies; dropping the last clone lets it be reused.
+#[derive(Debug)]
+struct Reading {
+    shared: Arc<Shared>,
+    key: Key,
+}
+
+impl Reading {
+    fn is_presentable(&self) -> bool {
+        self.shared.pool.lock().is_presentable(self.key)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.shared.pool.lock().release(self.key);
+        self.shared.changed.notify_all();
     }
 }
 
@@ -191,6 +211,7 @@ impl Shared {
 pub(super) struct Frame {
     shared: Arc<Shared>,
     key: Key,
+    published: bool,
 }
 
 impl Frame {
@@ -212,7 +233,8 @@ impl Frame {
     }
 
     /// Offers the image to the presenter; call after submitting all rendering to it.
-    pub(super) fn publish(self) {
+    pub(super) fn publish(mut self) {
+        self.published = true;
         self.shared.pool.lock().publish(self.key);
         self.shared.changed.notify_all();
     }
@@ -220,7 +242,8 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        if self.shared.pool.lock().abandon(self.key) {
+        if !self.published {
+            self.shared.pool.lock().abandon(self.key);
             self.shared.changed.notify_all();
         }
     }
@@ -337,6 +360,11 @@ impl Mailbox {
 
 #[cfg(test)]
 impl Mailbox {
+    /// Keeps finished renders from returning their images.
+    pub(super) fn hold_pool(&self) -> impl Drop + '_ {
+        self.shared.pool.lock()
+    }
+
     pub(super) fn has_display_link(&self) -> bool {
         matches!(&self.presenter, Presenter::Display { link: Some(link), .. } if link.is_attached())
     }
@@ -355,7 +383,7 @@ fn spawn(run: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
         .ok()
 }
 
-/// Dropping `queue` on exit drains it off the caller's thread.
+/// Leaves `turnstile` only once nothing it started can still touch the layer.
 fn present_immediately(
     shared: Arc<Shared>,
     layer: Layer,
@@ -369,7 +397,8 @@ fn present_immediately(
             GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInteractive),
         )),
     );
-    let turn = turnstile.enter(|| shared.is_stopped());
+    let unfinished = DispatchGroup::new();
+    let turn = turnstile.enter(None, || shared.is_stopped());
     while turn.is_some() && shared.wait_for_image() {
         autoreleasepool(|_| {
             let Some(drawable) = layer.0.nextDrawable() else {
@@ -377,33 +406,51 @@ fn present_immediately(
                 return;
             };
             // The wait for a drawable is over, so this picks the newest frame, or none if stopped.
-            if let Some(buffer) = shared.encode_copy(&queue, &drawable.texture()) {
-                present_when_scheduled(&shared, &presents, &buffer, Drawable(drawable));
+            if let Some((buffer, image)) = shared.encode_copy(&queue, &drawable.texture()) {
+                let drawable = Drawable(drawable);
+                present_when_scheduled(&presents, &buffer, drawable, image, unfinished.enter());
                 buffer.commit();
             }
         });
     }
+    // Every copy completes, then every present is made or skipped and its drawable released.
+    drop(queue);
+    let _ = unfinished.wait(DispatchTime::FOREVER);
     drop(turn);
     // This can be the layer's last reference, and layers may only be torn down on main.
     DispatchQueue::main().exec_async(move || drop(layer));
 }
 
 /// Presents off Metal's callback thread, where a slow window server would delay other callbacks.
+///
+/// Metal was observed to schedule a copy only after the event it waits for is signaled. A render
+/// that fails to signal is recorded before the CPU signals for it, so its image is skipped here.
 fn present_when_scheduled(
-    shared: &Arc<Shared>,
     presents: &DispatchRetained<DispatchQueue>,
     buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     drawable: Drawable,
+    image: Arc<Reading>,
+    unfinished: DispatchGroupGuard,
 ) {
-    let shared = shared.clone();
     let presents = presents.clone();
-    let scheduled = block2::RcBlock::new(move |_: CompletedBuffer| {
-        let shared = shared.clone();
-        let drawable = drawable.clone();
+    // Taken by the only call, because Metal can keep the block itself alive for longer.
+    let pending = Cell::new(Some((drawable, image, unfinished)));
+    let scheduled = block2::RcBlock::new(move |buffer: CompletedBuffer| {
+        let Some((drawable, image, unfinished)) = pending.take() else {
+            return;
+        };
+        // SAFETY: Metal passes the live command buffer to its handler.
+        let failed = unsafe { buffer.as_ref() }.status() == MTLCommandBufferStatus::Error;
         presents.exec_async(move || {
-            if !shared.is_stopped() {
-                drawable.present();
-            }
+            autoreleasepool(|_| {
+                let drawable = drawable;
+                if !failed && image.is_presentable() {
+                    drawable.present();
+                }
+            });
+            drop(image);
+            // Last, after the pool has released every reference to the drawable.
+            drop(unfinished);
         });
     });
     // SAFETY: Metal copies this block; retained state outlives its scheduling callback.
@@ -418,7 +465,7 @@ fn present_on_refresh(shared: Arc<Shared>, receiver: Arc<Receiver>, queue: Prese
             let Some(drawable) = receiver.take(None) else {
                 return;
             };
-            if let Some(buffer) = shared.encode_copy(&queue, &drawable.texture()) {
+            if let Some((buffer, _)) = shared.encode_copy(&queue, &drawable.texture()) {
                 let drawable: Retained<ProtocolObject<dyn MTLDrawable>> =
                     ProtocolObject::from_retained(drawable);
                 buffer.presentDrawable(&drawable);
@@ -504,7 +551,7 @@ pub(super) mod tests {
             self.ivars().changed.notify_all();
         }
 
-        fn calls(&self) -> usize {
+        pub fn calls(&self) -> usize {
             self.ivars().calls.lock().0
         }
     }
@@ -554,7 +601,11 @@ pub(super) mod tests {
         /// Publishes a frame filled with `red`, optionally held back by the gate. An empty buffer
         /// carries the signal, as in many submissions, so it must also cover the one before it.
         fn render(&self, red: f64, gated: bool) -> Key {
-            let frame = self.shared.acquire(None).unwrap();
+            self.render_in(&self.shared, red, gated)
+        }
+
+        fn render_in(&self, shared: &Arc<Shared>, red: f64, gated: bool) -> Key {
+            let frame = shared.acquire(None).unwrap();
             let key = frame.key;
             let buffer = self.renders.commandBuffer().unwrap();
             if gated {
@@ -631,7 +682,8 @@ pub(super) mod tests {
         let Some(gpu) = Gpu::new() else { return };
         let taken = gpu.render(1.0, true);
         let target = gpu.target();
-        let copy = gpu.shared.encode_copy(&gpu.copies, &target).unwrap();
+        let (copy, reading) = gpu.shared.encode_copy(&gpu.copies, &target).unwrap();
+        drop(reading);
         copy.commit();
 
         // Newer frames queue behind the gate, and none may land in the image being copied.
@@ -656,7 +708,7 @@ pub(super) mod tests {
                 let red = (frame % 251) as u8;
                 gpu.render(f64::from(red) / 255.0, false);
                 let target = gpu.target();
-                let copy = gpu.shared.encode_copy(&gpu.copies, &target).unwrap();
+                let (copy, _) = gpu.shared.encode_copy(&gpu.copies, &target).unwrap();
                 copy.commit();
                 copies.push((copy, target, red));
             });
@@ -668,31 +720,88 @@ pub(super) mod tests {
     }
 
     /// A failed render never signals from the GPU, which would hang the copy and later teardown.
+    /// By the time the copy is scheduled, its image must already count as not presentable.
     #[test]
-    fn a_failed_render_releases_the_copy_waiting_for_it() {
+    fn a_failed_render_releases_the_copy_waiting_for_it_without_presenting() {
         let Some(gpu) = Gpu::new() else { return };
         let frame = gpu.shared.acquire(None).unwrap();
         let abandoned = gpu.renders.commandBuffer().unwrap();
         let render = frame.signal_rendered(&abandoned); // never committed
         frame.publish();
-        let copy = gpu.shared.encode_copy(&gpu.copies, &gpu.target()).unwrap();
+        let target = gpu.target();
+        let (copy, reading) = gpu.shared.encode_copy(&gpu.copies, &target).unwrap();
+        assert!(reading.is_presentable());
+        let (sender, scheduled) = channel();
+        let handler = block2::RcBlock::new(move |_: CompletedBuffer| {
+            sender.send(reading.is_presentable()).unwrap();
+        });
+        unsafe { copy.addScheduledHandler(block2::RcBlock::as_ptr(&handler)) };
         copy.commit();
         render.finish(false);
         copy.waitUntilCompleted();
         assert_eq!(copy.status(), MTLCommandBufferStatus::Completed);
+        assert_eq!(scheduled.recv(), Ok(false));
     }
 
-    /// A drawable from before a resize must not be written, and must not cost the pool an image.
+    /// A drawable from before a reconfiguration must not be written, or cost the pool an image.
     #[test]
     fn mismatched_drawables_release_the_image() {
         let Some(gpu) = Gpu::new() else { return };
         let descriptor = MTLTextureDescriptor::new();
         descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         let small = gpu.device.newTextureWithDescriptor(&descriptor).unwrap();
-        for _ in 0..SLOTS * 2 {
-            gpu.render(1.0, false);
-            assert!(gpu.shared.encode_copy(&gpu.copies, &small).is_none());
+        unsafe {
+            descriptor.setWidth(SIZE);
+            descriptor.setHeight(SIZE);
         }
+        descriptor.setPixelFormat(MTLPixelFormat::RGBA16Float);
+        let wide = gpu.device.newTextureWithDescriptor(&descriptor).unwrap();
+        for _ in 0..SLOTS {
+            for target in [&small, &wide] {
+                gpu.render(1.0, false);
+                assert!(gpu.shared.encode_copy(&gpu.copies, target).is_none());
+            }
+        }
+    }
+
+    /// Frames that were never rendered to are cleared by a render pass before presenting.
+    #[test]
+    fn images_are_renderable_whatever_usage_is_configured() {
+        let Some(gpu) = Gpu::new() else { return };
+        let layer = CAMetalLayer::new();
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        let mut config = config();
+        config.usage = wgt::TextureUses::COPY_DST;
+        let shared = Shared::new(&layer, &gpu.device, &config, Admission::Submitted).unwrap();
+        let frame = shared.acquire(None).unwrap();
+        assert!(frame
+            .texture()
+            .usage()
+            .contains(MTLTextureUsage::RenderTarget));
+    }
+
+    /// The next presenter must not start while an old copy can still write to a drawable.
+    #[test]
+    fn a_stopped_presenter_holds_the_layer_until_its_copies_finish() {
+        let Some(gpu) = Gpu::new() else { return };
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&gpu.device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(false);
+        layer.setDrawableSize(objc2_core_foundation::CGSize::new(SIZE as _, SIZE as _));
+        let turnstile = Turnstile::of(&layer);
+        let mailbox = Mailbox::immediate(layer, &gpu.device, &config(), turnstile.clone()).unwrap();
+        gpu.render_in(&mailbox.shared, 1.0, true);
+        while mailbox.shared.pool.lock().has_ready() {
+            std::thread::yield_now();
+        }
+        drop(mailbox);
+        let early = turnstile.enter(Some(Duration::from_millis(100)), || false);
+        gpu.gate.setSignaledValue(1);
+        assert!(early.is_none());
+        assert!(turnstile
+            .enter(Some(Duration::from_secs(5)), || false)
+            .is_some());
     }
 
     /// Dropping must return while the presenter is stuck in `nextDrawable`, as in a hidden window.
@@ -701,7 +810,7 @@ pub(super) mod tests {
         let Some(gpu) = Gpu::new() else { return };
         let layer = StuckLayer::new();
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        let turnstile = Arc::new(Turnstile::default());
+        let turnstile = Turnstile::of(&layer);
         let start = || {
             let layer = Retained::into_super(layer.retain());
             Mailbox::immediate(layer, &gpu.device, &config(), turnstile.clone()).unwrap()
@@ -724,7 +833,7 @@ pub(super) mod tests {
         assert!(turnstile.is_occupied());
 
         layer.open();
-        let turn = turnstile.enter(|| false);
+        let turn = turnstile.enter(None, || false);
         assert!(turn.is_some(), "the stopped presenter leaves by itself");
         assert_eq!(layer.calls(), 1, "no stopped presenter asks again");
     }
