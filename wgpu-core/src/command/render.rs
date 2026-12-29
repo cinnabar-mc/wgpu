@@ -1211,11 +1211,17 @@ impl RenderPassInfo {
             // textures will be reinitialized at the end of the command buffer
             // (by [`BakedCommands::initialize_discarded_depth_slices`]),
             // because the primary init tracker does not track individual slices.
-            texture_memory_actions.discard(TextureSurfaceDiscard {
-                texture: view.parent.clone(),
-                mip_level: view.selector.mips.start,
-                layer_or_depth_slice: depth_slice.unwrap_or(view.selector.layers.start),
-            });
+            let layers_or_depth_slices = match depth_slice {
+                Some(slice) => slice..slice + 1,
+                None => view.selector.layers.clone(),
+            };
+            for layer_or_depth_slice in layers_or_depth_slices {
+                texture_memory_actions.discard(TextureSurfaceDiscard {
+                    texture: view.parent.clone(),
+                    mip_level: view.selector.mips.start,
+                    layer_or_depth_slice,
+                });
+            }
         }
     }
 
@@ -1414,11 +1420,13 @@ impl RenderPassInfo {
                     ));
                 } else if at.depth.store_op() == StoreOp::Discard {
                     // Both are discarded using the regular path.
-                    texture_memory_actions.discard(TextureSurfaceDiscard {
-                        texture: view.parent.clone(),
-                        mip_level: view.selector.mips.start,
-                        layer_or_depth_slice: view.selector.layers.start,
-                    });
+                    for layer in view.selector.layers.clone() {
+                        texture_memory_actions.discard(TextureSurfaceDiscard {
+                            texture: view.parent.clone(),
+                            mip_level: view.selector.mips.start,
+                            layer_or_depth_slice: layer,
+                        });
+                    }
                 }
             }
 

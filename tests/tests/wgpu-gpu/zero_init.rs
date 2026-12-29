@@ -65,6 +65,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         DISCARDING_DEPTH_TARGET_RESETS_TEXTURE_INIT_STATE_DEPTH32FLOAT_STENCIL8,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_AT_NONZERO_MIP_AND_LAYER,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_TEST,
+        DISCARDING_MULTIVIEW_TARGET_RESETS_EVERY_LAYER,
         RENDER_PASS_LOAD_INITS_WHOLE_3D_MIP,
         RENDER_PASS_STORE_INITS_ONLY_TARGET_3D_MIP,
         RENDER_PASS_STORE_INITS_ONLY_TARGET_COLOR_SUBRESOURCE,
@@ -1235,6 +1236,77 @@ static DISCARDING_COLOR_TARGET_AT_NONZERO_MIP_AND_LAYER: GpuTestConfiguration =
                 }
             }
         });
+
+// Checks that discarding a view with several array layers resets the init state of all of them.
+#[apply(gpu_test!)]
+static DISCARDING_MULTIVIEW_TARGET_RESETS_EVERY_LAYER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .features(Features::MULTIVIEW | Features::DEPTH32FLOAT_STENCIL8)
+                .limits(Limits {
+                    max_multiview_view_count: 2,
+                    ..Limits::defaults()
+                }),
+        )
+        .run_async(|ctx| async move {
+            // Depth and stencil discards are tracked separately if their load ops differ.
+            for stencil_load in [LoadOp::Clear(0xff), LoadOp::Load] {
+                check_multiview_discard(&ctx, stencil_load).await;
+            }
+        });
+
+async fn check_multiview_discard(ctx: &TestingContext, stencil_load: LoadOp<u32>) {
+    let texture = ctx.device.create_texture(&TextureDescriptor {
+        label: Some("Multiview target"),
+        size: Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Depth32FloatStencil8,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let readback = ReadbackBuffers::new(&ctx.device, &texture);
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+
+    for (stencil_load, store) in [
+        (LoadOp::Clear(0xff), StoreOp::Store),
+        (stencil_load, StoreOp::Discard),
+    ] {
+        encoder.begin_render_pass(&RenderPassDescriptor {
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &view,
+                depth_ops: Some(Operations {
+                    load: LoadOp::Clear(1.0),
+                    store,
+                }),
+                stencil_ops: Some(Operations {
+                    load: stencil_load,
+                    store,
+                }),
+            }),
+            multiview_mask: core::num::NonZeroU32::new(0b11),
+            ..Default::default()
+        });
+    }
+
+    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    ctx.queue.submit([encoder.finish()]);
+    assert!(
+        readback.are_zero(ctx).await,
+        "a layer discarded after {stencil_load:?} of stencil was not zeroed"
+    );
+}
 
 #[apply(gpu_test!)]
 static DISCARDING_DEPTH_TARGET_AT_NONZERO_MIP_AND_LAYER: GpuTestConfiguration =
