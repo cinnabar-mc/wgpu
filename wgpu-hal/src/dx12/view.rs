@@ -118,6 +118,17 @@ impl AttachedSubresources {
 }
 
 impl ViewDescriptor {
+    /// The number of layers that a render pass attaches, which is one for views that are
+    /// not arrays, whatever their layer range.
+    fn attached_layer_count(&self, texture_layer_count: u32) -> u32 {
+        match self.dimension {
+            wgt::TextureViewDimension::D1 | wgt::TextureViewDimension::D2 => 1,
+            _ => self
+                .array_layer_count
+                .min(texture_layer_count - self.array_layer_base),
+        }
+    }
+
     pub(super) fn discardable_subresources(
         &self,
         texture: &super::Texture,
@@ -149,9 +160,7 @@ impl ViewDescriptor {
                 self.array_layer_base,
                 self.plane_slice(),
             ),
-            layer_count: self
-                .array_layer_count
-                .min(texture.array_layer_count() - self.array_layer_base),
+            layer_count: self.attached_layer_count(texture.array_layer_count()),
             layer_stride: texture.mip_level_count,
             plane_stride: texture.mip_level_count * texture.array_layer_count(),
         })
@@ -503,6 +512,30 @@ mod tests {
     #[test]
     fn discard_covers_only_the_attached_mip_of_each_layer() {
         assert_eq!(subresources([ATTACHED]), [7, 10]);
+    }
+
+    #[test]
+    fn only_array_views_attach_several_layers() {
+        let attached = |dimension, array_layer_count| {
+            ViewDescriptor {
+                dimension,
+                aspects: Fa::COLOR,
+                rtv_dsv_format: Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                srv_uav_format: None,
+                multisampled: false,
+                array_layer_base: 2,
+                array_layer_count,
+                mip_level_base: 0,
+                mip_level_count: 1,
+                swizzle: Default::default(),
+                plane_slice_override: None,
+            }
+            .attached_layer_count(5)
+        };
+        assert_eq!(attached(wgt::TextureViewDimension::D2, !0), 1);
+        assert_eq!(attached(wgt::TextureViewDimension::D2, 2), 1);
+        assert_eq!(attached(wgt::TextureViewDimension::D2Array, 2), 2);
+        assert_eq!(attached(wgt::TextureViewDimension::D2Array, !0), 3);
     }
 
     #[test]

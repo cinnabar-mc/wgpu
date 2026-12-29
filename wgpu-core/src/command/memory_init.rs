@@ -5,13 +5,14 @@ use alloc::{
 use core::ops::Range;
 
 use hashbrown::hash_map::Entry;
+use smallvec::SmallVec;
 
 use crate::{
     device::{Device, DeviceError},
     init_tracker::*,
     resource::{ParentDevice, RawResourceAccess, Texture, Trackable},
     snatch::SnatchGuard,
-    track::{DeviceTracker, TextureTracker},
+    track::{DeviceTracker, TextureTracker, TrackerIndex},
     FastHashMap,
 };
 
@@ -32,11 +33,60 @@ pub(crate) struct TextureSurfaceDiscard {
 
 pub(crate) type SurfacesInDiscardState = Vec<TextureSurfaceDiscard>;
 
+/// The texture initialization needs of a command buffer, in recording order.
+///
+/// Actions on render attachments are recorded even if they are initialized at the time,
+/// because a command buffer that is submitted first can still discard their contents.
+/// [`Self::retain_uninitialized`] drops the ones that turn out to need nothing.
+#[derive(Default)]
+struct TextureInitActions {
+    actions: Vec<TextureInitTrackerAction>,
+    /// The ranges in `actions`, by texture.
+    recorded: FastHashMap<TrackerIndex, SmallVec<[TextureInitRange; 1]>>,
+}
+
+impl TextureInitActions {
+    /// Records `action`, unless earlier actions already cover it.
+    ///
+    /// Textures are initialized ahead of the whole command buffer, so only the first
+    /// action on a subresource has an effect.
+    fn record(&mut self, action: &TextureInitTrackerAction) {
+        let can_be_discarded = action
+            .texture
+            .desc
+            .usage
+            .contains(wgt::TextureUsages::RENDER_ATTACHMENT);
+        if !can_be_discarded && !is_pending(action) {
+            return;
+        }
+
+        let recorded = self
+            .recorded
+            .entry(action.texture.tracker_index())
+            .or_default();
+        if !recorded.iter().any(|range| range.contains(&action.range)) {
+            recorded.push(action.range.clone());
+            self.actions.push(action.clone());
+        }
+    }
+
+    /// Drops the actions whose textures are already initialized.
+    fn retain_uninitialized(&mut self) {
+        self.actions.retain(is_pending);
+    }
+}
+
+/// Whether `action` affects any subresource that is currently uninitialized.
+fn is_pending(action: &TextureInitTrackerAction) -> bool {
+    let status = action.texture.initialization_status.read();
+    status.check_action(action).is_some()
+}
+
 #[derive(Default)]
 pub(crate) struct CommandBufferTextureMemoryActions {
     /// The tracker actions that we need to be executed before the command
     /// buffer is executed.
-    init_actions: Vec<TextureInitTrackerAction>,
+    init_actions: TextureInitActions,
     /// Tracks surfaces that were previously discarded within this command buffer.
     ///
     /// If a later pass reads from one of these surfaces, we must insert an immediate
@@ -55,7 +105,7 @@ pub(crate) struct CommandBufferTextureMemoryActions {
 
 impl CommandBufferTextureMemoryActions {
     pub(crate) fn drain_init_actions(&mut self) -> Drain<'_, TextureInitTrackerAction> {
-        self.init_actions.drain(..)
+        self.init_actions.actions.drain(..)
     }
 
     pub(crate) fn discard(&mut self, discard: TextureSurfaceDiscard) {
@@ -90,20 +140,10 @@ impl CommandBufferTextureMemoryActions {
         // require inline initialization, which will be done by `fixup_discarded_surfaces`.
         let mut immediately_necessary_clears = SurfacesInDiscardState::new();
 
-        // Note that within a command buffer we may stack arbitrary memory init
-        // actions on the same texture Since we react to them in sequence, they
-        // are going to be dropped again at queue submit
-        //
         // We don't need to add MemoryInitKind::NeedsInitializedMemory to
         // init_actions if a surface is part of the discard list. But that would
         // mean splitting up the action which is more than we'd win here.
-        self.init_actions.extend(
-            action
-                .texture
-                .initialization_status
-                .read()
-                .check_action(action),
-        );
+        self.init_actions.record(action);
 
         // We expect very few discarded surfaces at any point in time which is
         // why a simple linear search is likely best. (i.e. most of the time
@@ -146,7 +186,7 @@ impl CommandBufferTextureMemoryActions {
                 // is necessary.
                 if !is_3d {
                     let layer = discarded_surface.layer_or_depth_slice;
-                    init_actions.push(TextureInitTrackerAction {
+                    init_actions.record(&TextureInitTrackerAction {
                         texture: discarded_surface.texture.clone(),
                         range: TextureInitRange {
                             mip_range: discarded_surface.mip_level
@@ -217,16 +257,20 @@ pub(crate) fn fixup_discarded_surfaces<InitIter: Iterator<Item = TextureSurfaceD
             snatch_guard,
             device.instance_flags,
         )
-        .unwrap();
+        .expect("passes only discard textures that can be cleared");
     }
 }
 
 impl BakedCommands {
     /// Whether submitting these commands must first update resource init states, which may
     /// record clears. Without it, [`Self::initialize_texture_memory`] records nothing.
-    pub(crate) fn needs_memory_init(&self) -> bool {
-        !self.buffer_memory_init_actions.is_empty()
-            || !self.texture_memory_actions.init_actions.is_empty()
+    ///
+    /// This depends on the current init states, so all command buffers that execute earlier
+    /// must have updated them.
+    pub(crate) fn needs_memory_init(&mut self) -> bool {
+        let texture_init_actions = &mut self.texture_memory_actions.init_actions;
+        texture_init_actions.retain_uninitialized();
+        !self.buffer_memory_init_actions.is_empty() || !texture_init_actions.actions.is_empty()
     }
 
     /// Initialize buffers.

@@ -1470,3 +1470,125 @@ fn planar_copy_texture_buffer() {
         Some(invalid_aspect),
     );
 }
+
+/// Discarded contents have to be zeroed before they are read again, but textures imported from
+/// `hal` cannot be zeroed. Ensures that using them after a discard is still possible.
+#[test]
+fn use_after_discarding_imported_texture() {
+    use wgpu_hal::Device as _;
+
+    let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::MULTIVIEW,
+        required_limits: wgpu::Limits {
+            max_multiview_view_count: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let import = |format, layers| {
+        let desc = wgpu::TextureDescriptor {
+            label: Some("imported"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        };
+        // SAFETY: The noop backend has no resources that could be misused.
+        unsafe {
+            let hal_texture = device
+                .as_hal::<wgpu_hal::api::Noop>()
+                .unwrap()
+                .create_texture(&wgpu_hal::TextureDescriptor {
+                    label: desc.label,
+                    size: desc.size,
+                    mip_level_count: desc.mip_level_count,
+                    sample_count: desc.sample_count,
+                    dimension: desc.dimension,
+                    format: desc.format,
+                    usage: wgpu::TextureUses::COLOR_TARGET,
+                    memory_flags: wgpu_hal::MemoryFlags::empty(),
+                    view_formats: vec![],
+                    texture_binding_view_dimension: None,
+                })
+                .unwrap();
+            device.create_texture_from_hal::<wgpu_hal::api::Noop>(
+                hal_texture,
+                &desc,
+                wgpu::TextureUses::UNINITIALIZED,
+                true,
+            )
+        }
+    };
+    let pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, layers, store| {
+        let is_color = !view.texture().format().is_depth_stencil_format();
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: is_color
+                .then_some(Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store,
+                    },
+                }))
+                .as_slice(),
+            depth_stencil_attachment: (!is_color).then_some(
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store,
+                    }),
+                },
+            ),
+            multiview_mask: std::num::NonZeroU32::new((1u32 << layers) - 1).filter(|_| layers > 1),
+            ..Default::default()
+        });
+    };
+
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Depth24PlusStencil8,
+    ] {
+        for layers in [1, 2] {
+            for in_same_encoder in [true, false] {
+                let texture = import(format, layers);
+                let every_layer = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: (layers > 1).then_some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                let last_layer = texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layers - 1,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+
+                valid(&device, || {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    pass(&mut encoder, &every_layer, layers, wgpu::StoreOp::Discard);
+                    if !in_same_encoder {
+                        queue.submit([encoder.finish()]);
+                        encoder = device.create_command_encoder(&Default::default());
+                    }
+                    pass(&mut encoder, &last_layer, 1, wgpu::StoreOp::Store);
+                    queue.submit([encoder.finish()]);
+                });
+            }
+        }
+    }
+}

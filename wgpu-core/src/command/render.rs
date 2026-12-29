@@ -43,7 +43,7 @@ use crate::{
     resource::{
         Buffer, DestroyedResourceError, InvalidOrDestroyedResourceError, InvalidResourceError,
         Labeled, MissingBufferUsageError, MissingTextureUsageError, ParentDevice, QuerySet,
-        RawResourceAccess, ResourceErrorIdent, Texture, TextureView,
+        RawResourceAccess, ResourceErrorIdent, Texture, TextureClearMode, TextureView,
         TextureViewNotRenderableReason,
     },
     snatch::SnatchGuard,
@@ -184,6 +184,29 @@ impl<V: Copy + Default> ResolvedPassChannel<V> {
 
     fn hal_ops(&self) -> hal::AttachmentOps {
         load_hal_ops(self.load_op()) | store_hal_ops(self.store_op())
+    }
+
+    fn store_if_unrecoverable(&mut self, view: &TextureView) {
+        if let Self::Operational(ops) = self {
+            ops.store = recoverable_store_op(view, ops.store);
+        }
+    }
+}
+
+/// Returns the store op to use for an attachment that was given `store_op`.
+///
+/// Discarded contents have to be zeroed before they are read again, which is not possible
+/// for textures imported from `hal`. Their contents are stored instead, except for
+/// transient attachments, which can never be read again.
+fn recoverable_store_op(view: &TextureView, store_op: StoreOp) -> StoreOp {
+    let is_transient = view
+        .desc
+        .usage
+        .contains(TextureUsages::TRANSIENT_ATTACHMENT);
+    if !is_transient && matches!(*view.parent.clear_mode.read(), TextureClearMode::None) {
+        StoreOp::Store
+    } else {
+        store_op
     }
 }
 
@@ -1962,7 +1985,7 @@ impl CommandEncoder {
                             depth_slice: *depth_slice,
                             resolve_target: resolve_target.map(Arc::clone),
                             load_op: *load_op,
-                            store_op: *store_op,
+                            store_op: recoverable_store_op(view, *store_op),
                         }));
                 } else {
                     arc_desc.color_attachments.push(None);
@@ -2113,6 +2136,10 @@ impl CommandEncoder {
             } else {
                 None
             };
+            if let Some(at) = &mut arc_desc.depth_stencil_attachment {
+                at.depth.store_if_unrecoverable(&at.view);
+                at.stencil.store_if_unrecoverable(&at.view);
+            }
 
             arc_desc.timestamp_writes = desc
                 .timestamp_writes

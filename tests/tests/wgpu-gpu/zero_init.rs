@@ -65,7 +65,9 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         DISCARDING_DEPTH_TARGET_RESETS_TEXTURE_INIT_STATE_DEPTH32FLOAT_STENCIL8,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_AT_NONZERO_MIP_AND_LAYER,
         DISCARDING_EITHER_DEPTH_OR_STENCIL_ASPECT_TEST,
-        DISCARDING_MULTIVIEW_TARGET_RESETS_EVERY_LAYER,
+        DISCARDING_MULTIVIEW_COLOR_TARGET_RESETS_EVERY_LAYER,
+        DISCARDING_MULTIVIEW_DEPTH_TARGET_RESETS_EVERY_LAYER,
+        DISCARDING_TARGET_USED_BY_FINISHED_COMMAND_BUFFER,
         RENDER_PASS_LOAD_INITS_WHOLE_3D_MIP,
         RENDER_PASS_STORE_INITS_ONLY_TARGET_3D_MIP,
         RENDER_PASS_STORE_INITS_ONLY_TARGET_COLOR_SUBRESOURCE,
@@ -1237,75 +1239,189 @@ static DISCARDING_COLOR_TARGET_AT_NONZERO_MIP_AND_LAYER: GpuTestConfiguration =
             }
         });
 
+/// How the contents that a render pass discarded are used next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UseAfterDiscard {
+    /// The command buffer that discarded them reads them.
+    SameEncoderReads,
+    /// Another command buffer reads them. It is finished before the discard is submitted.
+    FinishedBufferReads,
+    /// Another command buffer replaces them, and a later submission reads the result. It is
+    /// finished before the discard is submitted.
+    FinishedBufferOverwrites,
+}
+
+// Checks that a command buffer sees the discards of command buffers submitted before it, even
+// if the texture was still initialized when it was finished.
+#[apply(gpu_test!)]
+static DISCARDING_TARGET_USED_BY_FINISHED_COMMAND_BUFFER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .features(Features::DEPTH32FLOAT_STENCIL8)
+                .downlevel_flags(DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES),
+        )
+        .run_async(|ctx| async move {
+            for format in [
+                TextureFormat::Rgba8Unorm,
+                TextureFormat::Depth32FloatStencil8,
+            ] {
+                check_discard_of_every_layer(&ctx, format, 1).await;
+            }
+        });
+
 // Checks that discarding a view with several array layers resets the init state of all of them.
 #[apply(gpu_test!)]
-static DISCARDING_MULTIVIEW_TARGET_RESETS_EVERY_LAYER: GpuTestConfiguration =
+static DISCARDING_MULTIVIEW_COLOR_TARGET_RESETS_EVERY_LAYER: GpuTestConfiguration =
+    GpuTestConfiguration::new()
+        .parameters(
+            TestParameters::default()
+                .features(Features::MULTIVIEW)
+                .limits(Limits {
+                    max_multiview_view_count: 2,
+                    ..Limits::defaults()
+                })
+                // llvmpipe crashes when it poisons a discarded color target with several layers.
+                .skip(FailureCase::lvp_poison_memory("")),
+        )
+        .run_async(|ctx| async move {
+            check_discard_of_every_layer(&ctx, TextureFormat::Rgba8Unorm, 2).await;
+        });
+
+// As above, for depth/stencil targets.
+#[apply(gpu_test!)]
+static DISCARDING_MULTIVIEW_DEPTH_TARGET_RESETS_EVERY_LAYER: GpuTestConfiguration =
     GpuTestConfiguration::new()
         .parameters(
             TestParameters::default()
                 .features(Features::MULTIVIEW | Features::DEPTH32FLOAT_STENCIL8)
+                .downlevel_flags(DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES)
                 .limits(Limits {
                     max_multiview_view_count: 2,
                     ..Limits::defaults()
                 }),
         )
         .run_async(|ctx| async move {
-            // Depth and stencil discards are tracked separately if their load ops differ.
-            for stencil_load in [LoadOp::Clear(0xff), LoadOp::Load] {
-                check_multiview_discard(&ctx, stencil_load).await;
-            }
+            check_discard_of_every_layer(&ctx, TextureFormat::Depth32FloatStencil8, 2).await;
         });
 
-async fn check_multiview_discard(ctx: &TestingContext, stencil_load: LoadOp<u32>) {
+async fn check_discard_of_every_layer(ctx: &TestingContext, format: TextureFormat, layers: u32) {
+    for next_use in [
+        UseAfterDiscard::SameEncoderReads,
+        UseAfterDiscard::FinishedBufferReads,
+        UseAfterDiscard::FinishedBufferOverwrites,
+    ] {
+        // Depth and stencil discards are tracked separately if their load ops differ.
+        for stencil_load in [LoadOp::Clear(0xff), LoadOp::Load] {
+            check_use_after_discard(ctx, format, layers, stencil_load, next_use).await;
+        }
+    }
+}
+
+async fn check_use_after_discard(
+    ctx: &TestingContext,
+    format: TextureFormat,
+    layers: u32,
+    stencil_load: LoadOp<u32>,
+    next_use: UseAfterDiscard,
+) {
     let texture = ctx.device.create_texture(&TextureDescriptor {
-        label: Some("Multiview target"),
+        label: Some("Discarded target"),
         size: Extent3d {
             width: 64,
             height: 64,
-            depth_or_array_layers: 2,
+            depth_or_array_layers: layers,
         },
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::Depth32FloatStencil8,
+        format,
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&TextureViewDescriptor {
-        dimension: Some(TextureViewDimension::D2Array),
+        dimension: (layers > 1).then_some(TextureViewDimension::D2Array),
         ..Default::default()
     });
     let readback = ReadbackBuffers::new(&ctx.device, &texture);
-    let mut encoder = ctx.device.create_command_encoder(&Default::default());
 
-    for (stencil_load, store) in [
-        (LoadOp::Clear(0xff), StoreOp::Store),
-        (stencil_load, StoreOp::Discard),
-    ] {
-        encoder.begin_render_pass(&RenderPassDescriptor {
-            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                view: &view,
-                depth_ops: Some(Operations {
-                    load: LoadOp::Clear(1.0),
-                    store,
-                }),
-                stencil_ops: Some(Operations {
-                    load: stencil_load,
-                    store,
-                }),
+    let new_encoder = || ctx.device.create_command_encoder(&Default::default());
+    let fill = |encoder: &mut CommandEncoder, stencil_load, store| {
+        let is_color = !format.is_depth_stencil_format();
+        let color = is_color.then_some(RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::WHITE),
+                store,
+            },
+        });
+        let depth_stencil = (!is_color).then_some(RenderPassDepthStencilAttachment {
+            view: &view,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(1.0),
+                store,
             }),
-            multiview_mask: core::num::NonZeroU32::new(0b11),
+            stencil_ops: Some(Operations {
+                load: stencil_load,
+                store,
+            }),
+        });
+        encoder.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: color.map(Some).as_slice(),
+            depth_stencil_attachment: depth_stencil,
+            multiview_mask: (layers > 1)
+                .then(|| core::num::NonZeroU32::new((1 << layers) - 1).unwrap()),
             ..Default::default()
         });
-    }
+    };
 
-    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    let mut encoder = new_encoder();
+    fill(&mut encoder, LoadOp::Clear(0xff), StoreOp::Store);
     ctx.queue.submit([encoder.finish()]);
-    assert!(
-        readback.are_zero(ctx).await,
-        "a layer discarded after {stencil_load:?} of stencil was not zeroed"
-    );
+
+    let mut encoder = new_encoder();
+    let mut command_buffers = Vec::new();
+    fill(&mut encoder, stencil_load, StoreOp::Discard);
+    if next_use != UseAfterDiscard::SameEncoderReads {
+        command_buffers.push(encoder.finish());
+        encoder = new_encoder();
+    }
+    if next_use == UseAfterDiscard::FinishedBufferOverwrites {
+        fill(&mut encoder, LoadOp::Clear(0xff), StoreOp::Store);
+        command_buffers.push(encoder.finish());
+        ctx.queue.submit(command_buffers.drain(..));
+        encoder = new_encoder();
+    }
+    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    command_buffers.push(encoder.finish());
+    ctx.queue.submit(command_buffers);
+
+    let filled: &[(TextureAspect, &[u8])] = if format.is_depth_stencil_format() {
+        &[
+            (TextureAspect::DepthOnly, &1.0f32.to_le_bytes()),
+            (TextureAspect::StencilOnly, &[0xff]),
+        ]
+    } else {
+        &[(TextureAspect::All, &[0xff; 4])]
+    };
+    for &(aspect, filled_texel) in filled {
+        let expected = match next_use {
+            UseAfterDiscard::FinishedBufferOverwrites => filled_texel,
+            _ => &[0; 4][..filled_texel.len()],
+        };
+        let contents = readback.retrieve(ctx, aspect).await;
+        for layer in 0..layers {
+            let mut texels = contents.subresource(0, layer).chunks(expected.len());
+            assert!(
+                texels.all(|texel| texel == expected),
+                "expected layer {layer} of {layers} of {format:?} {aspect:?} to be {expected:?}, \
+                 with {next_use:?} and stencil {stencil_load:?}"
+            );
+        }
+    }
 }
 
 #[apply(gpu_test!)]

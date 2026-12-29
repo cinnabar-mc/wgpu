@@ -11,6 +11,15 @@ pub(crate) struct TextureInitRange {
     pub(crate) layer_range: Range<u32>,
 }
 
+impl TextureInitRange {
+    pub(crate) fn contains(&self, other: &Self) -> bool {
+        self.mip_range.start <= other.mip_range.start
+            && other.mip_range.end <= self.mip_range.end
+            && self.layer_range.start <= other.layer_range.start
+            && other.layer_range.end <= self.layer_range.end
+    }
+}
+
 // Returns true if a copy operation doesn't fully cover the texture init
 // tracking granularity. I.e. if this function returns true for a pending copy
 // operation, the target texture needs to be ensured to be initialized first!
