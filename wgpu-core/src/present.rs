@@ -166,9 +166,7 @@ impl Surface {
         operation: impl FnOnce(&dyn hal::DynSurface, &dyn hal::DynDevice) -> Result<T, wgt::ReflexError>,
     ) -> Result<T, wgt::ReflexError> {
         let device = self
-            .reflex_device
-            .lock()
-            .clone()
+            .configured_device()
             .ok_or(wgt::ReflexError::SurfaceUnconfigured)?;
         device
             .check_is_valid()
@@ -604,6 +602,6 @@ impl Surface {
     }
 }
 
-#[cfg(all(test, send_sync))]
+#[cfg(all(test, send_sync, feature = "wgsl"))]
 #[path = "present_reflex_tests.rs"]
 mod reflex_tests;

@@ -31,7 +31,8 @@ pub struct Surface<'window> {
     /// [cs]: crate::dispatch::InstanceInterface::create_surface
     pub(crate) inner: dispatch::DispatchSurface,
 
-    // Stores the latest `SurfaceConfiguration` that was set using `Surface::configure`.
+    // Stores the latest `SurfaceConfiguration` that was passed to `Surface::configure`.
+    // `wgpu-core` keeps track of the one in use itself.
     // It is required to set the attributes of the `SurfaceTexture` in the
     // `Surface::get_current_texture` method.
     // Because the `Surface::configure` method operates on an immutable reference this type has to
@@ -165,13 +166,16 @@ impl Surface<'_> {
     ///   (see [`SurfaceCapabilities::format_capabilities`]).
     /// - `config.width` or `config.height` is zero.
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
+        // This comes first, because `configure` can run the device-lost callback, which may
+        // configure the surface again.
+        *self.config.lock() = Some(config.clone());
         self.inner.configure(&device.inner, config);
-
-        let mut conf = self.config.lock();
-        *conf = Some(config.clone());
     }
 
     /// Returns the current configuration of [`Surface`], if configured.
+    ///
+    /// A [`Surface::configure`] call that fails doesn't change this if it was invalid, and leaves
+    /// the surface unconfigured otherwise.
     ///
     /// This is similar to [WebGPU `GPUcCanvasContext::getConfiguration`](https://gpuweb.github.io/gpuweb/#dom-gpucanvascontext-getconfiguration).
     ///
@@ -180,6 +184,10 @@ impl Surface<'_> {
     /// [`SurfaceColorSpace::Auto`] are returned as-is, not as the concrete
     /// values they resolved to.
     pub fn get_configuration(&self) -> Option<SurfaceConfiguration> {
+        #[cfg(wgpu_core)]
+        if let Some(surface) = self.inner.as_core_opt() {
+            return surface.wgpu_surface.configuration();
+        }
         self.config.lock().clone()
     }
 
@@ -601,5 +609,77 @@ impl From<wgc::instance::CreateSurfaceError> for CreateSurfaceError {
         Self {
             inner: CreateSurfaceErrorKind::Hal(e),
         }
+    }
+}
+
+#[cfg(all(test, custom, noop))]
+mod tests {
+    use alloc::sync::Arc;
+
+    use super::*;
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Runs a callback in `configure`, like a backend that loses the previous device there.
+    struct TestSurface(Mutex<Option<Hook>>);
+
+    impl fmt::Debug for TestSurface {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("TestSurface")
+        }
+    }
+
+    impl custom::SurfaceInterface for TestSurface {
+        fn get_capabilities(&self, _adapter: &dispatch::DispatchAdapter) -> SurfaceCapabilities {
+            SurfaceCapabilities::default()
+        }
+        fn configure(&self, _device: &dispatch::DispatchDevice, _config: &SurfaceConfiguration) {
+            let hook = self.0.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        fn get_current_texture(
+            &self,
+            _desc: Option<TextureDescriptor<'static>>,
+        ) -> (
+            Option<dispatch::DispatchTexture>,
+            SurfaceStatus,
+            dispatch::DispatchSurfaceOutputDetail,
+        ) {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn configuring_in_a_callback_supersedes_the_outer_call() {
+        let config = |width| SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: TextureFormat::Bgra8Unorm,
+            color_space: SurfaceColorSpace::Auto,
+            width,
+            height: 4,
+            present_mode: PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+        };
+        let (device, _queue) = Device::noop(&DeviceDescriptor::default());
+        let surface = Arc::new_cyclic(|surface: &alloc::sync::Weak<Surface<'static>>| {
+            let (surface, device) = (surface.clone(), device.clone());
+            let hook: Hook = Box::new(move || {
+                let surface = surface.upgrade().unwrap();
+                surface.configure(&device, &config(2));
+            });
+            Surface {
+                inner: dispatch::DispatchSurface::custom(TestSurface(Mutex::new(Some(hook)))),
+                config: Mutex::new(None),
+                _handle_source: None,
+            }
+        });
+        surface.configure(&device, &config(1));
+        assert_eq!(surface.get_configuration(), Some(config(2)));
+        surface.configure(&device, &config(3));
+        assert_eq!(surface.get_configuration(), Some(config(3)));
     }
 }

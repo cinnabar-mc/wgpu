@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-use hal::Instance as _;
+use hal::{noop::DeviceCall, Instance as _};
 use wgt::{ReflexError, ReflexMarker, ReflexSleepMode};
 
 use crate::{
@@ -219,7 +219,16 @@ fn config() -> wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>> {
 
 struct TestDevice {
     device: Arc<Device>,
-    _queue: Arc<Queue>,
+    queue: Arc<Queue>,
+}
+
+impl TestDevice {
+    /// Makes the device report its loss in `call`.
+    fn lose_in(&self, call: DeviceCall) {
+        let device = self.device.raw().as_any();
+        let device = device.downcast_ref::<hal::noop::Context>().unwrap();
+        device.lose_in(call);
+    }
 }
 
 struct Fixture {
@@ -261,6 +270,7 @@ impl Fixture {
         Self {
             surface: Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
                 reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend: [(wgt::Backend::Noop, surface)].into_iter().collect(),
             }),
@@ -284,10 +294,7 @@ impl Fixture {
                 .create_device_and_queue_from_hal(open.unwrap(), &desc)
         }
         .unwrap();
-        TestDevice {
-            device,
-            _queue: queue,
-        }
+        TestDevice { device, queue }
     }
 
     fn configure(&self, device: &TestDevice) {
@@ -379,6 +386,102 @@ fn device_lost_callback_can_use_the_surface_being_configured() {
     ));
     called.try_recv().unwrap();
     assert_eq!(fixture.surface.reflex_sleep(), Ok(()));
+}
+
+/// Releasing the surface from a device waits for the device and maps its buffers, which can lose it.
+#[test]
+fn device_lost_callback_can_use_the_surface_being_released() {
+    let newest = wgt::SurfaceConfiguration {
+        width: 8,
+        ..config()
+    };
+    for call in [
+        DeviceCall::Wait,
+        DeviceCall::GetFenceValue,
+        DeviceCall::MapBuffer,
+    ] {
+        for reconfigure in [true, false] {
+            let fixture = Fixture::new();
+            let device = fixture.device();
+            let (next, replacement) = (fixture.device(), fixture.device());
+            fixture.configure(&device);
+            let buffer = device
+                .device
+                .create_buffer(&crate::resource::BufferDescriptor {
+                    label: None,
+                    size: 4,
+                    usage: wgt::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+            buffer.map_async(wgt::MapMode::Read, 0, None, None);
+            device.lose_in(call);
+
+            let (sender, called) = mpsc::channel();
+            let surface = Arc::clone(&fixture.surface);
+            let (target, configuration) = (Arc::clone(&replacement.device), newest.clone());
+            device.device.set_device_lost_closure(Box::new(move |_, _| {
+                surface.reflex_sleep_mode();
+                surface.unconfigure();
+                assert_eq!(surface.configuration(), None);
+                surface.configure(&target, &configuration).unwrap();
+                sender.send(()).unwrap();
+            }));
+            let (surface, next) = (Arc::clone(&fixture.surface), Arc::clone(&next.device));
+            finishes(move || {
+                if reconfigure {
+                    surface.configure(&next, &config()).unwrap();
+                } else {
+                    surface.unconfigure();
+                }
+            });
+
+            called.try_recv().unwrap();
+            assert!(!device.device.is_valid());
+            // The callback configured the surface last.
+            let configured = fixture.surface.configured_device().unwrap();
+            assert!(Arc::ptr_eq(&configured, &replacement.device));
+            assert_eq!(fixture.surface.configuration(), Some(newest.clone()));
+        }
+    }
+}
+
+#[test]
+fn submitting_calls_the_device_lost_callback() {
+    let fixture = Fixture::new();
+    let device = fixture.device();
+    device.lose_in(DeviceCall::GetFenceValue);
+    let (sender, called) = mpsc::channel();
+    let lost = Arc::clone(&device.device);
+    device.device.set_device_lost_closure(Box::new(move |_, _| {
+        lost.poll(wgt::PollType::Poll).unwrap_err();
+        sender.send(()).unwrap();
+    }));
+    let queue = Arc::clone(&device.queue);
+    finishes(move || queue.submit(&[]));
+    called.try_recv().unwrap();
+}
+
+#[test]
+fn failed_configurations_are_not_reported() {
+    let fixture = Fixture::new();
+    let (device, lost) = (fixture.device(), fixture.device());
+    fixture.lose(&lost);
+    assert_eq!(fixture.surface.configuration(), None);
+    fixture.configure(&device);
+
+    // An invalid configuration leaves the surface alone.
+    let invalid = wgt::SurfaceConfiguration {
+        width: 0,
+        ..config()
+    };
+    let result = fixture.surface.configure(&device.device, &invalid);
+    assert!(matches!(result, Err(ConfigureSurfaceError::ZeroArea)));
+    assert_eq!(fixture.surface.configuration(), Some(config()));
+
+    // This one fails once the surface has been released from its device.
+    let result = fixture.surface.configure(&lost.device, &config());
+    assert!(matches!(result, Err(ConfigureSurfaceError::Device(_))));
+    assert_eq!(fixture.surface.configuration(), None);
 }
 
 #[test]

@@ -3154,12 +3154,17 @@ impl dispatch::SurfaceInterface for CoreSurface {
         let device = device.as_core();
 
         let result = self.wgpu_surface.configure(&device.wgpu_device, config);
-        if let Some(e) = result.err() {
+        {
+            // The device-lost callback may have configured the surface for another device.
+            let mut configured_device = self.configured_device.lock();
+            if let Some(device) = self.wgpu_surface.configured_device() {
+                *configured_device = Some(device);
+            }
+        }
+        if let Err(e) = result {
             device
                 .wgpu_device
                 .handle_error_nolabel(e, "Surface::configure");
-        } else {
-            *self.configured_device.lock() = Some(device.wgpu_device.clone());
         }
     }
 

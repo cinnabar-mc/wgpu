@@ -6,21 +6,23 @@
 //!
 //! Waits for a sleep that is never signaled return immediately, and only add up their timeouts.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     ffi::{c_char, c_void, CStr},
     mem::transmute,
+    sync::atomic::Ordering,
     time::Duration,
 };
 use std::{
-    sync::{Condvar, Mutex as StdMutex, MutexGuard, OnceLock},
+    sync::{mpsc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock},
     thread,
+    time::Instant,
 };
 
 use ash::{khr, nv, vk, vk::Handle as _};
 use wgt::{ReflexCapabilities, ReflexError, ReflexMarker, ReflexMode, ReflexSleepMode};
 
-use super::TEARDOWN_TIMEOUT_NS;
+use super::{SwapchainReflexState, TEARDOWN_TIMEOUT_NS};
 use crate::{
     vulkan::pnext_chain::find_in_chain, Adapter as _, Device as _, Instance as _, Queue as _,
     Surface as _,
@@ -32,6 +34,8 @@ const PRESENT_ID_FEATURES: vk::StructureType =
 const PRESENT_ID2_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_479_002);
 
 const ON: ReflexSleepMode = ReflexSleepMode::new(ReflexMode::On, 0);
+
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
@@ -85,14 +89,23 @@ fn driver<T>(access: impl FnOnce(&mut Driver) -> T) -> T {
     result
 }
 
-/// Waits until `condition` holds. Panics after ten seconds.
+/// Waits until `condition` holds. Panics after [`TIMEOUT`].
 fn wait_until(condition: impl Fn(&Driver) -> bool) {
     let (_driver, timeout) = CHANGED
-        .wait_timeout_while(DRIVER.lock().unwrap(), Duration::from_secs(10), |driver| {
+        .wait_timeout_while(DRIVER.lock().unwrap(), TIMEOUT, |driver| {
             !condition(driver.as_ref().unwrap())
         })
         .unwrap();
     assert!(!timeout.timed_out());
+}
+
+/// Like [`wait_until`], for state that changes without a driver call.
+fn poll_until(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !condition() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
 }
 
 /// Keeps calls of one kind from returning until the result is dropped, even by a failed test.
@@ -695,6 +708,11 @@ impl Fixture {
         self.surface.reflex_sleep(&self.open.device)
     }
 
+    fn state(&self) -> Arc<SwapchainReflexState> {
+        let active = self.surface.reflex_target.read();
+        Arc::clone(&active.target(&self.open.device).unwrap().state)
+    }
+
     fn frame(&self) {
         let device = &self.open.device;
         unsafe {
@@ -758,6 +776,7 @@ fn acquire_and_present_exclude_sleep_and_timings() {
     };
     let (surface, device) = (&fixture.surface, &fixture.open.device);
     fixture.set_mode(ON);
+    let state = fixture.state();
     for blocked in [Call::Acquire, Call::Present] {
         take_calls(&[]);
         let during = thread::scope(|scope| {
@@ -766,7 +785,8 @@ fn acquire_and_present_exclude_sleep_and_timings() {
             wait_until(|driver| driver.calls.contains(&blocked));
             scope.spawn(|| fixture.sleep().unwrap());
             scope.spawn(|| surface.reflex_timings(device).unwrap());
-            thread::sleep(Duration::from_millis(50));
+            // Each call holds a reference to the lock it waits for, besides the state's own.
+            poll_until(|| Arc::strong_count(&state.swapchain_sync) == 3);
             // Modes and markers may be set at any time.
             scope.spawn(|| {
                 fixture.set_mode(ON);
@@ -798,6 +818,31 @@ fn sleeping_does_not_block_acquire_or_present() {
         wait_until(|driver| driver.calls.contains(&Call::Present));
     });
     assert_synchronized();
+}
+
+/// Neither a call made with Reflex off nor one that was already waiting may be held up.
+#[test]
+fn turning_reflex_off_ends_the_wait_for_another_sleep() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.set_mode(ON);
+    let fixture = &fixture;
+    thread::scope(|scope| {
+        let _blocked = block(Call::WaitForSleep);
+        scope.spawn(|| fixture.sleep().unwrap());
+        wait_until(|driver| driver.calls.contains(&Call::WaitForSleep));
+        let (sender, results) = mpsc::channel();
+        let sleep = |sender: mpsc::Sender<_>| scope.spawn(move || sender.send(fixture.sleep()));
+        sleep(sender.clone());
+        fixture.set_mode(ReflexSleepMode::OFF);
+        sleep(sender);
+        for _ in 0..2 {
+            // The blocked driver call panics after `TIMEOUT`.
+            assert_eq!(results.recv_timeout(TIMEOUT / 2), Ok(Ok(())));
+        }
+    });
+    assert_eq!(take_calls(&[Call::Sleep]), [Call::Sleep]);
 }
 
 /// The driver may be waiting for the thread that makes the Reflex call.
@@ -859,15 +904,15 @@ fn a_huge_interval_does_not_delay_releasing_the_swapchain() {
     let (surface, device) = (&fixture.surface, &fixture.open.device);
     driver(|driver| driver.stuck = true);
     fixture.set_mode(ReflexSleepMode::new(ReflexMode::On, u32::MAX));
+    let state = fixture.state();
     let sleep = thread::scope(|scope| {
         let blocked = block(Call::WaitForSleep);
         let sleep = scope.spawn(|| fixture.sleep());
         wait_until(|driver| driver.calls.contains(&Call::WaitForSleep));
         scope.spawn(|| unsafe { surface.unconfigure(device) });
-        while surface.reflex_timings(device).is_ok() {
-            thread::yield_now();
-        }
-        thread::sleep(Duration::from_millis(50));
+        poll_until(|| state.released.load(Ordering::Acquire));
+        // The sleep must be left with the last reference.
+        drop(state);
         drop(blocked);
         sleep.join().unwrap()
     });

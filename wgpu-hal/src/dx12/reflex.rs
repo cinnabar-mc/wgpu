@@ -2,7 +2,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{ffi::c_void, mem::offset_of, sync::atomic::Ordering};
+use core::{ffi::c_void, mem::offset_of, sync::atomic::Ordering, time::Duration};
 use std::sync::{LazyLock, OnceLock};
 
 use bytemuck::Zeroable;
@@ -445,7 +445,15 @@ impl Dx12ReflexDevice {
     }
 
     pub(super) fn sleep(&self) -> Result<(), wgt::ReflexError> {
-        let _gate = self.sleep_gate.lock();
+        // Notice while waiting for another sleep that Reflex is off.
+        let _gate = loop {
+            if !self.applied_mode().is_enabled() {
+                return Ok(());
+            }
+            if let Some(gate) = self.sleep_gate.try_lock_for(Duration::from_millis(100)) {
+                break gate;
+            }
+        };
         if !self.applied_mode().is_enabled() {
             return Ok(());
         }

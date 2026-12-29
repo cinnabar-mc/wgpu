@@ -12,7 +12,8 @@
 //! 1. `Surface::swapchain` is held by `configure`, `unconfigure`, acquire and present. Reflex calls
 //!    never take it, because `configure` can hold it for a long time.
 //! 2. `Surface::reflex_sleep_gate` is held by one sleep call at a time, including while it waits
-//!    for its semaphore. `clear_target` takes it to let that sleep finish.
+//!    for its semaphore. `clear_target` takes it to let that sleep finish. Other sleep calls wait
+//!    for it in slices, so that they return once Reflex is off or the swapchain is released.
 //! 3. [`SwapchainReflexState::swapchain_sync`] externally synchronizes the `VkSwapchainKHR`. It is
 //!    held only around the acquire, present, `vkLatencySleepNV` and `vkGetLatencyTimingsNV` driver
 //!    calls, and never during a semaphore wait.
@@ -32,6 +33,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+use std::time::Instant;
 
 use ash::{nv, vk};
 use wgpu_sync::{CondvarMutex, Mutex};
@@ -195,7 +197,8 @@ fn drain_pending(
     Ok(enabled)
 }
 
-/// How long a sleeping call can take to notice that its swapchain is being released.
+/// How long a sleep call can take to notice that its swapchain is being released, or while it
+/// waits for another one, that Reflex is off.
 const WAIT_SLICE_NS: u64 = NS_PER_SECOND / 10;
 
 /// Polls until the signal arrives, `timeout_ns` elapses or the swapchain is released.
@@ -348,16 +351,28 @@ impl DeviceShared {
         if self.drop_guard.is_none() {
             let _ = unsafe { self.raw.device_wait_idle() };
         }
-        let mut timeout_ns = TEARDOWN_TIMEOUT_NS;
-        for semaphore in retired {
+        share_teardown_timeout(retired, Instant::now, |semaphore, timeout_ns| {
             if !self.destroy_settled_sleep_semaphore(semaphore, timeout_ns) {
                 // The swapchain that was to signal the semaphore is gone, and no submission ever
                 // used it, so it is no longer in use. Destroying the device without it is invalid.
                 log::warn!("NVIDIA Reflex never signaled a sleep semaphore");
                 unsafe { self.raw.destroy_semaphore(semaphore.raw, None) };
-                timeout_ns = 0;
             }
-        }
+        });
+    }
+}
+
+/// Calls `settle` for each item with what is left of one [`TEARDOWN_TIMEOUT_NS`].
+fn share_teardown_timeout<T>(
+    items: impl IntoIterator<Item = T>,
+    now: impl Fn() -> Instant,
+    mut settle: impl FnMut(T, u64),
+) {
+    let deadline = now() + Duration::from_nanos(TEARDOWN_TIMEOUT_NS);
+    for item in items {
+        let remaining = deadline.saturating_duration_since(now());
+        // This is at most `TEARDOWN_TIMEOUT_NS`.
+        settle(item, remaining.as_nanos() as u64);
     }
 }
 
@@ -447,14 +462,14 @@ fn with_synchronized_target<T>(
     call(target)
 }
 
+fn applied_mode(surface: &Surface, device: &Device) -> Result<ReflexSleepMode, ReflexError> {
+    let active = surface.reflex_target.read();
+    let mode = active.target(device)?.state.tracker.lock().applied_mode;
+    Ok(mode)
+}
+
 pub(in crate::vulkan) fn mode(surface: &Surface, device: &Device) -> ReflexSleepMode {
-    surface
-        .reflex_target
-        .read()
-        .target(device)
-        .map_or(ReflexSleepMode::OFF, |target| {
-            target.state.tracker.lock().applied_mode
-        })
+    applied_mode(surface, device).unwrap_or(ReflexSleepMode::OFF)
 }
 
 pub(in crate::vulkan) fn set_mode(
@@ -471,7 +486,15 @@ pub(in crate::vulkan) fn set_mode(
 }
 
 pub(in crate::vulkan) fn sleep(surface: &Surface, device: &Device) -> Result<(), ReflexError> {
-    let _gate = surface.reflex_sleep_gate.lock();
+    let _gate = loop {
+        if !applied_mode(surface, device)?.is_enabled() {
+            return Ok(());
+        }
+        let slice = Duration::from_nanos(WAIT_SLICE_NS);
+        if let Some(gate) = surface.reflex_sleep_gate.try_lock_for(slice) {
+            break gate;
+        }
+    };
     let reflex = Arc::clone(&surface.reflex_target.read().target(device)?.state);
     let wait = |signal| reflex.wait(signal);
     if !drain_pending(&reflex.tracker, wait)? {
@@ -807,6 +830,25 @@ mod tests {
         });
         assert_eq!(result, Err(ReflexError::Timeout));
         assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn teardown_waits_share_one_timeout() {
+        let start = Instant::now();
+        let elapsed = core::cell::Cell::new(Duration::ZERO);
+        let mut timeouts = Vec::new();
+        // Each signal arrives late, but before its own wait times out.
+        share_teardown_timeout(
+            0..5,
+            || start + elapsed.get(),
+            |_, timeout_ns| {
+                timeouts.push(timeout_ns);
+                let waited = Duration::from_millis(400).min(Duration::from_nanos(timeout_ns));
+                elapsed.set(elapsed.get() + waited);
+            },
+        );
+        assert_eq!(timeouts, [1_000_000_000, 600_000_000, 200_000_000, 0, 0]);
+        assert_eq!(elapsed.get(), Duration::from_nanos(TEARDOWN_TIMEOUT_NS));
     }
 
     #[test]

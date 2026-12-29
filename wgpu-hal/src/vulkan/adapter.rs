@@ -311,10 +311,25 @@ impl PhysicalDeviceFeatures {
         self.core
     }
 
+    /// Like [`Self::add_to_device_create`], but keeps the features of `VK_KHR_present_id` and
+    /// `VK_KHR_present_id2` that are already in the chain, instead of adding them again.
+    ///
+    /// # Safety
+    ///
+    /// `info.p_next` must be null or point to a valid `pNext` chain.
+    unsafe fn add_missing_to_device_create<'a>(
+        &'a mut self,
+        info: vk::DeviceCreateInfo<'a>,
+    ) -> vk::DeviceCreateInfo<'a> {
+        let chained = |s_type| unsafe { find_in_chain(info.p_next, s_type) }.is_some();
+        self.present_id = self.present_id.filter(|f| !chained(f.s_type));
+        self.present_id2 = self.present_id2.filter(|f| !chained(f.s_type));
+        self.add_to_device_create(info)
+    }
+
     /// Add the members of `self` into `info.enabled_features` and its `p_next` chain.
     ///
-    /// If the chain already has the features of `VK_KHR_present_id` or `VK_KHR_present_id2`, those
-    /// are kept. Callers could chain them before `wgpu-hal` used these extensions itself.
+    /// The chain isn't checked for structs of the same types, which Vulkan forbids.
     pub fn add_to_device_create<'a>(
         &'a mut self,
         mut info: vk::DeviceCreateInfo<'a>,
@@ -326,19 +341,11 @@ impl PhysicalDeviceFeatures {
         if let Some(ref mut feature) = self.timeline_semaphore {
             info = info.push_next(feature);
         }
-        // SAFETY: `push_next` also requires `info` to have a valid chain.
-        let chained = |info: &vk::DeviceCreateInfo<'_>, s_type| unsafe {
-            find_in_chain(info.p_next, s_type).is_some()
-        };
         if let Some(ref mut feature) = self.present_id {
-            if !chained(&info, feature.s_type) {
-                info = info.push_next(feature);
-            }
+            info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.present_id2 {
-            if !chained(&info, feature.s_type) {
-                info = info.push_next(feature);
-            }
+            info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.image_robustness {
             info = info.push_next(feature);
@@ -3512,6 +3519,7 @@ impl super::Adapter {
     /// - Same as `open` plus
     /// - The callback may not change anything that the device does not support.
     /// - The callback may not remove features.
+    /// - The callback must leave a valid `pNext` chain in `create_info`.
     pub unsafe fn open_with_callback<'a>(
         &self,
         features: wgt::Features,
@@ -3550,7 +3558,9 @@ impl super::Adapter {
         let pre_info = pre_info
             .queue_create_infos(&family_infos)
             .enabled_extension_names(&str_pointers);
-        let info = enabled_phd_features.add_to_device_create(pre_info);
+        // SAFETY: The chain is empty, or what the callback left, which the caller guarantees to be
+        // valid.
+        let info = unsafe { enabled_phd_features.add_missing_to_device_create(pre_info) };
         let raw_device = {
             profiling::scope!("vkCreateDevice");
             unsafe {
@@ -4305,15 +4315,42 @@ mod tests {
             present_id2::FEATURES_STRUCTURE_TYPE,
         ];
         let mut features = present_id_features(Some(true), Some(true));
-        let info = features.add_to_device_create(vk::DeviceCreateInfo::default());
+        let info =
+            unsafe { features.add_missing_to_device_create(vk::DeviceCreateInfo::default()) };
         assert_eq!(types.map(|s_type| count(info.p_next, s_type)), [1, 1]);
 
         let mut caller = present_id_features(Some(true), Some(true));
         let info = vk::DeviceCreateInfo::default()
             .push_next(caller.present_id.as_mut().unwrap())
             .push_next(caller.present_id2.as_mut().unwrap());
-        let info = features.add_to_device_create(info);
+        let info = unsafe { features.add_missing_to_device_create(info) };
         assert_eq!(types.map(|s_type| count(info.p_next, s_type)), [1, 1]);
+    }
+
+    /// Safe code can store any pointer in `p_next`.
+    #[test]
+    fn adding_features_does_not_read_the_chain() {
+        let caller = core::ptr::NonNull::<core::ffi::c_void>::dangling().as_ptr();
+        let mut features = present_id_features(Some(true), Some(true));
+        let info = features.add_to_device_create(vk::DeviceCreateInfo {
+            p_next: caller,
+            ..Default::default()
+        });
+
+        let mut types = alloc::vec::Vec::new();
+        let mut next = info.p_next;
+        while next != caller {
+            let header = unsafe { &*next.cast::<vk::BaseInStructure>() };
+            types.push(header.s_type);
+            next = header.p_next.cast();
+        }
+        assert_eq!(
+            types,
+            [
+                present_id2::FEATURES_STRUCTURE_TYPE,
+                vk::StructureType::PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+            ]
+        );
     }
 
     #[test]

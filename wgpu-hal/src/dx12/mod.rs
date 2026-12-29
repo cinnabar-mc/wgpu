@@ -1342,6 +1342,11 @@ impl crate::Surface for Surface {
             resources.push(resource);
         }
 
+        // This can fail, so it must come before the waitable object, which needs to be closed.
+        self.reflex
+            .attach(device.reflex.as_ref())
+            .map_err(crate::SurfaceError::Device)?;
+
         let waitable = match device.options.latency_waitable_object {
             wgt::Dx12UseFrameLatencyWaitableObject::None => None,
             wgt::Dx12UseFrameLatencyWaitableObject::Wait
@@ -1349,10 +1354,6 @@ impl crate::Surface for Surface {
                 Some(unsafe { swap_chain.GetFrameLatencyWaitableObject() })
             }
         };
-
-        self.reflex
-            .attach(device.reflex.as_ref())
-            .map_err(crate::SurfaceError::Device)?;
 
         *self.swap_chain.write() = Some(SwapChain {
             raw: swap_chain,

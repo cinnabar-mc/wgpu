@@ -239,6 +239,7 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
                 reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend,
             });
@@ -307,6 +308,7 @@ impl Instance {
         } else {
             let surface = Arc::new(Surface {
                 presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+                configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
                 reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
                 surface_per_backend,
             });
@@ -346,6 +348,7 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
             reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: core::iter::once((Backend::Metal, raw_surface)).collect(),
         });
@@ -364,6 +367,7 @@ impl Instance {
 
         let surface = Arc::new(Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
             reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: core::iter::once((Backend::Dx12, surface)).collect(),
         });
@@ -771,6 +775,10 @@ impl InstanceBuilder {
 
 pub struct Surface {
     pub(crate) presentation: Mutex<Option<Presentation>>,
+    /// The configuration in `presentation`, or the last one while it is being replaced.
+    ///
+    /// It only changes with `presentation` locked, but can be read without waiting for that lock.
+    pub(crate) configuration: Mutex<Option<wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>>>>,
     /// The device Reflex calls run on: the one this surface is configured for, or `None` while
     /// it is unconfigured or being reconfigured.
     ///
@@ -883,6 +891,16 @@ impl Surface {
             .map(|surface| surface.as_ref())
     }
 
+    /// Returns the configuration in use, without waiting for a [`Self::configure`] in progress.
+    pub fn configuration(&self) -> Option<wgt::SurfaceConfiguration<Vec<wgt::TextureFormat>>> {
+        self.configuration.lock().clone()
+    }
+
+    /// Returns the device this surface is configured for, or `None` during [`Self::configure`].
+    pub fn configured_device(&self) -> Option<Arc<Device>> {
+        self.reflex_device.lock().clone()
+    }
+
     /// Takes the current configuration, destroys its acquired texture and waits
     /// for all work on its device to finish.
     ///
@@ -954,6 +972,7 @@ impl Surface {
         if let Some(device) = device {
             unsafe { self.unconfigure_raw(&device) };
         }
+        *self.configuration.lock() = None;
         user_callbacks
     }
 
@@ -1069,6 +1088,7 @@ impl Surface {
                 }
                 unsafe { surface_raw.configure(device.raw(), &hal_config) }
             };
+            *self.configuration.lock() = result.is_ok().then(|| config.clone());
             match result {
                 Ok(()) => {
                     *presentation = Some(Presentation {
@@ -1613,6 +1633,7 @@ mod tests {
     fn reflex_validation_before_configuration() {
         let surface = Surface {
             presentation: Mutex::new(rank::SURFACE_PRESENTATION, None),
+            configuration: Mutex::new(rank::SURFACE_CONFIGURATION, None),
             reflex_device: Mutex::new(rank::SURFACE_REFLEX_DEVICE, None),
             surface_per_backend: HashMap::default(),
         };

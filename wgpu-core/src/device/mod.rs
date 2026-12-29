@@ -204,7 +204,7 @@ impl UserClosures {
             closure();
         }
         for invocation in self.device_lost_invocations {
-            (invocation.closure)(invocation.reason, invocation.message);
+            invocation.fire();
         }
     }
 }
@@ -220,19 +220,26 @@ pub struct DeviceLostInvocation {
     message: String,
 }
 
+impl DeviceLostInvocation {
+    fn fire(self) {
+        (self.closure)(self.reason, self.message);
+    }
+}
+
 pub(crate) fn map_buffer(
     buffer: &Buffer,
     offset: BufferAddress,
     size: BufferAddress,
     kind: MapMode,
     snatch_guard: &SnatchGuard,
+    handle_hal_error: impl FnOnce(hal::DeviceError) -> DeviceError,
 ) -> Result<hal::BufferMapping, BufferAccessError> {
     let raw_device = buffer.device.raw();
     let raw_buffer = buffer.try_raw(snatch_guard)?;
     let mapping = unsafe {
         raw_device
             .map_buffer(raw_buffer, offset..offset + size)
-            .map_err(|e| buffer.device.handle_hal_error(e))?
+            .map_err(handle_hal_error)?
     };
 
     if !mapping.is_coherent && kind == MapMode::Read {

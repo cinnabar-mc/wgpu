@@ -25,11 +25,11 @@ use crate::{
         CommandAllocator, CommandBuffer, CommandEncoder, CommandEncoderError, CopyRange, CopySide,
         TransferError,
     },
-    device::{DeviceError, QueueDescriptor, WaitIdleError},
+    device::{DeviceError, QueueDescriptor, UserClosures, WaitIdleError},
     get_lowest_common_denom, hal_label,
     init_tracker::{has_copy_partial_init_tracker_coverage, TextureInitRange},
     lock::{rank, Mutex, MutexGuard, RwLock, RwLockWriteGuard},
-    ray_tracing::{BlasCompactReadyPendingClosure, CompactBlasError},
+    ray_tracing::CompactBlasError,
     ray_tracing_pipeline,
     resource::{
         Blas, BlasCompactState, BlasDescriptor, BlasState, Buffer, BufferAccessError,
@@ -240,26 +240,16 @@ impl Queue {
         &self,
         submission_index: u64,
         snatch_guard: &SnatchGuard,
-    ) -> (
-        SmallVec<[SubmittedWorkDoneClosure; 1]>,
-        Vec<super::BufferMapPendingClosure>,
-        Vec<BlasCompactReadyPendingClosure>,
-        bool,
-    ) {
+    ) -> (UserClosures, bool) {
         let mut life_tracker = self.lock_life();
-        let submission_closures = life_tracker.triage_submissions(submission_index);
+        let mut closures = UserClosures {
+            submissions: life_tracker.triage_submissions(submission_index),
+            ..Default::default()
+        };
+        life_tracker.handle_mapping(snatch_guard, &mut closures);
+        closures.blas_compact_ready = life_tracker.handle_compact_read_back();
 
-        let mapping_closures = life_tracker.handle_mapping(snatch_guard);
-        let blas_closures = life_tracker.handle_compact_read_back();
-
-        let queue_empty = life_tracker.queue_empty();
-
-        (
-            submission_closures,
-            mapping_closures,
-            blas_closures,
-            queue_empty,
-        )
+        (closures, life_tracker.queue_empty())
     }
 }
 
@@ -302,18 +292,11 @@ impl Drop for Queue {
             .load(Ordering::Acquire);
 
         let snatch_guard = self.device.snatchable_lock.read();
-        let (submission_closures, mapping_closures, blas_compact_ready_closures, queue_empty) =
+        let (closures, queue_empty) =
             self.maintain(last_successful_submission_index, &snatch_guard);
         drop(snatch_guard);
 
         assert!(queue_empty);
-
-        let closures = crate::device::UserClosures {
-            mappings: mapping_closures,
-            blas_compact_ready: blas_compact_ready_closures,
-            submissions: submission_closures,
-            device_lost_invocations: SmallVec::new(),
-        };
 
         closures.fire();
     }
@@ -1667,6 +1650,7 @@ impl Queue {
         // potentially inaccurate resource state.
         let mut lose_device_on_error = false;
         let mut successfully_submitted = false;
+        let mut callbacks = UserClosures::default();
 
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();
@@ -1897,7 +1881,8 @@ impl Queue {
             // This will schedule destruction of all resources that are no longer needed
             // by the user but used in the command stream, among other things.
             // `device.maintain` consumes and will release the snatch guard.
-            let (closures, result) = self.device.maintain(wgt::PollType::Poll, snatch_guard);
+            let result;
+            (callbacks, result) = self.device.maintain(wgt::PollType::Poll, snatch_guard);
             match result {
                 Ok(status) => {
                     debug_assert!(matches!(
@@ -1912,24 +1897,22 @@ impl Queue {
                 Err(WaitIdleError::Timeout) => unreachable!("Cannot get Timeout from Poll"),
             };
 
-            Ok(closures)
+            Ok(())
         }; // 'error
 
-        let callbacks = match res {
-            Ok(ok) => ok,
-            Err(e) => {
-                if lose_device_on_error {
-                    self.device.lose("submission failed");
-                }
-                return Err(Box::new((
-                    successfully_submitted.then_some(submit_index),
-                    e,
-                )));
-            }
-        };
+        if res.is_err() && lose_device_on_error {
+            self.device.lose("submission failed");
+        }
 
         // the closures should execute with nothing locked!
         callbacks.fire();
+
+        if let Err(e) = res {
+            return Err(Box::new((
+                successfully_submitted.then_some(submit_index),
+                e,
+            )));
+        }
 
         self.device.lose_if_oom();
 

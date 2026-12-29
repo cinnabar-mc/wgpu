@@ -140,6 +140,18 @@ mod native {
         // Reconfigure the surface (regression test for https://github.com/gfx-rs/wgpu/issues/10410).
         resize(&window, &surface, &device, config);
 
+        // An invalid configuration is rejected, and leaves the current one in use.
+        let current = surface.get_configuration().unwrap();
+        assert_eq!((current.width, current.height), (512, 512));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let invalid = wgpu::SurfaceConfiguration {
+            width: 0,
+            ..current.clone()
+        };
+        surface.configure(&device, &invalid);
+        assert!(pollster::block_on(scope.pop()).is_some());
+        assert_eq!(surface.get_configuration(), Some(current));
+
         let frame = acquire(&surface);
         render(&device, &queue, &frame);
         queue.present(frame);
