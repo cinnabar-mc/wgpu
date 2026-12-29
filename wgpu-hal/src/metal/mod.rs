@@ -711,6 +711,9 @@ pub struct Surface {
     display_link: Mutex<Option<display_link::DisplayLink>>,
     #[cfg(target_os = "macos")]
     mailbox: Mutex<Option<mailbox::Mailbox>>,
+    /// Keeps consecutive configurations from consuming the layer's drawables at once.
+    #[cfg(target_os = "macos")]
+    drawables: Arc<display_link::Turnstile>,
     #[cfg(target_os = "macos")]
     async_windowed: bool,
 }
@@ -814,14 +817,6 @@ impl crate::Queue for Queue {
             }
 
             let extra_command_buffer = {
-                let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
-                    let mut value = fence_sync.0.lock();
-                    *value = (*value).max(signal_value);
-                    drop(value);
-                    fence_sync.1.notify_all();
-                });
-
                 let raw = match command_buffers.last() {
                     Some(&cmd_buf) => cmd_buf.raw.clone(),
                     None => {
@@ -834,6 +829,29 @@ impl crate::Queue for Queue {
                     }
                 };
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
+
+                #[cfg(target_os = "macos")]
+                let renders = _surface_textures
+                    .iter()
+                    .filter_map(|texture| match &texture.output {
+                        SurfaceOutput::Mailbox(frame) => Some(frame.signal_rendered(&raw)),
+                        SurfaceOutput::Drawable { .. } => None,
+                    })
+                    .collect::<Vec<_>>();
+                let fence_sync = Arc::clone(&signal_fence.sync);
+                let block = block2::RcBlock::new(
+                    move |_cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        let mut value = fence_sync.0.lock();
+                        *value = (*value).max(signal_value);
+                        drop(value);
+                        fence_sync.1.notify_all();
+                        #[cfg(target_os = "macos")]
+                        for render in &renders {
+                            // SAFETY: Metal passes the live command buffer to its handler.
+                            render.complete(unsafe { _cmd_buf.as_ref() });
+                        }
+                    },
+                );
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 
                 if let Some(shared_event) = &signal_fence.shared_event {
@@ -893,7 +911,8 @@ impl crate::Queue for Queue {
             } => (drawable, present_with_transaction),
             #[cfg(target_os = "macos")]
             SurfaceOutput::Mailbox(frame) => {
-                return autoreleasepool(|_| frame.submit(&self.shared.raw));
+                frame.publish();
+                return Ok(());
             }
         };
         autoreleasepool(|_| {

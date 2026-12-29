@@ -254,9 +254,11 @@ bitflags::bitflags! {
         /// When `Self::from_env()` is used takes value from `WGPU_DEBUG_PRINTF` environment variable.
         const DEBUG_PRINTF = 1 << 8;
 
-        /// On macOS 14+, render opaque Immediate surfaces, windowed or fullscreen, into three
-        /// reusable textures and present the newest completed image, at most once per display
-        /// refresh, independently of drawable acquisition.
+        /// On macOS 14+, render opaque `Immediate` surfaces, windowed or fullscreen, into five
+        /// reusable textures, so that rendering never waits for a drawable, and offer `Mailbox`.
+        ///
+        /// `Immediate` presents the newest submitted image whenever a drawable is free, and can
+        /// tear. `Mailbox` presents the newest finished image once per display refresh.
         /// FIFO and transaction-based presentation keep their direct path.
         const METAL_ASYNC_WINDOWED_PRESENTATION = 1 << 9;
     }

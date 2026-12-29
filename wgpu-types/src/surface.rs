@@ -101,7 +101,8 @@ pub enum PresentMode {
     /// on the queue.
     ///
     /// * **Tearing**: No tearing will be observed.
-    /// * **Supported on**: DX12 on Windows 10, NVidia on Vulkan and Wayland on Vulkan.
+    /// * **Supported on**: DX12 on Windows 10, NVidia on Vulkan, Wayland on Vulkan and, with
+    ///   `InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION`, Metal on macOS 14+.
     /// * **Also known as**: "Fast Vsync"
     Mailbox = 5,
 }

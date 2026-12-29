@@ -58,7 +58,7 @@ Bottom level categories:
 
 #### Metal
 
-- Pace FIFO with a display link, optionally present the newest completed Immediate frame asynchronously, and make texture atomics visible across passes.
+- Pace FIFO with a display link and make texture atomics visible across passes. With `InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION`, present Immediate frames asynchronously without waiting for the display, and offer tear-free `Mailbox` presentation.
 
 #### DX12
 

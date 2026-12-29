@@ -47,6 +47,8 @@ impl super::Surface {
             #[cfg(target_os = "macos")]
             mailbox: Mutex::new(None),
             #[cfg(target_os = "macos")]
+            drawables: Default::default(),
+            #[cfg(target_os = "macos")]
             async_windowed: false,
         }
     }
@@ -63,6 +65,14 @@ impl super::Surface {
         }
         #[cfg(not(target_os = "macos"))]
         self
+    }
+
+    /// Whether this surface can present the newest finished frame at each refresh.
+    pub(super) fn supports_mailbox(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.async_windowed && super::display_link_delivery_supported();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     pub fn from_layer(layer: &CAMetalLayer) -> Self {
@@ -296,7 +306,7 @@ impl crate::Surface for super::Surface {
                 .iter()
                 .all(|format| *format == config.format);
         let display_sync = match config.present_mode {
-            wgt::PresentMode::Fifo => true,
+            wgt::PresentMode::Fifo | wgt::PresentMode::Mailbox => true,
             wgt::PresentMode::Immediate => false,
             m => unreachable!("Unsupported present mode: {m:?}"),
         };
@@ -378,47 +388,58 @@ impl crate::Surface for super::Surface {
         render_layer.setDrawableSize(drawable_size);
         // https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout
         if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
-            render_layer.setAllowsNextDrawableTimeout(false);
+            // A stopped presenter may be about to call `nextDrawable`, and must not get stuck there.
+            #[cfg(target_os = "macos")]
+            let retiring = self.drawables.is_occupied();
+            #[cfg(not(target_os = "macos"))]
+            let retiring = false;
+            render_layer.setAllowsNextDrawableTimeout(retiring);
         }
         if OsFeatures::display_sync() {
             render_layer.setDisplaySyncEnabled(display_sync);
         }
 
         #[cfg(target_os = "macos")]
-        if let Some(main) = objc2::MainThreadMarker::new().filter(|_| {
-            self.async_windowed
-                && !display_sync
-                && super::display_link_delivery_supported()
-                && !render_layer.presentsWithTransaction()
-                && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque
-        }) {
-            if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
-                render_layer.setFramebufferOnly(false);
-                *self.mailbox.lock() = super::mailbox::Mailbox::new(
-                    render_layer.clone(),
-                    &window,
-                    device_raw,
-                    config,
-                    main,
-                );
-                if self.mailbox.lock().is_none() {
-                    render_layer.setFramebufferOnly(framebuffer_only);
-                    log::warn!(
-                        "Metal asynchronous presentation unavailable; using direct drawables"
-                    );
-                }
+        if self.supports_mailbox()
+            && config.present_mode != wgt::PresentMode::Fifo
+            && !render_layer.presentsWithTransaction()
+            && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque
+        {
+            let layer = render_layer.clone();
+            let turnstile = self.drawables.clone();
+            let allows_timeout = layer.allowsNextDrawableTimeout();
+            layer.setFramebufferOnly(false);
+            let mailbox = if config.present_mode == wgt::PresentMode::Immediate {
+                layer.setAllowsNextDrawableTimeout(true);
+                super::mailbox::Mailbox::immediate(layer, device_raw, config, turnstile)
+            } else {
+                // AppKit display properties are read on main.
+                objc2::MainThreadMarker::new().and_then(|main| {
+                    let window = hosting_window(Retained::into_super(layer.clone()))?;
+                    super::mailbox::Mailbox::display(
+                        layer, &window, device_raw, config, turnstile, main,
+                    )
+                })
+            };
+            if mailbox.is_none() {
+                render_layer.setFramebufferOnly(framebuffer_only);
+                render_layer.setAllowsNextDrawableTimeout(allows_timeout);
+                log::warn!("Metal asynchronous presentation unavailable; using direct drawables");
             }
+            *self.mailbox.lock() = mailbox;
         }
 
         #[cfg(target_os = "macos")]
         if let Some(main) = objc2::MainThreadMarker::new()
-            .filter(|_| display_sync && super::display_link_delivery_supported())
+            .filter(|_| display_sync && self.mailbox.lock().is_none())
+            .filter(|_| super::display_link_delivery_supported())
         {
             // AppKit display properties are read on main; the worker only owns Metal callbacks.
             if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
                 *self.display_link.lock() = Some(super::display_link::DisplayLink::new(
                     &window,
                     config.maximum_frame_latency,
+                    self.drawables.clone(),
                     main,
                 ));
             }
@@ -620,7 +641,11 @@ mod color_space_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod display_link_tests {
     use super::*;
-    use crate::{metal::command::tests::open_device, Device as _, Queue as _, Surface as _};
+    use crate::metal::mailbox::tests::StuckLayer;
+    use crate::{
+        metal::command::tests::open_device, CommandEncoder as _, Device as _, Queue as _,
+        Surface as _,
+    };
     use core::{sync::atomic, time::Duration};
     use objc2::{define_class, msg_send, runtime::NSObject, AnyThread, DefinedClass};
     use objc2_quartz_core::CALayerDelegate;
@@ -667,11 +692,10 @@ mod display_link_tests {
         }
     }
 
-    /// Configures FIFO presentation as `configure` does on the main thread, where tests cannot run.
-    fn configure(surface: &super::super::Surface, device: &super::super::Device, host: &Host) {
-        let config = crate::SurfaceConfiguration {
+    fn config(present_mode: wgt::PresentMode) -> crate::SurfaceConfiguration {
+        crate::SurfaceConfiguration {
             maximum_frame_latency: 2,
-            present_mode: wgt::PresentMode::Fifo,
+            present_mode,
             composite_alpha_mode: wgt::CompositeAlphaMode::Opaque,
             format: wgt::TextureFormat::Bgra8Unorm,
             color_space: wgt::SurfaceColorSpace::Srgb,
@@ -682,13 +706,19 @@ mod display_link_tests {
             },
             usage: wgt::TextureUses::COLOR_TARGET,
             view_formats: alloc::vec![],
-        };
+        }
+    }
+
+    /// Configures FIFO presentation as `configure` does on the main thread, where tests cannot run.
+    fn configure(surface: &super::super::Surface, device: &super::super::Device, host: &Host) {
+        let config = config(wgt::PresentMode::Fifo);
         unsafe { surface.configure(device, &config) }.unwrap();
         // SAFETY: the marker only guards AppKit reads, and `Host` is not an AppKit object.
         let main = unsafe { objc2::MainThreadMarker::new_unchecked() };
         *surface.display_link.lock() = Some(super::super::display_link::DisplayLink::new(
             host,
             config.maximum_frame_latency,
+            surface.drawables.clone(),
             main,
         ));
     }
@@ -743,6 +773,208 @@ mod display_link_tests {
             drop(surface);
             layer.setAllowsNextDrawableTimeout(true);
             assert!(layer.nextDrawable().is_some());
+            device.destroy_fence(fence);
+        }
+    }
+
+    fn async_surface(layer: &CAMetalLayer) -> super::super::Surface {
+        super::super::Surface::from_layer(layer)
+            .with_flags(wgt::InstanceFlags::METAL_ASYNC_WINDOWED_PRESENTATION)
+    }
+
+    /// Submits real work to `frame` followed by an empty buffer, as wgpu-core often does.
+    unsafe fn render(
+        device: &super::super::Device,
+        queue: &super::super::Queue,
+        fence: &super::super::Fence,
+        value: crate::FenceValue,
+        frame: &super::super::SurfaceTexture,
+    ) {
+        let mut encoder = unsafe {
+            device.create_command_encoder(&crate::CommandEncoderDescriptor { label: None, queue })
+        }
+        .unwrap();
+        let mut commands = alloc::vec::Vec::new();
+        for work in [true, false] {
+            unsafe { encoder.begin_encoding(None) }.unwrap();
+            if work {
+                let (buffer, _) = unsafe {
+                    device.create_buffer(&crate::BufferDescriptor {
+                        label: None,
+                        size: 1 << 20,
+                        usage: wgt::BufferUses::COPY_DST,
+                        memory_flags: crate::MemoryFlags::empty(),
+                    })
+                }
+                .unwrap();
+                unsafe { encoder.clear_buffer(&buffer, 0..1 << 20) };
+            }
+            commands.push(unsafe { encoder.end_encoding() }.unwrap());
+        }
+        let commands = commands.iter().collect::<alloc::vec::Vec<_>>();
+        unsafe { queue.submit(&commands, &[frame], (fence, value)) }.unwrap();
+    }
+
+    /// Metal aborts if a link is attached while a stopped presenter may still call `nextDrawable`.
+    #[test]
+    fn display_links_attach_only_after_a_stuck_presenter_leaves() {
+        if !super::super::display_link_delivery_supported() {
+            eprintln!("missing fixture: asynchronous presentation requires macOS 14");
+            return;
+        }
+        let Some(crate::OpenDevice { device, queue }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let stuck = StuckLayer::new();
+        let layer: &CAMetalLayer = &stuck;
+        let host = Host::hidden(layer);
+        host.set_visible(true);
+        let surface = async_surface(layer);
+        unsafe {
+            let fence = device.create_fence().unwrap();
+            surface
+                .configure(&device, &config(wgt::PresentMode::Immediate))
+                .unwrap();
+            let frame = surface.acquire_texture(None, &fence).unwrap().texture;
+            queue.present(&surface, frame, &[]).unwrap();
+            stuck.wait_until_stuck();
+
+            configure(&surface, &device, &host);
+            assert!(
+                layer.allowsNextDrawableTimeout(),
+                "the stopped presenter must still be able to time out"
+            );
+            let early = surface.acquire_texture(Some(Duration::from_millis(100)), &fence);
+            assert!(matches!(early, Err(crate::SurfaceError::Timeout)));
+
+            stuck.open();
+            let timeout = Some(Duration::from_secs(5));
+            drop(surface.acquire_texture(timeout, &fence).unwrap());
+            device.destroy_fence(fence);
+        }
+    }
+
+    /// Repeated switches between both presenters keep delivering frames.
+    #[test]
+    fn immediate_presents_without_a_link_and_hands_the_layer_over() {
+        if !super::super::display_link_delivery_supported() {
+            eprintln!("missing fixture: asynchronous presentation requires macOS 14");
+            return;
+        }
+        let Some(crate::OpenDevice { device, queue }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let timeout = Some(Duration::from_secs(5));
+        let layer = CAMetalLayer::new();
+        let host = Host::hidden(&layer);
+        host.set_visible(true);
+        let surface = async_surface(&layer);
+        unsafe {
+            let fence = device.create_fence().unwrap();
+            let mut value = 0;
+            for _ in 0..3 {
+                surface
+                    .configure(&device, &config(wgt::PresentMode::Immediate))
+                    .unwrap();
+                assert!(surface.mailbox.lock().is_some());
+                assert!(surface.display_link.lock().is_none());
+                assert!(!layer.displaySyncEnabled() && layer.allowsNextDrawableTimeout());
+                for _ in 0..20 {
+                    let frame = surface.acquire_texture(timeout, &fence).unwrap().texture;
+                    value += 1;
+                    render(&device, &queue, &fence, value, &frame);
+                    queue.present(&surface, frame, &[]).unwrap();
+                }
+                configure(&surface, &device, &host);
+                assert!(surface.mailbox.lock().is_none() && layer.displaySyncEnabled());
+                drop(surface.acquire_texture(timeout, &fence).unwrap());
+                assert!(attached(&surface));
+            }
+            drop(surface);
+            device.wait(&fence, value, timeout).unwrap();
+            device.destroy_fence(fence);
+        }
+    }
+
+    /// Mailbox stays on the tear-free display link, and is offered only where that exists.
+    #[test]
+    fn mailbox_presents_through_the_display_link() {
+        if !super::super::display_link_delivery_supported() {
+            eprintln!("missing fixture: display link delivery requires macOS 14");
+            return;
+        }
+        let Some(crate::OpenDevice { device, queue }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let timeout = Some(Duration::from_secs(5));
+        let layer = CAMetalLayer::new();
+        assert!(!super::super::Surface::from_layer(&layer).supports_mailbox());
+        let host = Host::hidden(&layer);
+        host.set_visible(true);
+        let surface = async_surface(&layer);
+        assert!(surface.supports_mailbox());
+        let config = config(wgt::PresentMode::Mailbox);
+        unsafe {
+            let fence = device.create_fence().unwrap();
+            surface.configure(&device, &config).unwrap();
+            assert!(layer.displaySyncEnabled());
+            assert!(
+                surface.mailbox.lock().is_none(),
+                "display properties cannot be read off the main thread"
+            );
+            layer.setFramebufferOnly(false);
+            // SAFETY: the marker only guards AppKit reads, and `Host` is not an AppKit object.
+            let main = objc2::MainThreadMarker::new_unchecked();
+            let mailbox = super::super::mailbox::Mailbox::display(
+                layer.clone(),
+                &host,
+                &device.shared.device,
+                &config,
+                surface.drawables.clone(),
+                main,
+            )
+            .unwrap();
+            assert!(mailbox.has_display_link());
+            *surface.mailbox.lock() = Some(mailbox);
+            for value in 1..=20 {
+                let frame = surface.acquire_texture(timeout, &fence).unwrap().texture;
+                render(&device, &queue, &fence, value, &frame);
+                queue.present(&surface, frame, &[]).unwrap();
+            }
+            surface.unconfigure(&device);
+            assert!(!surface.drawables.is_occupied(), "the link is detached");
+            layer.setAllowsNextDrawableTimeout(true);
+            drop(layer.nextDrawable());
+            device.wait(&fence, 20, timeout).unwrap();
+            device.destroy_fence(fence);
+        }
+    }
+
+    /// An occluded window stops rendering instead of filling the pool behind it.
+    #[test]
+    fn hidden_windows_are_occluded_for_asynchronous_surfaces() {
+        let Some(crate::OpenDevice { device, .. }) = open_device() else {
+            eprintln!("missing fixture: this test requires a Metal device");
+            return;
+        };
+        let layer = CAMetalLayer::new();
+        let host = Host::hidden(&layer);
+        host.set_visible(true);
+        let surface = async_surface(&layer);
+        unsafe {
+            let fence = device.create_fence().unwrap();
+            surface
+                .configure(&device, &config(wgt::PresentMode::Immediate))
+                .unwrap();
+            drop(surface.acquire_texture(None, &fence).unwrap());
+            host.set_visible(false);
+            let hidden = surface.acquire_texture(None, &fence);
+            assert!(matches!(hidden, Err(crate::SurfaceError::Occluded)));
+            host.set_visible(true);
+            drop(surface.acquire_texture(None, &fence).unwrap());
             device.destroy_fence(fence);
         }
     }

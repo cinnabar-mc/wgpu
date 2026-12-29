@@ -17,6 +17,7 @@ use objc2_foundation::{
     ns_string, NSNotification, NSNotificationCenter, NSObjectProtocol, NSQualityOfService,
     NSRunLoop, NSRunLoopCommonModes, NSThread,
 };
+use objc2_metal::MTLDrawable as _;
 use objc2_quartz_core::{
     CACurrentMediaTime, CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
     CAMetalDisplayLinkUpdate, CAMetalDrawable, CAMetalLayer,
@@ -25,14 +26,67 @@ use queue::{Frame, Inbox};
 use std::{thread::JoinHandle, time::Instant};
 use wgpu_sync::{Condvar, CondvarMutex as Mutex};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Drawable(pub Retained<ProtocolObject<dyn CAMetalDrawable>>);
 // SAFETY: Metal drawables may be retained and transferred between encoding and presentation threads.
 unsafe impl Send for Drawable {}
 
-struct Layer(Retained<CAMetalLayer>);
-// SAFETY: only Metal's display-link API uses this retained layer on the worker; AppKit stays on main.
+impl Drawable {
+    pub fn present(&self) {
+        self.0.present();
+    }
+}
+
+pub(super) struct Layer(pub Retained<CAMetalLayer>);
+// SAFETY: workers only acquire this retained layer's drawables; AppKit stays on main.
 unsafe impl Send for Layer {}
+
+/// Admits one drawable-consuming worker per layer at a time. A stopped worker can stay inside
+/// `nextDrawable` for up to a second, and Metal aborts the process if a display link is attached
+/// when that is called.
+#[derive(Debug, Default)]
+pub(super) struct Turnstile {
+    occupied: Mutex<bool>,
+    changed: Condvar,
+}
+
+/// Admission through a [`Turnstile`], ended on drop.
+#[derive(Debug)]
+pub(super) struct Turn(Arc<Turnstile>);
+
+impl Turnstile {
+    /// Waits for the previous worker to leave, or returns `None` once `cancelled`.
+    /// Call [`Self::recheck`] after cancelling.
+    pub fn enter(self: &Arc<Self>, cancelled: impl Fn() -> bool) -> Option<Turn> {
+        let mut occupied = self.occupied.lock();
+        while !cancelled() {
+            if !*occupied {
+                *occupied = true;
+                return Some(Turn(self.clone()));
+            }
+            self.changed.wait(&mut occupied);
+        }
+        None
+    }
+
+    /// Makes waiting workers check whether they were cancelled.
+    pub fn recheck(&self) {
+        // Taking the lock keeps the wake-up from falling between a worker's check and its wait.
+        drop(self.occupied.lock());
+        self.changed.notify_all();
+    }
+
+    pub fn is_occupied(&self) -> bool {
+        *self.occupied.lock()
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.occupied.lock() = false;
+        self.0.changed.notify_all();
+    }
+}
 
 #[derive(Debug)]
 struct Wake(CFRetained<CFRunLoop>);
@@ -263,6 +317,7 @@ impl Drop for Observer {
 #[derive(Debug)]
 pub(super) struct DisplayLink {
     receiver: Arc<Receiver>,
+    turnstile: Arc<Turnstile>,
     latency: f32,
     worker: Option<JoinHandle<()>>, // `None` until attached
     _observer: Observer,
@@ -271,7 +326,12 @@ pub(super) struct DisplayLink {
 impl DisplayLink {
     /// Prepares delivery at the hosting screen's maximum rate, following screen changes.
     /// The layer is untouched until [`Self::attach`].
-    pub fn new(window: &NSObject, maximum_frame_latency: u32, main: MainThreadMarker) -> Self {
+    pub fn new(
+        window: &NSObject,
+        maximum_frame_latency: u32,
+        turnstile: Arc<Turnstile>,
+        main: MainThreadMarker,
+    ) -> Self {
         let receiver = Arc::new(Receiver::default());
         if let Some(hz) = screen_rate(window, main) {
             receiver.rate.request(hz);
@@ -279,6 +339,7 @@ impl DisplayLink {
         let observer = Observer::new(receiver.clone(), window);
         Self {
             receiver,
+            turnstile,
             latency: preferred_frame_latency(maximum_frame_latency),
             worker: None,
             _observer: observer,
@@ -290,6 +351,7 @@ impl DisplayLink {
     pub fn attach(&mut self, layer: &CAMetalLayer) -> Option<Arc<Receiver>> {
         if self.worker.is_none() {
             let shared = self.receiver.clone();
+            let turnstile = self.turnstile.clone();
             let layer = Layer(layer.retain());
             let latency = self.latency;
             let worker = std::thread::Builder::new()
@@ -299,7 +361,7 @@ impl DisplayLink {
                         NSThread::currentThread()
                             .setQualityOfService(NSQualityOfService::UserInteractive);
                         // Keep the wrapper intact so the closure transfers its Send owner, not the raw field.
-                        run(layer, shared, latency);
+                        run(layer, shared, turnstile, latency);
                     });
                 })
                 .ok()?;
@@ -315,7 +377,10 @@ impl DisplayLink {
 }
 
 /// Owns the native link and registration on one run loop until cancellation.
-fn run(layer: Layer, receiver: Arc<Receiver>, latency: f32) {
+fn run(layer: Layer, receiver: Arc<Receiver>, turnstile: Arc<Turnstile>, latency: f32) {
+    let Some(_turn) = turnstile.enter(|| receiver.inbox.lock().is_stopped()) else {
+        return;
+    };
     let target = Target::new(receiver.clone());
     let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &layer.0);
     link.setDelegate(Some(ProtocolObject::from_ref(&*target)));
@@ -358,6 +423,7 @@ fn run(layer: Layer, receiver: Arc<Receiver>, latency: f32) {
 impl Drop for DisplayLink {
     fn drop(&mut self) {
         self.receiver.stop();
+        self.turnstile.recheck();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
