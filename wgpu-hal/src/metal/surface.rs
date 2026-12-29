@@ -37,8 +37,6 @@ fn hosting_window(
 impl super::Surface {
     pub fn new(layer: Retained<CAMetalLayer>) -> Self {
         Self {
-            #[cfg(target_os = "macos")]
-            drawables: super::display_link::Turnstile::of(&layer),
             render_layer: Mutex::new(layer),
             swapchain_format: RwLock::new(None),
             extent: RwLock::new(wgt::Extent3d::default()),
@@ -307,6 +305,9 @@ impl crate::Surface for super::Surface {
         *self.extent.write() = config.extent;
 
         let render_layer = self.render_layer.lock();
+        // Looked up each time, because `render_layer` lets callers replace the layer.
+        #[cfg(target_os = "macos")]
+        let turnstile = super::display_link::Turnstile::of(&render_layer);
         // Metal forbids creating alternate-format views of framebuffer-only textures.
         let framebuffer_only = config.usage == wgt::TextureUses::COLOR_TARGET
             && config
@@ -398,7 +399,7 @@ impl crate::Surface for super::Surface {
         if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
             // A stopped presenter may be about to call `nextDrawable`, and must not get stuck there.
             #[cfg(target_os = "macos")]
-            let retiring = self.drawables.is_occupied();
+            let retiring = turnstile.is_occupied();
             #[cfg(not(target_os = "macos"))]
             let retiring = false;
             render_layer.setAllowsNextDrawableTimeout(retiring);
@@ -413,7 +414,7 @@ impl crate::Surface for super::Surface {
             let eligible = self.presents_asynchronously(&render_layer)
                 && config.composite_alpha_mode == wgt::CompositeAlphaMode::Opaque;
             let layer = render_layer.clone();
-            let turnstile = self.drawables.clone();
+            let turnstile = turnstile.clone();
             let mailbox = if !eligible {
                 None
             } else if immediate {
@@ -456,7 +457,7 @@ impl crate::Surface for super::Surface {
                 *self.display_link.lock() = Some(super::display_link::DisplayLink::new(
                     &window,
                     config.maximum_frame_latency,
-                    self.drawables.clone(),
+                    turnstile,
                     main,
                 ));
             }
@@ -539,8 +540,7 @@ impl crate::Surface for super::Surface {
         } else {
             // A stopped presenter, even of an earlier surface, may still be in `nextDrawable`. It
             // needed the timeout that `configure` left enabled; this call must not have one.
-            let _turn = self
-                .drawables
+            let _turn = super::display_link::Turnstile::of(&render_layer)
                 .enter(_timeout, || false)
                 .ok_or(crate::SurfaceError::Timeout)?;
             if render_layer.allowsNextDrawableTimeout() {
@@ -667,7 +667,7 @@ mod color_space_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod display_link_tests {
     use super::*;
-    use crate::metal::mailbox::tests::StuckLayer;
+    use crate::metal::{display_link::Turnstile, mailbox::tests::StuckLayer};
     use crate::{
         metal::command::tests::open_device, CommandEncoder as _, Device as _, Queue as _,
         Surface as _,
@@ -745,7 +745,7 @@ mod display_link_tests {
         *surface.display_link.lock() = Some(super::super::display_link::DisplayLink::new(
             host,
             config.maximum_frame_latency,
-            surface.drawables.clone(),
+            Turnstile::of(&surface.render_layer.lock()),
             main,
         ));
     }
@@ -948,6 +948,10 @@ mod display_link_tests {
     /// stopped presenter's call nor keep the timeout that one needed.
     #[test]
     fn direct_drawables_wait_for_a_stuck_presenter_to_leave() {
+        if !super::super::display_link_delivery_supported() {
+            eprintln!("missing fixture: asynchronous presentation requires macOS 14");
+            return;
+        }
         let Some(crate::OpenDevice { device, queue }) = open_device() else {
             eprintln!("missing fixture: this test requires a Metal device");
             return;
@@ -983,6 +987,10 @@ mod display_link_tests {
     /// Whoever a fence wakes must find the images of that submission already returned.
     #[test]
     fn fences_signal_only_after_images_are_returned() {
+        if !super::super::display_link_delivery_supported() {
+            eprintln!("missing fixture: asynchronous presentation requires macOS 14");
+            return;
+        }
         let Some(crate::OpenDevice { device, queue }) = open_device() else {
             eprintln!("missing fixture: this test requires a Metal device");
             return;
@@ -1093,7 +1101,7 @@ mod display_link_tests {
                 &host,
                 &device.shared.device,
                 &config,
-                surface.drawables.clone(),
+                Turnstile::of(&layer),
                 main,
             )
             .unwrap();
@@ -1107,7 +1115,7 @@ mod display_link_tests {
             }
             finish(&device, &fence, 20, renderings);
             surface.unconfigure(&device);
-            assert!(!surface.drawables.is_occupied(), "the link is detached");
+            assert!(!Turnstile::of(&layer).is_occupied(), "the link is detached");
             layer.setAllowsNextDrawableTimeout(true);
             drop(layer.nextDrawable());
             device.destroy_fence(fence);

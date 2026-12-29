@@ -711,9 +711,6 @@ pub struct Surface {
     display_link: Mutex<Option<display_link::DisplayLink>>,
     #[cfg(target_os = "macos")]
     mailbox: Mutex<Option<mailbox::Mailbox>>,
-    /// Shared by every surface on this layer, so that only one consumes its drawables at a time.
-    #[cfg(target_os = "macos")]
-    drawables: Arc<display_link::Turnstile>,
     #[cfg(target_os = "macos")]
     async_windowed: bool,
 }
