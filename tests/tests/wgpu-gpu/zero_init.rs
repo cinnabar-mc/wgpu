@@ -1429,7 +1429,7 @@ impl TextureSource {
 }
 
 fn dont_care<V>() -> LoadOp<V> {
-    // SAFETY: The tests do not read the contents, unless they were discarded or cleared since.
+    // SAFETY: The tests either discard the attachment or write all of its pixels in that pass.
     LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
 }
 
@@ -1662,8 +1662,8 @@ async fn check_discard_of_imported_depth_slice(
     }
 }
 
-// Checks that a stored depth or stencil aspect is kept if the pass clears it but does not care
-// about the previous contents of the other aspect.
+// Checks that stored depth and stencil are kept if the pass clears one of them, and does not
+// care about the previous contents of the other because it writes all of its pixels.
 #[apply(gpu_test!)]
 static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
     GpuTestConfiguration::new()
@@ -1673,93 +1673,130 @@ static STORING_DEPTH_AND_STENCIL_WITH_DIVERGING_LOAD_OPS: GpuTestConfiguration =
                 .downlevel_flags(DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES),
         )
         .run_async(|ctx| async move {
-            const SIZE: u32 = 64;
-            const BYTES_PER_ROW: u32 = COPY_BYTES_PER_ROW_ALIGNMENT;
-
-            for (depth, stencil, cleared_aspect, expected) in [
-                (
-                    LoadOp::Clear(1.0),
-                    dont_care(),
-                    TextureAspect::DepthOnly,
-                    &1.0f32.to_le_bytes()[..],
-                ),
-                (
-                    dont_care(),
-                    LoadOp::Clear(0xff),
-                    TextureAspect::StencilOnly,
-                    &[0xff],
-                ),
-            ] {
-                let texture = ctx.device.create_texture(&TextureDescriptor {
-                    label: Some("Depth/stencil target"),
-                    size: Extent3d {
-                        width: SIZE,
-                        height: SIZE,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::Depth32FloatStencil8,
-                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                });
-                let readback = ctx.device.create_buffer(&BufferDescriptor {
-                    label: Some("Cleared aspect readback"),
-                    size: u64::from(BYTES_PER_ROW * SIZE),
-                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-
-                let mut encoder = ctx.device.create_command_encoder(&Default::default());
-                encoder.begin_render_pass(&RenderPassDescriptor {
-                    depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                        view: &texture.create_view(&Default::default()),
-                        depth_ops: Some(Operations {
-                            load: depth,
-                            store: StoreOp::Store,
-                        }),
-                        stencil_ops: Some(Operations {
-                            load: stencil,
-                            store: StoreOp::Store,
-                        }),
-                    }),
-                    ..Default::default()
-                });
-                ctx.queue.submit([encoder.finish()]);
-
-                // The other aspect is undefined, so it must not be read.
-                let mut encoder = ctx.device.create_command_encoder(&Default::default());
-                encoder.copy_texture_to_buffer(
-                    TexelCopyTextureInfo {
-                        aspect: cleared_aspect,
-                        ..texture.as_image_copy()
-                    },
-                    TexelCopyBufferInfo {
-                        buffer: &readback,
-                        layout: TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(BYTES_PER_ROW),
-                            rows_per_image: None,
-                        },
-                    },
-                    texture.size(),
-                );
-                ctx.queue.submit([encoder.finish()]);
-
-                readback.map_async(MapMode::Read, .., |_| ());
-                ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
-                let contents = readback.get_mapped_range(..).unwrap();
-                for row in contents.chunks(BYTES_PER_ROW as usize) {
-                    let texels = &row[..SIZE as usize * expected.len()];
-                    assert!(
-                        texels.chunks(expected.len()).all(|texel| texel == expected),
-                        "expected {cleared_aspect:?} to be {expected:?}"
-                    );
-                }
+            for drawn_aspect in [TextureAspect::DepthOnly, TextureAspect::StencilOnly] {
+                check_diverging_load_ops(&ctx, drawn_aspect).await;
             }
         });
+
+async fn check_diverging_load_ops(ctx: &TestingContext, drawn_aspect: TextureAspect) {
+    const FORMAT: TextureFormat = TextureFormat::Depth32FloatStencil8;
+    const DEPTH: f32 = 1.0;
+    const STENCIL: u32 = 0xff;
+
+    let draws_depth = drawn_aspect == TextureAspect::DepthOnly;
+    let (depth_load, stencil_load) = if draws_depth {
+        (dont_care(), LoadOp::Clear(STENCIL))
+    } else {
+        (LoadOp::Clear(DEPTH), dont_care())
+    };
+
+    let texture = ctx.device.create_texture(&TextureDescriptor {
+        label: Some("Depth/stencil target"),
+        size: Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: FORMAT,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let readback = ReadbackBuffers::new(&ctx.device, &texture);
+
+    // Covers the whole target at a depth of `DEPTH`.
+    let shader = ctx.device.create_shader_module(ShaderModuleDescriptor {
+        label: None,
+        source: ShaderSource::Wgsl(
+            "@vertex
+            fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                let corner = vec2f(vec2u((index << 1u) & 2u, index & 2u));
+                return vec4f(corner * 2.0 - 1.0, 1.0, 1.0);
+            }"
+            .into(),
+        ),
+    });
+    let stencil_face = StencilFaceState {
+        compare: CompareFunction::Always,
+        pass_op: if draws_depth {
+            StencilOperation::Keep
+        } else {
+            StencilOperation::Replace
+        },
+        ..Default::default()
+    };
+    let pipeline = ctx
+        .device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: FORMAT,
+                depth_write_enabled: Some(draws_depth),
+                depth_compare: Some(CompareFunction::Always),
+                stencil: StencilState {
+                    front: stencil_face,
+                    back: stencil_face,
+                    read_mask: 0xff,
+                    write_mask: 0xff,
+                },
+                bias: DepthBiasState::default(),
+            }),
+            multisample: MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: &texture.create_view(&Default::default()),
+            depth_ops: Some(Operations {
+                load: depth_load,
+                store: StoreOp::Store,
+            }),
+            stencil_ops: Some(Operations {
+                load: stencil_load,
+                store: StoreOp::Store,
+            }),
+        }),
+        ..Default::default()
+    });
+    pass.set_pipeline(&pipeline);
+    pass.set_stencil_reference(STENCIL);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    ctx.queue.submit([encoder.finish()]);
+
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    readback.copy_from(&ctx.device, &mut encoder, &texture);
+    ctx.queue.submit([encoder.finish()]);
+
+    for (aspect, expected) in [
+        (TextureAspect::DepthOnly, &DEPTH.to_le_bytes()[..]),
+        (TextureAspect::StencilOnly, &[STENCIL as u8]),
+    ] {
+        let contents = readback.retrieve(ctx, aspect).await;
+        assert!(
+            contents
+                .all()
+                .chunks(expected.len())
+                .all(|texel| texel == expected),
+            "expected {aspect:?} to be {expected:?} after drawing to {drawn_aspect:?}"
+        );
+    }
+}
 
 #[apply(gpu_test!)]
 static DISCARDING_DEPTH_TARGET_AT_NONZERO_MIP_AND_LAYER: GpuTestConfiguration =
