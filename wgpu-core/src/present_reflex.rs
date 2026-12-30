@@ -11,7 +11,7 @@ use core::{
 use wgpu_sync::{Condvar, CondvarMutex};
 use wgt::{ReflexError, ReflexFrameReport, ReflexMarker, ReflexSleepMode};
 
-use super::{ReflexFailure, Surface};
+use super::{Device, ReflexFailure, Surface};
 
 struct State {
     surface: Weak<Surface>,
@@ -109,30 +109,39 @@ impl ReflexHandle {
 
     fn call<T>(
         &self,
-        operation: impl FnOnce(&Surface) -> Result<T, ReflexFailure>,
+        operation: impl for<'a> FnOnce(&Surface, Option<&'a Device>) -> Result<T, ReflexFailure<'a>>,
     ) -> Result<T, ReflexError> {
-        let lease = self.lease()?;
-        let result = operation(&lease.surface);
-        drop(lease);
-        // A device-lost callback may drop the owner or make another call.
+        // Even destroying an uncalled device-lost closure may drop the owner. Keep
+        // the device outside the lease scope, including when the HAL unwinds.
+        let device;
+        let result = {
+            let lease = self.lease()?;
+            device = lease.surface.configured_device();
+            operation(&lease.surface, device.as_deref())
+        };
         result.map_err(ReflexFailure::report)
     }
 
     pub fn set_reflex_sleep_mode(&self, mode: ReflexSleepMode) -> Result<(), ReflexError> {
-        self.call(|s| {
-            s.with_reflex_surface(|surface, device| surface.set_reflex_sleep_mode(device, mode))
+        self.call(|s, device| {
+            s.with_reflex_surface(device, |surface, device| {
+                surface.set_reflex_sleep_mode(device, mode)
+            })
         })
     }
 
     pub fn reflex_sleep_mode(&self) -> ReflexSleepMode {
-        self.lease().map_or(ReflexSleepMode::OFF, |lease| {
-            lease.surface.reflex_sleep_mode()
+        self.call(|s, device| {
+            s.with_reflex_surface(device, |surface, device| {
+                Ok(surface.reflex_sleep_mode(device))
+            })
         })
+        .unwrap_or(ReflexSleepMode::OFF)
     }
 
     pub fn reflex_sleep(&self) -> Result<(), ReflexError> {
-        self.call(|s| {
-            s.with_reflex_surface(|surface, device| {
+        self.call(|s, device| {
+            s.with_reflex_surface(device, |surface, device| {
                 surface.reflex_sleep_cancellable(device, &self.endpoint().closing)
             })
         })
@@ -143,10 +152,12 @@ impl ReflexHandle {
         frame_id: u64,
         marker: ReflexMarker,
     ) -> Result<(), ReflexError> {
-        self.call(|s| s.reflex_marker_deferred(frame_id, marker))
+        self.call(|s, device| s.reflex_marker_deferred(device, frame_id, marker))
     }
 
     pub fn reflex_timings(&self) -> Result<Vec<ReflexFrameReport>, ReflexError> {
-        self.call(|s| s.with_reflex_surface(|surface, device| surface.reflex_timings(device)))
+        self.call(|s, device| {
+            s.with_reflex_surface(device, |surface, device| surface.reflex_timings(device))
+        })
     }
 }

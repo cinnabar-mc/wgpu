@@ -78,6 +78,37 @@ pub(crate) struct LatestConfiguration {
     last_on_thread: Vec<(ThreadId, u64)>,
 }
 
+impl Surface<'static> {
+    /// Returns a shareable handle to this surface's NVIDIA Reflex operations.
+    ///
+    /// The handle follows reconfiguration without keeping the surface or window alive.
+    /// Dropping the surface cancels pending sleep waits and drains active handle calls.
+    ///
+    /// Only a `Surface<'static>` can issue a handle. A surface borrowing its window
+    /// could be forgotten, leaving the handle usable after the window is destroyed.
+    /// Pass an owned window or an `Arc` to [`Instance::create_surface`] to share access.
+    ///
+    /// ```
+    /// fn share(surface: &wgpu::Surface<'static>) -> wgpu::ReflexHandle {
+    ///     surface.reflex_handle()
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// fn escape<'window>(surface: wgpu::Surface<'window>) -> wgpu::ReflexHandle {
+    ///     let handle = surface.reflex_handle();
+    ///     core::mem::forget(surface);
+    ///     handle
+    /// }
+    /// ```
+    pub fn reflex_handle(&self) -> ReflexHandle {
+        ReflexHandle {
+            #[cfg(native)]
+            inner: self.reflex.as_ref().map(wgc::present::ReflexOwner::handle),
+        }
+    }
+}
+
 impl Surface<'_> {
     pub(crate) fn new(inner: dispatch::DispatchSurface) -> Self {
         Self {
@@ -94,17 +125,6 @@ impl Surface<'_> {
             inner,
             config: Mutex::default(),
             _handle_source: None,
-        }
-    }
-
-    /// Returns a shareable handle to this surface's NVIDIA Reflex operations.
-    ///
-    /// The handle follows reconfiguration without keeping the surface or window alive.
-    /// Dropping the surface cancels pending sleep waits and drains active handle calls.
-    pub fn reflex_handle(&self) -> ReflexHandle {
-        ReflexHandle {
-            #[cfg(native)]
-            inner: self.reflex.as_ref().map(wgc::present::ReflexOwner::handle),
         }
     }
 

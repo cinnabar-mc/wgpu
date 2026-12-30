@@ -989,3 +989,61 @@ fn present_reflex_panic_releases_the_lease() {
     finishes(move || drop(owner));
     assert_eq!(Arc::strong_count(&fixture.surface), 1);
 }
+
+#[test]
+fn present_reflex_last_device_can_drop_the_surface_owner() {
+    #[derive(Clone, Copy)]
+    enum Call {
+        Sleep,
+        Mode,
+        Reconfigured,
+        Panic,
+    }
+
+    for call in [Call::Sleep, Call::Mode, Call::Reconfigured, Call::Panic] {
+        finishes(move || {
+            let fixture = Fixture::new();
+            let (first, next) = (fixture.device(), fixture.device());
+            fixture.configure(&first);
+            let owner = ReflexOwner::new(&fixture.surface);
+            let handle = owner.handle();
+            let surface = Arc::clone(&fixture.surface);
+            let weak_surface = Arc::downgrade(&surface);
+            let weak_device = Arc::downgrade(&first.device);
+            // Destruction of this uncalled closure drops the public surface.
+            first.device.set_device_lost_closure(Box::new(move |_, _| {
+                drop((owner, surface));
+                panic!("the device was never lost");
+            }));
+
+            let (entered, paused) = mpsc::channel();
+            let (resume, released) = mpsc::channel();
+            let pause: Hook = Box::new(move || {
+                entered.send(()).unwrap();
+                released.recv_timeout(TIMEOUT).unwrap();
+                assert!(!matches!(call, Call::Panic), "driver panic");
+            });
+            if matches!(call, Call::Reconfigured) {
+                fixture.script.lock().unwrap().before_reflex = Some(pause);
+            } else {
+                fixture.script.lock().unwrap().after_reflex = Some(pause);
+            }
+            let worker = thread::spawn(move || match call {
+                Call::Mode => assert_ne!(handle.reflex_sleep_mode(), ReflexSleepMode::OFF),
+                Call::Reconfigured => {
+                    assert_eq!(handle.reflex_sleep(), Err(ReflexError::SurfaceUnconfigured))
+                }
+                Call::Sleep | Call::Panic => handle.reflex_sleep().unwrap(),
+            });
+            paused.recv_timeout(TIMEOUT).unwrap();
+            fixture.configure(&next);
+            drop(first);
+            drop(fixture);
+            assert_eq!(weak_device.strong_count(), 1);
+            resume.send(()).unwrap();
+            assert_eq!(worker.join().is_err(), matches!(call, Call::Panic));
+            assert!(weak_device.upgrade().is_none());
+            assert!(weak_surface.upgrade().is_none());
+        });
+    }
+}

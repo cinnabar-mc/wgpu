@@ -36,7 +36,7 @@ fn main() {
     not(target_os = "android"),
 ))]
 mod native {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, sync::Arc};
 
     use libtest_mimic::{Completion, Failed, Trial};
     use wgpu::{ReflexError, ReflexMarker, ReflexMode, ReflexSleepMode};
@@ -275,8 +275,8 @@ mod native {
     ) -> Completion {
         let mut result = Completion::ignored_with("no matching surface adapter");
         for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
-            let window = create_window(event_loop);
-            let surface = instance.create_surface(&window).unwrap();
+            let window = Arc::new(create_window(event_loop));
+            let surface = instance.create_surface(Arc::clone(&window)).unwrap();
             if !adapter.is_surface_supported(&surface) {
                 continue;
             }
@@ -330,7 +330,7 @@ mod native {
 
     fn reflex_lifecycle(
         window: &Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &wgpu::Surface<'static>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: wgpu::SurfaceConfiguration,
@@ -367,7 +367,7 @@ mod native {
     }
 
     fn reflex_frame(
-        surface: &wgpu::Surface<'_>,
+        surface: &wgpu::Surface<'static>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_id: u64,
