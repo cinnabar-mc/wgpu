@@ -192,6 +192,8 @@ portable-atomic = ["wgpu-sync/portable-atomic"]
 ### Internal Debugging Features ###
 ###################################
 
+# API traces can read back write mappings before unmapping them.
+trace = []
 # Panic when running into a device lost error (for debugging purposes).
 # Only affects the d3d12 and vulkan backends.
 device_lost_panic = []
