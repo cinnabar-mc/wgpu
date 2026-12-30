@@ -2343,6 +2343,7 @@ pub(super) fn encode_render_pass(
 
         let mut debug_scope_depth = 0;
 
+        parent_state.tracker.bind_groups.begin_render_pass();
         let mut state = State {
             prepared: None,
             viewport: None,

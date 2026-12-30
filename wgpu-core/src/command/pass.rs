@@ -174,26 +174,22 @@ where
             return Ok(());
         }
 
-        // Add the bind group to the tracker. This is done for both compute and
-        // render passes, and is used to fail submission of the command buffer if
-        // any resource in any of the bind groups has been destroyed, whether or
-        // not the bind group is actually used by the pipeline.
-        let bind_group = state.base.tracker.bind_groups.insert_single(bind_group);
-
+        // Tracker indices are unique only within a device.
         bind_group.same_device(device)?;
-
         bind_group.validate_dynamic_bindings(index, offsets)?;
 
-        if merge_bind_groups {
-            // Merge the bind group's resources into the tracker. We only do this
-            // for render passes. For compute passes it is done per dispatch in
-            // [`flush_bindings`].
+        if state
+            .base
+            .tracker
+            .bind_groups
+            .track(&bind_group, merge_bind_groups)
+        {
+            // Render usage only grows within a pass. Rebinding an immutable
+            // group cannot add a usage or introduce another conflict.
             unsafe {
                 state.scope.merge_bind_group(&bind_group.used)?;
             }
         }
-        //Note: stateless trackers are not merged: the lifetime reference
-        // is held to the bind group itself.
 
         state
             .binder
@@ -220,11 +216,11 @@ where
 pub(super) fn flush_bindings_helper(
     state: &mut PassState,
 ) -> Result<(), InvalidOrDestroyedResourceError> {
-    let start = state.binder.take_rebind_start_index();
-    if start == hal::MAX_BIND_GROUPS {
+    let mask = state.binder.take_rebind_mask();
+    if mask == 0 {
         return Ok(());
     }
-    let entries = state.binder.list_valid_with_start(start);
+    let entries = state.binder.list_valid_in_mask(mask);
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 
     for (i, bind_group, dynamic_offsets) in entries {

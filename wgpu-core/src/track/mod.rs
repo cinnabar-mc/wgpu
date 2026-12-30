@@ -644,7 +644,7 @@ pub(crate) struct Tracker {
     /// the pipeline (e.g. because the pipeline does not use the bound slot, or
     /// because the bind group was replaced by a subsequent call to
     /// `set_bind_group`).
-    pub bind_groups: StatelessTracker<binding_model::BindGroup>,
+    pub bind_groups: stateless::BindGroupTracker<binding_model::BindGroup>,
 
     pub compute_pipelines: StatelessTracker<pipeline::ComputePipeline>,
     pub render_pipelines: StatelessTracker<pipeline::RenderPipeline>,
@@ -664,7 +664,7 @@ impl Tracker {
             blas_s: BlasTracker::new(),
             tlas_s: StatelessTracker::new(),
             views: StatelessTracker::new(),
-            bind_groups: StatelessTracker::new(),
+            bind_groups: stateless::BindGroupTracker::new(),
             compute_pipelines: StatelessTracker::new(),
             render_pipelines: StatelessTracker::new(),
             ray_tracing_pipelines: StatelessTracker::new(),
