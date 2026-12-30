@@ -349,6 +349,17 @@ pub(crate) struct EncoderInFlight {
     _pending_shader_binding_data: Vec<Arc<ray_tracing_pipeline::ShaderBindingData>>,
 }
 
+impl EncoderInFlight {
+    /// Reset the HAL encoder before releasing the resources it referenced.
+    pub(super) fn retire(self) {
+        if self.inner.api != crate::command::EncodingApi::InternalUse {
+            let device = self.inner.device.clone();
+            drop(self.inner);
+            device.command_allocator.release_tracker(self.trackers);
+        }
+    }
+}
+
 /// A private command encoder for writes made directly on the device
 /// or queue.
 ///
@@ -584,7 +595,7 @@ impl PendingWrites {
                     usage: usage.clone(),
                 })
             }))
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 8]>>();
 
         if !barriers.is_empty() {
             encoder
@@ -594,6 +605,7 @@ impl PendingWrites {
             encoder.inner.close_and_push_front()?;
         }
 
+        drop(barriers);
         Ok(staging_buffers)
     }
 
@@ -1801,14 +1813,13 @@ impl Queue {
                                 Err(e) => break 'error Err(e.into()),
                             }
                         };
-                        unsafe {
-                            raw.transition_buffers(&transitions.buffers);
-                            raw.transition_textures(&transitions.textures);
-                        }
+                        transitions.encode(raw);
                         if let Err(e) = baked.encoder.close_and_push_front() {
                             break 'error Err(e.into());
                         }
                     }
+
+                    drop(transitions);
 
                     if !depth_slice_discards.is_empty() || !used_surface_textures.is_empty() {
                         if let Err(e) = baked.encoder.open_pass(hal_label(
@@ -1838,10 +1849,11 @@ impl Queue {
                                 &used_surface_textures,
                                 &submission.snatch_guard,
                             )
-                            .collect::<Vec<_>>();
-                        unsafe {
-                            baked.encoder.raw.transition_textures(&texture_barriers);
-                        };
+                            .collect::<SmallVec<[_; 2]>>();
+                        if !texture_barriers.is_empty() {
+                            unsafe { baked.encoder.raw.transition_textures(&texture_barriers) };
+                        }
+                        drop(texture_barriers);
                         if let Err(e) = baked.encoder.close() {
                             break 'error Err(e.into());
                         }
@@ -2007,7 +2019,9 @@ impl Queue {
         } = prepared;
 
         let mut used_surface_textures = track::TextureUsageScope::default();
-        used_surface_textures.set_size(self.device.tracker_indices.textures.size());
+        if !pending_writes.dst_textures.is_empty() {
+            used_surface_textures.set_size(self.device.tracker_indices.textures.size());
+        }
         for texture in pending_writes.dst_textures.values() {
             match texture.try_inner(&snatch_guard) {
                 Ok(TextureInner::Native { .. }) => {}
@@ -2038,7 +2052,7 @@ impl Queue {
             let texture_barriers = trackers
                 .textures
                 .set_from_usage_scope_and_drain_transitions(&used_surface_textures, &snatch_guard)
-                .collect::<Vec<_>>();
+                .collect::<SmallVec<[_; 2]>>();
             unsafe {
                 pending_writes
                     .command_encoder
@@ -2058,12 +2072,12 @@ impl Queue {
             Ok(None) => {}
             Err(e) => return Err(e),
         }
-        let hal_command_buffers = executions
-            .iter()
-            .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
-            .collect::<Vec<_>>();
-
         {
+            let hal_command_buffers = executions
+                .iter()
+                .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
+                .collect::<SmallVec<[_; 8]>>();
+
             let mut submit_surface_textures =
                 SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(surface_textures.len());
             for texture in surface_textures.values() {

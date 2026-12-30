@@ -123,8 +123,6 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
 
     pub(crate) binder: Binder,
 
-    pub(crate) temp_offsets: Vec<u32>,
-
     pub(crate) dynamic_offset_count: usize,
 
     pub(crate) string_offset: usize,
@@ -163,14 +161,19 @@ where
         .into());
     }
 
-    state.temp_offsets.clear();
-    state.temp_offsets.extend_from_slice(
-        &dynamic_offsets
-            [state.dynamic_offset_count..state.dynamic_offset_count + num_dynamic_offsets],
-    );
+    let offsets = &dynamic_offsets
+        [state.dynamic_offset_count..state.dynamic_offset_count + num_dynamic_offsets];
     state.dynamic_offset_count += num_dynamic_offsets;
 
     if let Some(bind_group) = bind_group {
+        // Changing offsets does not change the group's resources. Its first
+        // assignment already retained them and merged the render usage scope.
+        if state.binder.is_assigned(index as usize, &bind_group) {
+            bind_group.validate_dynamic_bindings(index, offsets)?;
+            state.binder.update_offsets(index as usize, offsets);
+            return Ok(());
+        }
+
         // Add the bind group to the tracker. This is done for both compute and
         // render passes, and is used to fail submission of the command buffer if
         // any resource in any of the bind groups has been destroyed, whether or
@@ -179,7 +182,7 @@ where
 
         bind_group.same_device(device)?;
 
-        bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
+        bind_group.validate_dynamic_bindings(index, offsets)?;
 
         if merge_bind_groups {
             // Merge the bind group's resources into the tracker. We only do this
@@ -194,12 +197,12 @@ where
 
         state
             .binder
-            .assign_group(index as usize, bind_group, &state.temp_offsets);
+            .assign_group(index as usize, bind_group, offsets);
     } else {
-        if !state.temp_offsets.is_empty() {
+        if !offsets.is_empty() {
             return Err(BindError::DynamicOffsetCountNotZero {
                 group: index,
-                actual: state.temp_offsets.len(),
+                actual: offsets.len(),
             }
             .into());
         }
@@ -218,6 +221,9 @@ pub(super) fn flush_bindings_helper(
     state: &mut PassState,
 ) -> Result<(), InvalidOrDestroyedResourceError> {
     let start = state.binder.take_rebind_start_index();
+    if start == hal::MAX_BIND_GROUPS {
+        return Ok(());
+    }
     let entries = state.binder.list_valid_with_start(start);
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 

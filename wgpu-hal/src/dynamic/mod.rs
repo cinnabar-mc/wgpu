@@ -29,6 +29,28 @@ use crate::{
     TextureBinding,
 };
 
+/// Keep small downcast batches on the stack for the duration of a HAL call.
+#[inline]
+fn with_slice<const N: usize, T, R>(
+    items: impl ExactSizeIterator<Item = T>,
+    call: impl FnOnce(&[T]) -> R,
+) -> R {
+    #[cfg(any_backend)]
+    if items.len() <= N {
+        return call(&items.collect::<arrayvec::ArrayVec<_, N>>());
+    }
+    call(&items.collect::<alloc::vec::Vec<_>>())
+}
+
+#[test]
+fn downcast_batches_preserve_order_when_spilling() {
+    for len in [0, 1, 2, 3, 11] {
+        with_slice::<2, _, _>(0..len, |items| {
+            assert!(items.iter().copied().eq(0..len));
+        });
+    }
+}
+
 /// Base trait for all resources, allows downcasting via [`Any`].
 pub trait DynResource: Any + WasmNotSendSync + 'static {
     fn as_any(&self) -> &dyn Any;

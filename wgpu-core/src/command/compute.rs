@@ -37,7 +37,7 @@ use crate::{
         Labeled, MissingBufferUsageError, ParentDevice, QuerySet, RawResourceAccess, TextureView,
         Trackable,
     },
-    track::{ResourceUsageCompatibilityError, TextureViewBindGroupState, Tracker},
+    track::{ResourceUsageCompatibilityError, Tracker},
     Label,
 };
 
@@ -412,17 +412,14 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
 fn transition_resources(
     state: &mut State,
     buffer_transitions: Vec<wgt::BufferTransition<Arc<Buffer>>>,
-    texture_transitions: Vec<wgt::TextureTransition<Arc<TextureView>>>,
+    mut texture_transitions: Vec<wgt::TextureTransition<Arc<TextureView>>>,
 ) -> Result<(), TransitionResourcesError> {
     let indices = &state.pass.base.device.tracker_indices;
     state.pass.scope.buffers.set_size(indices.buffers.size());
     state.pass.scope.textures.set_size(indices.textures.size());
 
-    let mut buffer_ids = Vec::with_capacity(buffer_transitions.len());
-    let mut textures = TextureViewBindGroupState::new();
-
     // Process buffer transitions
-    for buffer_transition in buffer_transitions {
+    for buffer_transition in &buffer_transitions {
         buffer_transition
             .buffer
             .same_device(state.pass.base.device)?;
@@ -432,16 +429,20 @@ fn transition_resources(
             .scope
             .buffers
             .merge_single(&buffer_transition.buffer, buffer_transition.state)?;
-        buffer_ids.push(buffer_transition.buffer.tracker_index());
     }
 
     state
         .intermediate_trackers
         .buffers
-        .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.buffers, buffer_ids);
+        .set_and_remove_from_usage_scope_sparse(
+            &mut state.pass.scope.buffers,
+            buffer_transitions
+                .iter()
+                .map(|transition| transition.buffer.tracker_index()),
+        );
 
     // Process texture transitions
-    for texture_transition in texture_transitions {
+    for texture_transition in &mut texture_transitions {
         texture_transition
             .texture
             .same_device(state.pass.base.device)?;
@@ -449,18 +450,21 @@ fn transition_resources(
         unsafe {
             state.pass.scope.textures.merge_single(
                 &texture_transition.texture.parent,
-                texture_transition.selector,
+                texture_transition.selector.take(),
                 texture_transition.state,
             )
         }?;
-
-        textures.insert_single(texture_transition.texture, texture_transition.state);
     }
 
     state
         .intermediate_trackers
         .textures
-        .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
+        .set_and_remove_from_usage_scope_sparse(
+            &mut state.pass.scope.textures,
+            texture_transitions
+                .iter()
+                .map(|transition| &transition.texture.parent),
+        );
 
     // Record any needed barriers based on tracker data
     CommandEncoder::drain_barriers(
@@ -656,7 +660,6 @@ pub(super) fn encode_compute_pass(
                 deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
             },
             binder: Binder::new(),
-            temp_offsets: Vec::new(),
             dynamic_offset_count: 0,
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
             scope: device.new_usage_scope(),
@@ -665,10 +668,7 @@ pub(super) fn encode_compute_pass(
         },
         active_query: None,
 
-        intermediate_trackers: Tracker::new(
-            device.ordered_buffer_usages,
-            device.ordered_texture_usages,
-        ),
+        intermediate_trackers: device.command_allocator.acquire_tracker(device),
     };
 
     let indices = &device.tracker_indices;
@@ -896,6 +896,9 @@ pub(super) fn encode_compute_pass(
         .map_err(|e| device.handle_hal_error(e))
         .map_pass_err(pass_scope)?;
 
+    device
+        .command_allocator
+        .release_tracker(intermediate_trackers);
     Ok(())
 }
 
@@ -906,15 +909,12 @@ fn set_pipeline(
 ) -> Result<(), ComputePassErrorInner> {
     pipeline.same_device(device)?;
 
-    state.pipeline = Some(pipeline.clone());
-
-    let pipeline = state
+    state
         .pass
         .base
         .tracker
         .compute_pipelines
-        .insert_single(pipeline)
-        .clone();
+        .insert_single(pipeline.clone());
 
     unsafe {
         state
@@ -926,7 +926,9 @@ fn set_pipeline(
 
     // Rebind resources
     let pipeline_layout = pipeline.layout()?;
-    pass::change_pipeline_layout::<ComputePassErrorInner>(&mut state.pass, pipeline_layout)
+    pass::change_pipeline_layout::<ComputePassErrorInner>(&mut state.pass, pipeline_layout)?;
+    state.pipeline = Some(pipeline);
+    Ok(())
 }
 
 fn dispatch_workgroups(state: &mut State, groups: [u32; 3]) -> Result<(), ComputePassErrorInner> {

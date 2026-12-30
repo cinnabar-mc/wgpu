@@ -1,4 +1,5 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
+use smallvec::SmallVec;
 
 use thiserror::Error;
 
@@ -152,7 +153,7 @@ pub enum BinderError {
 #[derive(Debug, Default)]
 struct EntryPayload {
     group: Option<Arc<BindGroup>>,
-    dynamic_offsets: Vec<wgt::DynamicOffset>,
+    dynamic_offsets: SmallVec<[wgt::DynamicOffset; 4]>,
 }
 
 impl EntryPayload {
@@ -251,14 +252,27 @@ impl Binder {
         true
     }
 
+    /// Whether this slot already retains the same immutable group.
+    pub(super) fn is_assigned(&self, index: usize, group: &Arc<BindGroup>) -> bool {
+        self.payloads[index]
+            .group
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, group))
+    }
+
     pub(super) fn assign_group<'a>(
         &'a mut self,
         index: usize,
         bind_group: &Arc<BindGroup>,
         offsets: &[wgt::DynamicOffset],
     ) {
+        self.payloads[index].group = Some(bind_group.clone());
+        self.update_offsets(index, offsets);
+    }
+
+    /// Mark this slot for rebinding without disturbing pending layout changes.
+    pub(super) fn update_offsets(&mut self, index: usize, offsets: &[wgt::DynamicOffset]) {
         let payload = &mut self.payloads[index];
-        payload.group = Some(bind_group.clone());
         payload.dynamic_offsets.clear();
         payload.dynamic_offsets.extend_from_slice(offsets);
 
@@ -358,4 +372,20 @@ impl Binder {
         }
         Ok(())
     }
+}
+
+#[test]
+fn offset_updates_preserve_earlier_layout_rebinds() {
+    let mut binder = Binder::new();
+    assert_eq!(binder.take_rebind_start_index(), 0);
+    binder.update_rebind_start_index(1);
+    binder.update_offsets(2, &[1, 2, 3, 4, 5]);
+    assert_eq!(binder.take_rebind_start_index(), 1);
+    binder.update_offsets(2, &[9]);
+    assert_eq!(binder.payloads[2].dynamic_offsets.as_slice(), &[9]);
+    assert_eq!(binder.take_rebind_start_index(), 2);
+    assert_eq!(binder.take_rebind_start_index(), hal::MAX_BIND_GROUPS);
+    binder.reset();
+    assert_eq!(binder.take_rebind_start_index(), 0);
+    assert!(binder.payloads[2].dynamic_offsets.is_empty());
 }

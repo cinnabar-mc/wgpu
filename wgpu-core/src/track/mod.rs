@@ -268,8 +268,6 @@ pub(crate) struct PendingTransition<S: ResourceUses> {
     pub usage: hal::StateTransition<S>,
 }
 
-pub(crate) type PendingTransitionList = Vec<PendingTransition<wgt::TextureUses>>;
-
 impl PendingTransition<wgt::BufferUses> {
     /// Produce the hal barrier corresponding to the transition.
     pub fn into_hal<'a>(
@@ -675,6 +673,21 @@ impl Tracker {
         }
     }
 
+    /// Return the tracker to its initial state without changing device ordering masks.
+    pub(crate) fn clear(&mut self) {
+        self.buffers.clear();
+        self.textures.clear();
+        self.blas_s.set_size(0);
+        self.tlas_s.clear();
+        self.views.clear();
+        self.bind_groups.clear();
+        self.compute_pipelines.clear();
+        self.render_pipelines.clear();
+        self.ray_tracing_pipelines.clear();
+        self.bundles.clear();
+        self.query_sets.set_size(0);
+    }
+
     /// Iterates through all resources in the given bind group and adopts
     /// the state given for those resources in the UsageScope. It also
     /// removes all touched resources from the usage scope.
@@ -708,7 +721,9 @@ impl Tracker {
                 .used_resources()
                 .map(|b| b.tracker_index()),
         );
-        self.textures
-            .set_and_remove_from_usage_scope_sparse(&mut scope.textures, &bind_group.views);
+        self.textures.set_and_remove_from_usage_scope_sparse(
+            &mut scope.textures,
+            bind_group.views.used_textures(),
+        );
     }
 }

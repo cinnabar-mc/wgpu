@@ -114,6 +114,7 @@ use crate::{hal_label, LabelHelpers};
 
 use wgt::error::{ErrorType, WebGpuError};
 
+use smallvec::SmallVec;
 use thiserror::Error;
 
 pub(crate) struct EncoderErrorState {
@@ -890,15 +891,27 @@ impl Drop for CommandBuffer {
     }
 }
 
-/// Barriers that move a device's tracked resources into the states a command buffer starts in.
+/// Ordered barrier batches for pass replay and queue submission.
 pub(crate) struct DeviceTransitions<'a> {
-    pub(crate) buffers: Vec<hal::BufferBarrier<'a, dyn hal::DynBuffer>>,
-    pub(crate) textures: Vec<hal::TextureBarrier<'a, dyn hal::DynTexture>>,
+    buffers: SmallVec<[hal::BufferBarrier<'a, dyn hal::DynBuffer>; 8]>,
+    textures: SmallVec<[hal::TextureBarrier<'a, dyn hal::DynTexture>; 8]>,
 }
 
 impl DeviceTransitions<'_> {
     pub(crate) fn is_empty(&self) -> bool {
         self.buffers.is_empty() && self.textures.is_empty()
+    }
+
+    /// Emit nonempty batches in buffer-then-texture order.
+    pub(crate) fn encode(&self, raw: &mut dyn hal::DynCommandEncoder) {
+        unsafe {
+            if !self.buffers.is_empty() {
+                raw.transition_buffers(&self.buffers);
+            }
+            if !self.textures.is_empty() {
+                raw.transition_textures(&self.textures);
+            }
+        }
     }
 }
 
@@ -922,10 +935,7 @@ impl CommandEncoder {
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
                     },
-                    trackers: Tracker::new(
-                        device.ordered_buffer_usages,
-                        device.ordered_texture_usages,
-                    ),
+                    trackers: device.command_allocator.acquire_tracker(device),
                     buffer_memory_init_actions: Default::default(),
                     texture_memory_actions: Default::default(),
                     as_actions: Default::default(),
@@ -1042,21 +1052,11 @@ impl CommandEncoder {
     ) {
         profiling::scope!("drain_barriers");
 
-        let buffer_barriers = base
-            .buffers
-            .drain_transitions(snatch_guard)
-            .collect::<Vec<_>>();
-        let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
-        let texture_barriers = transitions
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
-            .collect::<Vec<_>>();
-
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
+        DeviceTransitions {
+            buffers: base.buffers.drain_transitions(snatch_guard).collect(),
+            textures: base.textures.drain_transitions(snatch_guard).collect(),
         }
+        .encode(raw);
     }
 
     /// Moves `base` to the states `head` ends in and returns the barriers that bring `base`'s
@@ -1951,12 +1951,15 @@ impl<T: PartialEq_> PartialEq_ for Option<T> {
 #[derive(Debug)]
 struct BindGroupStateChange {
     last_states: [StateChange<Option<Arc<BindGroup>>>; hal::MAX_BIND_GROUPS],
+    // Ranges in the pass's append-only dynamic offset stream.
+    last_offsets: [ops::Range<usize>; hal::MAX_BIND_GROUPS],
 }
 
 impl BindGroupStateChange {
     fn new() -> Self {
         Self {
             last_states: [const { StateChange::new() }; hal::MAX_BIND_GROUPS],
+            last_offsets: Default::default(),
         }
     }
 
@@ -1967,25 +1970,17 @@ impl BindGroupStateChange {
         dynamic_offsets: &mut Vec<u32>,
         offsets: &[wgt::DynamicOffset],
     ) -> bool {
-        // For now never deduplicate bind groups with dynamic offsets.
-        if offsets.is_empty() {
-            // If this get returns None, that means we're well over the limit,
-            // so let the call through to get a proper error
-            if let Some(current_bind_group) = self.last_states.get_mut(index as usize) {
-                // Bail out if we're binding the same bind group.
-                if current_bind_group.set_and_check_redundant(bind_group) {
-                    return true;
-                }
+        // Let out-of-range slots reach validation.
+        if let Some(current) = self.last_states.get_mut(index as usize) {
+            let range = &mut self.last_offsets[index as usize];
+            if current.set_and_check_redundant(bind_group)
+                && &dynamic_offsets[range.clone()] == offsets
+            {
+                return true;
             }
-        } else {
-            // We intentionally remove the memory of this bind group if we have dynamic offsets,
-            // such that if you try to bind this bind group later with _no_ dynamic offsets it
-            // tries to bind it again and gives a proper validation error.
-            if let Some(current_bind_group) = self.last_states.get_mut(index as usize) {
-                current_bind_group.reset();
-            }
-            dynamic_offsets.extend_from_slice(offsets);
+            *range = dynamic_offsets.len()..dynamic_offsets.len() + offsets.len();
         }
+        dynamic_offsets.extend_from_slice(offsets);
         false
     }
     fn reset(&mut self) {
@@ -1997,6 +1992,24 @@ impl Default for BindGroupStateChange {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn dynamic_offsets_are_part_of_each_binding() {
+    let mut state = BindGroupStateChange::new();
+    let mut stream = Vec::new();
+    let mut record =
+        |slot, offsets: &[u32]| state.set_and_check_redundant(&None, slot, &mut stream, offsets);
+    assert!(!record(0, &[4, 8]));
+    assert!(!record(1, &[1]));
+    assert!(record(0, &[4, 8]));
+    assert!(!record(0, &[4, 9]));
+    assert!(!record(0, &[]));
+    assert!(record(0, &[]));
+    assert!(!record(0, &[4, 9]));
+    assert_eq!(stream, [4, 8, 1, 4, 9, 4, 9]);
+    state.reset();
+    assert!(!state.set_and_check_redundant(&None, 0, &mut stream, &[4, 9]));
 }
 
 /// Helper to attach [`PassErrorScope`] to errors.

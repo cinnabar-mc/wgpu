@@ -16,6 +16,11 @@ impl<T> StatelessTracker<T> {
         }
     }
 
+    /// Release retained resources while keeping the backing storage.
+    pub(super) fn clear(&mut self) {
+        self.resources.clear();
+    }
+
     /// Inserts a single resource into the resource tracker.
     ///
     /// Returns a reference to the newly inserted resource.
