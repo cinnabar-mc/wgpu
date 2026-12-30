@@ -158,47 +158,85 @@ pub struct SurfaceOutput<T = Arc<resource::Texture>> {
     pub texture: Option<T>,
 }
 
+#[cfg(send_sync)]
+#[path = "present_reflex.rs"]
+mod reflex;
+#[cfg(send_sync)]
+pub use reflex::{ReflexHandle, ReflexOwner};
+
+/// Keep the original device for loss attribution, even if the surface changes devices.
+struct ReflexFailure<'a>(wgt::ReflexError, Option<&'a Device>);
+
+impl ReflexFailure<'_> {
+    /// May invoke user code, so callers must first release all surface locks and leases.
+    fn report(self) -> wgt::ReflexError {
+        if let Some(device) = self.1 {
+            device.handle_hal_error(hal::DeviceError::Lost);
+        }
+        self.0
+    }
+}
+
 impl Surface {
-    /// Runs `operation` on the device this surface is configured for, without waiting for
-    /// a configuration in progress.
-    fn with_reflex_surface<T>(
+    /// Borrow the captured device so the caller controls when its callbacks can be dropped.
+    fn with_reflex_surface<'a, T>(
+        &self,
+        device: Option<&'a Device>,
+        operation: impl FnOnce(&dyn hal::DynSurface, &dyn hal::DynDevice) -> Result<T, wgt::ReflexError>,
+    ) -> Result<T, ReflexFailure<'a>> {
+        let device = device.ok_or(ReflexFailure(wgt::ReflexError::SurfaceUnconfigured, None))?;
+        device
+            .check_is_valid()
+            .map_err(|_| ReflexFailure(wgt::ReflexError::DeviceLost, None))?;
+        let surface = self
+            .raw(device.backend())
+            .ok_or(ReflexFailure(wgt::ReflexError::Unsupported, None))?;
+        // The hal surface rejects a call after a change of device, so a loss is always
+        // attributable to the device we passed in.
+        operation(surface, device.raw()).map_err(|error| {
+            ReflexFailure(
+                error,
+                (error == wgt::ReflexError::DeviceLost).then_some(device),
+            )
+        })
+    }
+
+    fn call_reflex<T>(
         &self,
         operation: impl FnOnce(&dyn hal::DynSurface, &dyn hal::DynDevice) -> Result<T, wgt::ReflexError>,
     ) -> Result<T, wgt::ReflexError> {
-        let device = self
-            .configured_device()
-            .ok_or(wgt::ReflexError::SurfaceUnconfigured)?;
-        device
-            .check_is_valid()
-            .map_err(|_| wgt::ReflexError::DeviceLost)?;
-        let surface = self
-            .raw(device.backend())
-            .ok_or(wgt::ReflexError::Unsupported)?;
-        // The surface may be reconfigured for another device from here on. The hal surface
-        // rejects the call then, so an error it returns is always about `device`.
-        let result = operation(surface, device.raw());
-        if matches!(result, Err(wgt::ReflexError::DeviceLost)) {
-            // This runs the user's device-lost callback, which may use this surface, so no
-            // surface lock may be held here.
-            device.handle_hal_error(hal::DeviceError::Lost);
-        }
-        result
+        self.with_reflex_surface(self.configured_device().as_deref(), operation)
+            .map_err(ReflexFailure::report)
     }
 
     pub fn set_reflex_sleep_mode(
         &self,
         mode: wgt::ReflexSleepMode,
     ) -> Result<(), wgt::ReflexError> {
-        self.with_reflex_surface(|surface, device| surface.set_reflex_sleep_mode(device, mode))
+        self.call_reflex(|surface, device| surface.set_reflex_sleep_mode(device, mode))
     }
 
     pub fn reflex_sleep_mode(&self) -> wgt::ReflexSleepMode {
-        self.with_reflex_surface(|surface, device| Ok(surface.reflex_sleep_mode(device)))
+        self.call_reflex(|surface, device| Ok(surface.reflex_sleep_mode(device)))
             .unwrap_or(wgt::ReflexSleepMode::OFF)
     }
 
     pub fn reflex_sleep(&self) -> Result<(), wgt::ReflexError> {
-        self.with_reflex_surface(|surface, device| surface.reflex_sleep(device))
+        self.call_reflex(|surface, device| surface.reflex_sleep(device))
+    }
+
+    fn reflex_marker_deferred<'a>(
+        &self,
+        device: Option<&'a Device>,
+        frame_id: u64,
+        marker: wgt::ReflexMarker,
+    ) -> Result<(), ReflexFailure<'a>> {
+        if frame_id == 0 {
+            return Err(ReflexFailure(wgt::ReflexError::InvalidFrameId, None));
+        }
+        self.with_reflex_surface(device, |surface, device| {
+            surface.set_reflex_marker(device, frame_id, marker)
+        })
     }
 
     pub fn set_reflex_marker(
@@ -206,16 +244,12 @@ impl Surface {
         frame_id: u64,
         marker: wgt::ReflexMarker,
     ) -> Result<(), wgt::ReflexError> {
-        if frame_id == 0 {
-            return Err(wgt::ReflexError::InvalidFrameId);
-        }
-        self.with_reflex_surface(|surface, device| {
-            surface.set_reflex_marker(device, frame_id, marker)
-        })
+        self.reflex_marker_deferred(self.configured_device().as_deref(), frame_id, marker)
+            .map_err(ReflexFailure::report)
     }
 
     pub fn reflex_timings(&self) -> Result<Vec<wgt::ReflexFrameReport>, wgt::ReflexError> {
-        self.with_reflex_surface(|surface, device| surface.reflex_timings(device))
+        self.call_reflex(|surface, device| surface.reflex_timings(device))
     }
 
     pub fn get_current_texture(self: &Arc<Self>) -> Result<SurfaceOutput, SurfaceError> {

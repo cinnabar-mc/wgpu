@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 
-use crate::{dispatch::InstanceInterface, util::Mutex, *};
+use crate::{dispatch::InstanceInterface, *};
 
 bitflags::bitflags! {
     /// WGSL language extensions.
@@ -280,11 +280,7 @@ impl Instance {
     ) -> Result<Surface<'window>, CreateSurfaceError> {
         let surface = unsafe { self.inner.create_surface(target)? };
 
-        Ok(Surface {
-            _handle_source: None,
-            inner: surface,
-            config: Mutex::default(),
-        })
+        Ok(Surface::new(surface))
     }
 
     /// Polls all devices.

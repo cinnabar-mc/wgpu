@@ -1387,6 +1387,14 @@ impl crate::Surface for super::Surface {
         self.reflex.sleep(&device.shared)
     }
 
+    fn reflex_sleep_cancellable(
+        &self,
+        device: &super::Device,
+        closing: &wgpu_sync::atomic::AtomicBool,
+    ) -> Result<(), wgt::ReflexError> {
+        self.reflex.sleep_cancellable(&device.shared, closing)
+    }
+
     fn set_reflex_marker(
         &self,
         device: &super::Device,

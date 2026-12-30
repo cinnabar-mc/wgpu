@@ -9,7 +9,10 @@ use std::sync::{LazyLock, OnceLock};
 use bytemuck::Zeroable;
 use hashbrown::HashMap;
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use wgpu_sync::{atomic::AtomicU64, Mutex};
+use wgpu_sync::{
+    atomic::{AtomicBool, AtomicU64},
+    Mutex,
+};
 use windows::{core::Interface as _, Win32::Graphics::Direct3D12};
 
 const fn nvapi_version<T>(version: u32) -> u32 {
@@ -492,8 +495,21 @@ impl SurfaceReflex {
     }
 
     pub(super) fn sleep(&self, device: &super::Device) -> Result<(), wgt::ReflexError> {
-        // Notice while waiting for another sleep that Reflex is off or the surface is detached.
-        let is_enabled = || Ok(self.device(device)?.applied_mode().is_enabled());
+        self.sleep_cancellable(device, &AtomicBool::new(false))
+    }
+
+    pub(super) fn sleep_cancellable(
+        &self,
+        device: &super::Device,
+        closing: &AtomicBool,
+    ) -> Result<(), wgt::ReflexError> {
+        // A gate is shared by all surfaces of the device. Only cancel this caller.
+        let is_enabled = || {
+            if closing.load(Ordering::Acquire) {
+                return Err(wgt::ReflexError::SurfaceUnconfigured);
+            }
+            Ok(self.device(device)?.applied_mode().is_enabled())
+        };
         let reflex = self.device(device)?;
         let _gate = loop {
             if !is_enabled()? {
@@ -915,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_another_sleep_ends_when_the_surface_is_detached() {
+    fn waiting_for_another_sleep_ends_on_cancellation_or_detach() {
         let Some((_instance, mut devices)) = devices() else {
             return;
         };
@@ -925,21 +941,31 @@ mod tests {
         other.attach(&devices[0]).unwrap();
         // The other surface keeps Reflex on.
         other.set_sleep_mode(&devices[0], ON).unwrap();
-        let (sender, results) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            // Dropped before the waiter is joined, so that a failure doesn't hang.
-            let _other_sleep = reflex.sleep_gate.lock();
-            scope.spawn(|| {
-                sender.send(None).unwrap();
-                sender.send(Some(surface.sleep(&devices[0]))).unwrap();
+        for cancel in [true, false] {
+            let closing = AtomicBool::new(false);
+            let (sender, results) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                // Dropped before the waiter is joined, so that a failure doesn't hang.
+                let _other_sleep = reflex.sleep_gate.lock();
+                scope.spawn(|| {
+                    sender.send(None).unwrap();
+                    sender
+                        .send(Some(surface.sleep_cancellable(&devices[0], &closing)))
+                        .unwrap();
+                });
+                assert_eq!(results.recv(), Ok(None));
+                // The call waits for longer than a slice.
+                assert!(results.recv_timeout(Duration::from_millis(150)).is_err());
+                if cancel {
+                    closing.store(true, Ordering::Release);
+                } else {
+                    surface.detach();
+                }
+                let result = results.recv_timeout(Duration::from_secs(10));
+                let expected = Err(wgt::ReflexError::SurfaceUnconfigured);
+                assert_eq!(result, Ok(Some(expected)));
             });
-            assert_eq!(results.recv(), Ok(None));
-            // The call waits for longer than a slice.
-            assert!(results.recv_timeout(Duration::from_millis(150)).is_err());
-            surface.detach();
-            let result = results.recv_timeout(Duration::from_secs(10));
-            let expected = Err(wgt::ReflexError::SurfaceUnconfigured);
-            assert_eq!(result, Ok(Some(expected)));
-        });
+            assert_eq!(other.sleep(&devices[0]), Ok(()));
+        }
     }
 }

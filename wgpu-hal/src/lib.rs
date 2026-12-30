@@ -855,6 +855,16 @@ pub trait Surface: WasmNotSendSync {
         Err(wgt::ReflexError::Unsupported)
     }
 
+    /// Like [Surface::reflex_sleep], but stop waiting with
+    /// [`wgt::ReflexError::SurfaceUnconfigured`] when the caller is closing.
+    fn reflex_sleep_cancellable(
+        &self,
+        device: &<Self::A as Api>::Device,
+        _closing: &wgpu_sync::atomic::AtomicBool,
+    ) -> Result<(), wgt::ReflexError> {
+        self.reflex_sleep(device)
+    }
+
     /// Records an NVIDIA Reflex marker for a nonzero frame ID.
     ///
     /// See [`set_reflex_sleep_mode`](Surface::set_reflex_sleep_mode) for the meaning of `device`.

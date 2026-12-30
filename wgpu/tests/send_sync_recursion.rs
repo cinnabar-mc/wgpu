@@ -69,6 +69,7 @@ const _: () = {
     assert_send_sync_is_cheap::<wgpu::QuerySet>();
     assert_send_sync_is_cheap::<wgpu::Queue>();
     assert_send_sync_is_cheap::<wgpu::QueueWriteBufferView>();
+    assert_send_sync_is_cheap::<wgpu::ReflexHandle>();
     assert_send_sync_is_cheap::<wgpu::RenderBundle>();
     // RenderBundleEncoder is never Send or Sync
     assert_send_sync_is_cheap::<wgpu::RenderPass>();

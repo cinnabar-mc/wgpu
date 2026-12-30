@@ -36,7 +36,7 @@ fn main() {
     not(target_os = "android"),
 ))]
 mod native {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, sync::Arc};
 
     use libtest_mimic::{Completion, Failed, Trial};
     use wgpu::{ReflexError, ReflexMarker, ReflexMode, ReflexSleepMode};
@@ -206,6 +206,41 @@ mod native {
     fn reflex_unconfigured(event_loop: &ActiveEventLoop, instance: &wgpu::Instance) -> Completion {
         let surface = instance.create_surface(create_window(event_loop)).unwrap();
         assert_reflex_unavailable(&surface, ReflexError::SurfaceUnconfigured);
+        let handle = surface.reflex_handle();
+        assert!(handle.is_same_surface(&surface.reflex_handle()));
+        assert_eq!(
+            handle.set_reflex_marker(0, ReflexMarker::InputSample),
+            Err(ReflexError::InvalidFrameId)
+        );
+        drop(surface);
+        let replacement = instance.create_surface(create_window(event_loop)).unwrap();
+        assert!(!handle.is_same_surface(&replacement.reflex_handle()));
+        assert!(handle.is_same_surface(&handle.clone()));
+        assert_eq!(handle.reflex_sleep_mode(), ReflexSleepMode::OFF);
+        assert_eq!(handle.reflex_sleep(), Err(ReflexError::SurfaceUnconfigured));
+        assert_eq!(
+            handle.set_reflex_marker(0, ReflexMarker::InputSample),
+            Err(ReflexError::SurfaceUnconfigured)
+        );
+        Completion::Completed
+    }
+
+    fn reflex_noop(event_loop: &ActiveEventLoop, _: &wgpu::Instance) -> Completion {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance.create_surface(create_window(event_loop)).unwrap();
+        let handle = surface.reflex_handle();
+        assert!(!handle.is_same_surface(&surface.reflex_handle()));
+        assert_eq!(handle.reflex_sleep(), Err(ReflexError::Unsupported));
+        drop(surface);
+        assert_eq!(handle.reflex_sleep(), Err(ReflexError::Unsupported));
+        assert_eq!(handle.reflex_sleep_mode(), ReflexSleepMode::OFF);
         Completion::Completed
     }
 
@@ -240,8 +275,8 @@ mod native {
     ) -> Completion {
         let mut result = Completion::ignored_with("no matching surface adapter");
         for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
-            let window = create_window(event_loop);
-            let surface = instance.create_surface(&window).unwrap();
+            let window = Arc::new(create_window(event_loop));
+            let surface = instance.create_surface(Arc::clone(&window)).unwrap();
             if !adapter.is_surface_supported(&surface) {
                 continue;
             }
@@ -295,7 +330,7 @@ mod native {
 
     fn reflex_lifecycle(
         window: &Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &wgpu::Surface<'static>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         config: wgpu::SurfaceConfiguration,
@@ -315,28 +350,51 @@ mod native {
             assert_eq!(surface.reflex_sleep_mode(), mode);
         }
 
-        surface.set_reflex_sleep_mode(ON).unwrap();
+        let handle = surface.reflex_handle();
+        handle.set_reflex_sleep_mode(ON).unwrap();
+        assert_eq!(surface.reflex_sleep_mode(), ON);
         reflex_frame(surface, device, queue, 1);
         resize(window, surface, device, config);
         assert_eq!(surface.reflex_sleep_mode(), ON);
+        assert_eq!(handle.reflex_sleep_mode(), ON);
+        assert!(handle.is_same_surface(&surface.reflex_handle()));
         for frame_id in 2..=4 {
             reflex_frame(surface, device, queue, frame_id);
         }
         surface.reflex_timings().unwrap();
+        handle.reflex_timings().unwrap();
         surface.set_reflex_sleep_mode(ReflexSleepMode::OFF).unwrap();
     }
 
     fn reflex_frame(
-        surface: &wgpu::Surface<'_>,
+        surface: &wgpu::Surface<'static>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_id: u64,
     ) {
         let mark = |marker| surface.set_reflex_marker(frame_id, marker).unwrap();
-        surface.reflex_sleep().unwrap();
-        mark(ReflexMarker::SimulationStart);
-        mark(ReflexMarker::InputSample);
-        mark(ReflexMarker::SimulationEnd);
+        let simulation = [
+            ReflexMarker::SimulationStart,
+            ReflexMarker::InputSample,
+            ReflexMarker::SimulationEnd,
+        ];
+        if frame_id == 1 {
+            surface.reflex_sleep().unwrap();
+            for marker in simulation {
+                mark(marker);
+            }
+        } else {
+            // After resizing, let a simulation worker pace the frame without borrowing the window.
+            let handle = surface.reflex_handle();
+            std::thread::spawn(move || {
+                handle.reflex_sleep().unwrap();
+                for marker in simulation {
+                    handle.set_reflex_marker(frame_id, marker).unwrap();
+                }
+            })
+            .join()
+            .unwrap();
+        }
 
         let frame = acquire(surface);
         assert_eq!(frame.reflex_frame_id(), None);
@@ -400,6 +458,7 @@ mod native {
         let trials = vec![
             trial("surface_configure", surface_configure),
             trial("reflex_unconfigured", reflex_unconfigured),
+            trial("reflex_noop", reflex_noop),
             trial("reflex_other_instance", reflex_other_instance),
             trial("reflex_unsupported", |event_loop, instance| {
                 reflex_configured(event_loop, instance, false)
