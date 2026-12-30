@@ -26,6 +26,10 @@ static_assertions::assert_impl_all!(SurfaceConfiguration: Send, Sync);
 /// [`GPUCanvasContext`](https://gpuweb.github.io/gpuweb/#canvas-context)
 /// serves a similar role.
 pub struct Surface<'window> {
+    // Revoke and drain Reflex calls before dropping the backend surface and its window.
+    #[cfg(native)]
+    reflex: Option<wgc::present::ReflexOwner>,
+
     /// Additional surface data returned by [`InstanceInterface::create_surface`][cs].
     ///
     /// [cs]: crate::dispatch::InstanceInterface::create_surface
@@ -75,6 +79,35 @@ pub(crate) struct LatestConfiguration {
 }
 
 impl Surface<'_> {
+    pub(crate) fn new(inner: dispatch::DispatchSurface) -> Self {
+        Self {
+            #[cfg(native)]
+            reflex: inner
+                .as_core_opt()
+                .filter(|core| {
+                    core.wgpu_surface
+                        .surface_per_backend
+                        .keys()
+                        .any(|&backend| backend != Backend::Noop)
+                })
+                .map(|core| wgc::present::ReflexOwner::new(&core.wgpu_surface)),
+            inner,
+            config: Mutex::default(),
+            _handle_source: None,
+        }
+    }
+
+    /// Returns a shareable handle to this surface's NVIDIA Reflex operations.
+    ///
+    /// The handle follows reconfiguration without keeping the surface or window alive.
+    /// Dropping the surface cancels pending sleep waits and drains active handle calls.
+    pub fn reflex_handle(&self) -> ReflexHandle {
+        ReflexHandle {
+            #[cfg(native)]
+            inner: self.reflex.as_ref().map(wgc::present::ReflexOwner::handle),
+        }
+    }
+
     /// Returns the capabilities of the surface when used with the given adapter.
     ///
     /// Returns specified values (see [`SurfaceCapabilities`]) if surface is incompatible with the adapter.
@@ -696,11 +729,9 @@ mod tests {
 
     /// Creates a surface that runs `hook` in the first `configure`.
     fn surface(hook: Hook) -> Surface<'static> {
-        Surface {
-            inner: dispatch::DispatchSurface::custom(TestSurface(Mutex::new(Some(hook)))),
-            config: Mutex::default(),
-            _handle_source: None,
-        }
+        Surface::new(dispatch::DispatchSurface::custom(TestSurface(Mutex::new(
+            Some(hook),
+        ))))
     }
 
     fn config(width: u32) -> SurfaceConfiguration {
@@ -715,6 +746,23 @@ mod tests {
             alpha_mode: CompositeAlphaMode::Auto,
             view_formats: Vec::new(),
         }
+    }
+
+    #[test]
+    fn custom_reflex_handle_is_inert() {
+        let handle = surface(Box::new(|| {})).reflex_handle();
+        assert!(!handle.is_same_surface(&handle.clone()));
+        assert_eq!(handle.reflex_sleep_mode(), ReflexSleepMode::OFF);
+        assert_eq!(handle.reflex_sleep(), Err(ReflexError::Unsupported));
+        assert_eq!(
+            handle.set_reflex_sleep_mode(ReflexSleepMode::OFF),
+            Err(ReflexError::Unsupported)
+        );
+        assert_eq!(
+            handle.set_reflex_marker(1, ReflexMarker::InputSample),
+            Err(ReflexError::Unsupported)
+        );
+        assert_eq!(handle.reflex_timings(), Err(ReflexError::Unsupported));
     }
 
     #[test]

@@ -51,6 +51,15 @@ pub trait DynSurface: DynResource {
     /// Dynamic version of [Surface::reflex_sleep]
     fn reflex_sleep(&self, device: &dyn DynDevice) -> Result<(), wgt::ReflexError>;
 
+    /// Dynamic version of [Surface::reflex_sleep_cancellable]
+    fn reflex_sleep_cancellable(
+        &self,
+        device: &dyn DynDevice,
+        _closing: &wgpu_sync::atomic::AtomicBool,
+    ) -> Result<(), wgt::ReflexError> {
+        self.reflex_sleep(device)
+    }
+
     /// Dynamic version of [Surface::set_reflex_marker]
     fn set_reflex_marker(
         &self,
@@ -115,6 +124,14 @@ impl<S: Surface + DynResource> DynSurface for S {
 
     fn reflex_sleep(&self, device: &dyn DynDevice) -> Result<(), wgt::ReflexError> {
         S::reflex_sleep(self, device.expect_downcast_ref())
+    }
+
+    fn reflex_sleep_cancellable(
+        &self,
+        device: &dyn DynDevice,
+        closing: &wgpu_sync::atomic::AtomicBool,
+    ) -> Result<(), wgt::ReflexError> {
+        S::reflex_sleep_cancellable(self, device.expect_downcast_ref(), closing)
     }
 
     fn set_reflex_marker(

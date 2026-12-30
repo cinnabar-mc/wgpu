@@ -5,9 +5,13 @@
 //! chosen points.
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
-use core::{any::Any, time::Duration};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use std::{
-    sync::{mpsc, Mutex as StdMutex},
+    sync::{mpsc, Barrier, Mutex as StdMutex},
     thread,
 };
 
@@ -18,12 +22,13 @@ use crate::{
     device::{queue::Queue, Device, DeviceError},
     instance::{Adapter, Instance, Surface},
     lock::{rank, Mutex},
-    present::ConfigureSurfaceError,
+    present::{ConfigureSurfaceError, ReflexHandle, ReflexOwner},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 type Hook = Box<dyn FnOnce() + Send>;
+type SleepHook = Box<dyn FnOnce(&AtomicBool) + Send>;
 
 /// Identifies a device by the address of its hal device.
 fn address(device: &dyn hal::DynDevice) -> usize {
@@ -57,6 +62,7 @@ struct Script {
     on_configure: Option<Hook>,
     /// Runs in the next Reflex call, before it uses the configuration.
     before_reflex: Option<Hook>,
+    on_sleep: Option<SleepHook>,
     /// Runs in the next Reflex call, before it returns.
     after_reflex: Option<Hook>,
 }
@@ -142,6 +148,20 @@ impl hal::DynSurface for TestSurface {
     }
     fn reflex_sleep(&self, device: &dyn hal::DynDevice) -> Result<(), ReflexError> {
         self.reflex(device, ())
+    }
+    fn reflex_sleep_cancellable(
+        &self,
+        device: &dyn hal::DynDevice,
+        closing: &AtomicBool,
+    ) -> Result<(), ReflexError> {
+        let hook = self.script.lock().unwrap().on_sleep.take();
+        if let Some(hook) = hook {
+            hook(closing);
+        }
+        if closing.load(Ordering::Acquire) {
+            return Err(ReflexError::SurfaceUnconfigured);
+        }
+        self.reflex_sleep(device)
     }
     fn set_reflex_marker(
         &self,
@@ -824,4 +844,148 @@ fn presenting_marks_frames_with_an_id() {
         let events = core::mem::take(&mut fixture.script.lock().unwrap().events);
         assert_eq!(events, expected);
     }
+}
+
+#[test]
+fn present_reflex_handle_tracks_its_owner_across_configuration() {
+    let fixture = Fixture::new();
+    let owner = ReflexOwner::new(&fixture.surface);
+    let handle = owner.handle();
+    assert!(handle.is_same_surface(&handle.clone()));
+    assert!(handle.is_same_surface(&owner.handle()));
+    assert_eq!(Arc::strong_count(&fixture.surface), 1);
+    assert_eq!(
+        handle.set_reflex_marker(0, ReflexMarker::SimulationStart),
+        Err(ReflexError::InvalidFrameId)
+    );
+    assert_eq!(handle.reflex_sleep(), Err(ReflexError::SurfaceUnconfigured));
+    let device = fixture.device();
+    fixture.configure(&device);
+    assert_eq!(handle.reflex_sleep(), Ok(()));
+    assert_eq!(
+        handle.reflex_sleep_mode(),
+        fixture.surface.reflex_sleep_mode()
+    );
+    assert_eq!(handle.reflex_timings(), Ok(Vec::new()));
+    handle.set_reflex_sleep_mode(ReflexSleepMode::OFF).unwrap();
+    handle
+        .set_reflex_marker(1, ReflexMarker::SimulationStart)
+        .unwrap();
+    assert_eq!(
+        fixture.script.lock().unwrap().events,
+        [Event::Marker(1, ReflexMarker::SimulationStart)]
+    );
+
+    // A frame can keep the core surface alive after its public owner goes away.
+    drop(owner);
+    let replacement = ReflexOwner::new(&fixture.surface);
+    assert!(!handle.is_same_surface(&replacement.handle()));
+    assert_eq!(replacement.handle().reflex_sleep(), Ok(()));
+    assert_eq!(handle.reflex_sleep_mode(), ReflexSleepMode::OFF);
+    let stale = Err(ReflexError::SurfaceUnconfigured);
+    assert_eq!(handle.reflex_sleep(), stale);
+    assert_eq!(handle.set_reflex_sleep_mode(ReflexSleepMode::OFF), stale);
+    assert_eq!(
+        handle.set_reflex_marker(1, ReflexMarker::InputSample),
+        stale
+    );
+    assert_eq!(handle.reflex_timings().map(drop), stale);
+}
+
+#[test]
+fn present_reflex_drop_cancels_and_drains_sleep_before_releasing_surface() {
+    finishes(|| {
+        let fixture = Fixture::new();
+        let device = fixture.device();
+        fixture.configure(&device);
+        let owner = ReflexOwner::new(&fixture.surface);
+        let handle = owner.handle();
+        let weak = Arc::downgrade(&fixture.surface);
+        let entered = Arc::new(Barrier::new(2));
+        let sleeping = Arc::clone(&entered);
+        let (cancel, cancelled) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        fixture.script.lock().unwrap().on_sleep = Some(Box::new(move |closing| {
+            sleeping.wait();
+            while !closing.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            cancel.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        }));
+
+        let worker = handle.clone();
+        let sleep = thread::spawn(move || worker.reflex_sleep());
+        entered.wait();
+        let surface = fixture.surface;
+        let (done, drained) = mpsc::channel();
+        let teardown = thread::spawn(move || {
+            drop(owner);
+            assert_eq!(Arc::strong_count(&surface), 1);
+            drop(surface);
+            done.send(()).unwrap();
+        });
+        cancelled.recv_timeout(TIMEOUT).unwrap();
+        // Cancellation is visible, but the call still holds its lease.
+        assert_eq!(handle.reflex_sleep(), Err(ReflexError::SurfaceUnconfigured));
+        assert_eq!(handle.reflex_sleep_mode(), ReflexSleepMode::OFF);
+        assert_eq!(drained.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        drained.recv_timeout(TIMEOUT).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(sleep.join().unwrap(), Err(ReflexError::SurfaceUnconfigured));
+        teardown.join().unwrap();
+    });
+}
+
+#[test]
+fn present_reflex_loss_callback_can_reenter_and_drop_the_owner() {
+    type Call = fn(&ReflexHandle) -> Result<(), ReflexError>;
+    let calls: [Call; 4] = [
+        ReflexHandle::reflex_sleep,
+        |handle| handle.set_reflex_sleep_mode(ReflexSleepMode::OFF),
+        |handle| handle.set_reflex_marker(1, ReflexMarker::InputSample),
+        |handle| handle.reflex_timings().map(drop),
+    ];
+    for call in calls {
+        let fixture = Fixture::new();
+        let device = fixture.device();
+        fixture.configure(&device);
+        fixture.lose(&device);
+        let owner = ReflexOwner::new(&fixture.surface);
+        let handle = owner.handle();
+        let callback = handle.clone();
+        let surface = fixture.surface;
+        let weak = Arc::downgrade(&surface);
+        let (sender, called) = mpsc::channel();
+        device.device.set_device_lost_closure(Box::new(move |_, _| {
+            assert_eq!(callback.reflex_sleep(), Err(ReflexError::DeviceLost));
+            drop(owner);
+            drop(surface);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(
+                callback.reflex_sleep(),
+                Err(ReflexError::SurfaceUnconfigured)
+            );
+            sender.send(()).unwrap();
+        }));
+        assert_eq!(
+            finishes(move || call(&handle)),
+            Err(ReflexError::DeviceLost)
+        );
+        called.try_recv().unwrap();
+    }
+}
+
+#[test]
+fn present_reflex_panic_releases_the_lease() {
+    let fixture = Fixture::new();
+    let device = fixture.device();
+    fixture.configure(&device);
+    let owner = ReflexOwner::new(&fixture.surface);
+    let handle = owner.handle();
+    fixture.script.lock().unwrap().before_reflex = Some(Box::new(|| panic!("driver panic")));
+    assert!(thread::spawn(move || handle.reflex_sleep()).join().is_err());
+    finishes(move || drop(owner));
+    assert_eq!(Arc::strong_count(&fixture.surface), 1);
 }

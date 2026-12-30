@@ -26,7 +26,7 @@
 //!
 //! On Windows, an acquire or present can wait for the window's thread to process a message. That
 //! thread may be the one making a Reflex call, so Reflex calls only wait for `swapchain_sync` for
-//! [`SWAPCHAIN_SYNC_TIMEOUT`]. Setting a mode or marker doesn't take that lock at all.
+//! [`SWAPCHAIN_SYNC_TIMEOUT_NS`]. Setting a mode or marker doesn't take that lock at all.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::{
@@ -290,23 +290,21 @@ fn drain_pending(
 /// waits for another one, that Reflex is off.
 const WAIT_SLICE_NS: u64 = NS_PER_SECOND / 10;
 
-/// Polls until the signal arrives, `timeout_ns` elapses or the swapchain is released.
-///
-/// `poll` waits for up to the given number of nanoseconds and returns whether the signal arrived.
-fn wait_in_slices(
+/// Polls for a semaphore signal or lock until the timeout elapses or the wait is cancelled.
+/// Each poll waits up to the given number of nanoseconds, returning None on timeout.
+fn wait_in_slices<T>(
     timeout_ns: u64,
-    released: &AtomicBool,
-    mut poll: impl FnMut(u64) -> Result<bool, vk::Result>,
-) -> Result<(), ReflexError> {
+    cancelled: impl Fn() -> bool,
+    mut poll: impl FnMut(u64) -> Result<Option<T>, ReflexError>,
+) -> Result<T, ReflexError> {
     let mut remaining = timeout_ns;
     loop {
-        // Releasing the swapchain waits for this call, so don't start another slice.
-        if released.load(Ordering::Acquire) {
+        if cancelled() {
             return Err(ReflexError::SurfaceUnconfigured);
         }
         let slice = remaining.min(WAIT_SLICE_NS);
-        if poll(slice).map_err(driver_error)? {
-            return Ok(());
+        if let Some(value) = poll(slice)? {
+            return Ok(value);
         }
         remaining -= slice;
         if remaining == 0 {
@@ -321,7 +319,7 @@ fn wait_in_slices(
 const TEARDOWN_TIMEOUT_NS: u64 = NS_PER_SECOND;
 
 /// How long a Reflex call waits for an acquire or present to finish with the swapchain.
-const SWAPCHAIN_SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+const SWAPCHAIN_SYNC_TIMEOUT_NS: u64 = NS_PER_SECOND;
 
 pub(in crate::vulkan) struct SwapchainReflexState<D: ReflexDevice = DeviceShared> {
     device: Arc<D>,
@@ -363,10 +361,13 @@ impl<D: ReflexDevice> SwapchainReflexState<D> {
         self.swapchain_sync.lock()
     }
 
-    fn wait(&self, signal: PendingSignal) -> Result<(), ReflexError> {
-        wait_in_slices(signal.timeout_ns, &self.released, |timeout_ns| {
+    fn wait(&self, signal: PendingSignal, closing: &AtomicBool) -> Result<(), ReflexError> {
+        let cancelled = || closing.load(Ordering::Acquire) || self.released.load(Ordering::Acquire);
+        wait_in_slices(signal.timeout_ns, cancelled, |timeout_ns| {
             self.device
                 .wait(self.sleep_semaphore, signal.value, timeout_ns)
+                .map(|signaled| signaled.then_some(()))
+                .map_err(driver_error)
         })
     }
 }
@@ -533,13 +534,21 @@ impl<D: ReflexDevice> SurfaceReflex<D> {
     fn with_synchronized_target<T>(
         &self,
         device: &Arc<D>,
+        closing: Option<&AtomicBool>,
         call: impl FnOnce(&SwapchainReflexState<D>) -> Result<T, ReflexError>,
     ) -> Result<T, ReflexError> {
         // Leave the target unlocked while waiting, so that this never delays `clear`.
         let sync = Arc::clone(&self.target.read().get(device)?.swapchain_sync);
-        let _synchronized = sync
-            .try_lock_for(SWAPCHAIN_SYNC_TIMEOUT)
-            .ok_or(ReflexError::Timeout)?;
+        let _synchronized = if let Some(closing) = closing {
+            wait_in_slices(
+                SWAPCHAIN_SYNC_TIMEOUT_NS,
+                || closing.load(Ordering::Acquire),
+                |ns| Ok(sync.try_lock_for(Duration::from_nanos(ns))),
+            )?
+        } else {
+            sync.try_lock_for(Duration::from_nanos(SWAPCHAIN_SYNC_TIMEOUT_NS))
+                .ok_or(ReflexError::Timeout)?
+        };
         let target = self.target.read();
         let state = target.get(device)?;
         if !Arc::ptr_eq(&state.swapchain_sync, &sync) {
@@ -572,7 +581,22 @@ impl<D: ReflexDevice> SurfaceReflex<D> {
     }
 
     pub(in crate::vulkan) fn sleep(&self, device: &Arc<D>) -> Result<(), ReflexError> {
+        self.sleep_cancellable(device, &AtomicBool::new(false))
+    }
+
+    pub(in crate::vulkan) fn sleep_cancellable(
+        &self,
+        device: &Arc<D>,
+        closing: &AtomicBool,
+    ) -> Result<(), ReflexError> {
+        let check_open = || {
+            if closing.load(Ordering::Acquire) {
+                return Err(ReflexError::SurfaceUnconfigured);
+            }
+            Ok(())
+        };
         let _gate = loop {
+            check_open()?;
             if !self.mode(device)?.is_enabled() {
                 return Ok(());
             }
@@ -581,15 +605,19 @@ impl<D: ReflexDevice> SurfaceReflex<D> {
                 break gate;
             }
         };
+        check_open()?;
         let enabled = self.mode(device)?.is_enabled();
         // `clear` waits for the gate, so this stays the surface's swapchain.
         let state = Arc::clone(self.target.read().get(device)?);
-        drain_pending(&state.tracker, enabled, |signal| state.wait(signal))?;
+        drain_pending(&state.tracker, enabled, |signal| {
+            state.wait(signal, closing)
+        })?;
         if !enabled {
             return Ok(());
         }
 
-        let signal = self.with_synchronized_target(device, |state| {
+        let signal = self.with_synchronized_target(device, Some(closing), |state| {
+            check_open()?;
             // Holding the mode keeps it from being turned off before the sleep is issued.
             let mode = self.mode.lock();
             if !mode.is_enabled() {
@@ -600,7 +628,9 @@ impl<D: ReflexDevice> SurfaceReflex<D> {
         })?;
         // The swapchain is unlocked again here, so sleeping never blocks an acquire or present.
         match signal {
-            Some(signal) => wait_pending(&state.tracker, signal, |signal| state.wait(signal)),
+            Some(signal) => {
+                wait_pending(&state.tracker, signal, |signal| state.wait(signal, closing))
+            }
             None => Ok(()),
         }
     }
@@ -623,7 +653,7 @@ impl<D: ReflexDevice> SurfaceReflex<D> {
         &self,
         device: &Arc<D>,
     ) -> Result<Vec<ReflexFrameReport>, ReflexError> {
-        self.with_synchronized_target(device, |state| Ok(device.timings(state.swapchain)))
+        self.with_synchronized_target(device, None, |state| Ok(device.timings(state.swapchain)))
     }
 }
 
@@ -854,34 +884,36 @@ mod tests {
     #[test]
     fn long_waits_end_when_the_swapchain_is_released() {
         let released = AtomicBool::new(false);
+        let cancelled = || released.load(Ordering::Acquire);
         let mut waited = 0;
-        let result = wait_in_slices(6 * NS_PER_SECOND + 1, &released, |timeout_ns| {
+        let result = wait_in_slices::<()>(6 * NS_PER_SECOND + 1, cancelled, |timeout_ns| {
             assert!(timeout_ns <= WAIT_SLICE_NS);
             waited += timeout_ns;
-            Ok(false)
+            Ok(None)
         });
         assert_eq!(result, Err(ReflexError::Timeout));
         assert_eq!(waited, 6 * NS_PER_SECOND + 1);
 
         let mut polls = 0;
-        let result = wait_in_slices(u64::MAX, &released, |_| {
+        let result = wait_in_slices::<()>(u64::MAX, cancelled, |_| {
             polls += 1;
             released.store(polls == 3, Ordering::Relaxed);
-            Ok(false)
+            Ok(None)
         });
         assert_eq!(result, Err(ReflexError::SurfaceUnconfigured));
         assert_eq!(polls, 3);
 
         // Nothing waits once the swapchain has been released.
-        let result = wait_in_slices(u64::MAX, &released, |_| panic!("waited after the release"));
+        let result =
+            wait_in_slices::<()>(u64::MAX, cancelled, |_| panic!("waited after the release"));
         assert_eq!(result, Err(ReflexError::SurfaceUnconfigured));
 
         // A zero timeout checks once.
         released.store(false, Ordering::Relaxed);
         let mut polls = 0;
-        let result = wait_in_slices(0, &released, |timeout_ns| {
+        let result = wait_in_slices::<()>(0, cancelled, |timeout_ns| {
             polls += 1;
-            Ok(timeout_ns != 0)
+            Ok((timeout_ns != 0).then_some(()))
         });
         assert_eq!(result, Err(ReflexError::Timeout));
         assert_eq!(polls, 1);
@@ -1085,11 +1117,15 @@ mod tests {
         let (device, reflex, _state) = fixture();
         let off = || reflex.set_mode(&device, ReflexSleepMode::OFF).unwrap();
         let release = || *reflex.target.write() = VulkanReflexSurfaceState::Unconfigured;
-        let steps: [(&dyn Fn(), _); 2] = [
+        let closing = AtomicBool::new(false);
+        let cancel = || closing.store(true, Ordering::Release);
+        let steps: [(&dyn Fn(), _); 3] = [
             (&off, Ok(())),
+            (&cancel, Err(ReflexError::SurfaceUnconfigured)),
             (&release, Err(ReflexError::SurfaceUnconfigured)),
         ];
         for (end, expected) in steps {
+            closing.store(false, Ordering::Release);
             reflex.set_mode(&device, ON).unwrap();
             let (sender, results) = mpsc::channel();
             thread::scope(|scope| {
@@ -1097,7 +1133,9 @@ mod tests {
                 let _other_sleep = reflex.sleep_gate.lock();
                 scope.spawn(|| {
                     sender.send(None).unwrap();
-                    sender.send(Some(reflex.sleep(&device))).unwrap();
+                    sender
+                        .send(Some(reflex.sleep_cancellable(&device, &closing)))
+                        .unwrap();
                 });
                 assert_eq!(results.recv(), Ok(None));
                 // The call waits for longer than a slice.
@@ -1109,6 +1147,30 @@ mod tests {
             });
         }
         assert!(!device.take_calls().contains(&Call::Sleep));
+    }
+
+    #[test]
+    fn cancelling_a_sleep_preserves_its_pending_signal() {
+        let (device, reflex, state) = fixture();
+        reflex.set_mode(&device, ON).unwrap();
+        device.stuck.store(true, Ordering::Relaxed);
+        let closing = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&closing);
+        *device.on_wait.lock() = Some(Box::new(move || cancel.store(true, Ordering::Release)));
+        assert_eq!(
+            reflex.sleep_cancellable(&device, &closing),
+            Err(ReflexError::SurfaceUnconfigured)
+        );
+        assert_eq!(
+            device.take_calls(),
+            [Call::SetMode(ON), Call::Sleep, Call::Wait]
+        );
+        assert!(state.tracker.lock().pending.is_some());
+
+        // Another caller must retire the old signal before issuing a new sleep.
+        device.stuck.store(false, Ordering::Relaxed);
+        reflex.sleep(&device).unwrap();
+        assert_eq!(device.take_calls(), [Call::Wait, Call::Sleep, Call::Wait]);
     }
 
     #[test]
