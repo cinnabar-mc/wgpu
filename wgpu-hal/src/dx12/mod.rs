@@ -692,6 +692,7 @@ pub struct CommandEncoder {
 
     null_rtv_handle: descriptor::Handle,
     list: Option<Direct3D12::ID3D12GraphicsCommandList>,
+    descriptor_heaps_bound: bool,
     free_lists: Vec<Direct3D12::ID3D12GraphicsCommandList>,
     pass: PassState,
     temp: Temp,
@@ -736,6 +737,7 @@ pub struct Buffer {
     // The usage associated with the TODO is currently the only usage. Computing
     // things from the allocated buffer size is usually incorrect.
     allocated_size: wgt::BufferAddress,
+    map_read_range: Option<&'static Direct3D12::D3D12_RANGE>,
     allocation: suballocation::Allocation,
 
     // The `_drop_guard` field must be the last field of this struct so it is

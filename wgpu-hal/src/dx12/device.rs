@@ -524,6 +524,7 @@ impl super::Device {
         super::Buffer {
             resource,
             allocated_size: size,
+            map_read_range: None, // Imported buffers have no usage metadata.
             allocation: suballocation::Allocation::none(
                 suballocation::AllocationType::Buffer,
                 size,
@@ -531,6 +532,16 @@ impl super::Device {
             _drop_guard: crate::DropGuard::from_option(drop_callback),
         }
     }
+}
+
+const NO_READS: Direct3D12::D3D12_RANGE = Direct3D12::D3D12_RANGE { Begin: 0, End: 0 };
+
+/// A null range allows CPU reads of the entire resource, including reads by the tracer.
+fn map_read_range(usage: wgt::BufferUses) -> Option<&'static Direct3D12::D3D12_RANGE> {
+    (!cfg!(feature = "trace")
+        && usage.contains(wgt::BufferUses::MAP_WRITE)
+        && !usage.contains(wgt::BufferUses::MAP_READ))
+    .then_some(&NO_READS)
 }
 
 impl crate::Device for super::Device {
@@ -557,6 +568,7 @@ impl crate::Device for super::Device {
             super::Buffer {
                 resource,
                 allocated_size: desc.size,
+                map_read_range: map_read_range(desc.usage),
                 allocation,
                 _drop_guard: None,
             },
@@ -581,8 +593,9 @@ impl crate::Device for super::Device {
         range: crate::MemoryRange,
     ) -> Result<crate::BufferMapping, crate::DeviceError> {
         let mut ptr = ptr::null_mut();
-        // TODO: 0 for subresource should be fine here until map and unmap buffer is subresource aware?
-        unsafe { buffer.resource.Map(0, None, Some(&mut ptr)) }.into_device_result("Map buffer")?;
+        let read_range = buffer.map_read_range.map(ptr::from_ref);
+        unsafe { buffer.resource.Map(0, read_range, Some(&mut ptr)) }
+            .into_device_result("Map buffer")?;
 
         Ok(crate::BufferMapping {
             ptr: ptr::NonNull::new(unsafe { ptr.offset(range.start as isize).cast::<u8>() })
@@ -912,6 +925,7 @@ impl crate::Device for super::Device {
             intermediate_copy_bufs: Vec::new(),
             null_rtv_handle: self.null_rtv_handle,
             list: None,
+            descriptor_heaps_bound: false,
             free_lists: Vec::new(),
             pass: super::PassState::new(),
             temp: super::Temp::default(),
@@ -1872,8 +1886,8 @@ impl crate::Device for super::Device {
                 suballocation::DeviceAllocationContext::from(self).create_buffer(&buffer_desc)?;
 
             let mut mapping = ptr::null_mut::<ffi::c_void>();
-            if let Err(err) =
-                unsafe { buffer.Map(0, None, Some(&mut mapping)) }.into_device_result("Map")
+            if let Err(err) = unsafe { buffer.Map(0, Some(&NO_READS), Some(&mut mapping)) }
+                .into_device_result("Map")
             {
                 suballocation::DeviceAllocationContext::from(self)
                     .free_resource(buffer, allocation);
@@ -2821,4 +2835,20 @@ impl crate::Device for super::Device {
 
         Ok(())
     }
+}
+
+#[test]
+fn upload_maps_skip_cpu_reads_unless_tracing() {
+    use wgt::BufferUses as Bu;
+
+    let upload = Bu::MAP_WRITE | Bu::COPY_SRC;
+    let range = map_read_range(upload);
+    if cfg!(feature = "trace") {
+        assert_eq!(range, None);
+    } else {
+        assert_eq!(range, Some(&Direct3D12::D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    assert_eq!(map_read_range(Bu::MAP_READ | Bu::COPY_DST), None);
+    assert_eq!(map_read_range(upload | Bu::MAP_READ), None);
+    assert_eq!(map_read_range(Bu::empty()), None);
 }

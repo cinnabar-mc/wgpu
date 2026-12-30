@@ -194,19 +194,21 @@ impl super::CommandEncoder {
         }
         self.pass.dirty_root_elements = 0;
         self.pass.dirty_vertex_buffers = 0;
-        unsafe {
-            list.SetDescriptorHeaps(&[
-                Some(self.shared.heap_views.raw.clone()),
-                Some(self.shared.sampler_heap.heap().clone()),
-            ])
-        };
+        // Both shader-visible heaps belong to the device and stay bound across passes.
+        if !self.descriptor_heaps_bound {
+            unsafe {
+                list.SetDescriptorHeaps(&[
+                    Some(self.shared.heap_views.raw.clone()),
+                    Some(self.shared.sampler_heap.heap().clone()),
+                ]);
+            }
+            self.descriptor_heaps_bound = true;
+        }
     }
 
     unsafe fn end_pass(&mut self) {
-        let list = self.list.as_ref().unwrap();
-        unsafe { list.SetDescriptorHeaps(&[]) };
         if self.pass.has_label {
-            unsafe { list.EndEvent() };
+            unsafe { self.list.as_ref().unwrap().EndEvent() };
         }
         self.pass.clear();
     }
@@ -497,6 +499,7 @@ impl super::CommandEncoder {
             super::Buffer {
                 resource,
                 allocated_size: size.get(),
+                map_read_range: None,
                 allocation,
                 _drop_guard: None,
             }
@@ -577,9 +580,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.end_of_pass_timer_query = None;
 
         self.list = Some(list);
+        self.descriptor_heaps_bound = false;
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
+        self.descriptor_heaps_bound = false;
         if let Some(list) = self.list.take() {
             if unsafe { list.Close() }.is_ok() {
                 self.free_lists.push(list);
@@ -587,11 +592,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
+        self.descriptor_heaps_bound = false;
         let raw = self.list.take().unwrap();
         unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
         Ok(super::CommandBuffer { raw })
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
+        self.descriptor_heaps_bound = false;
         self.free_intermediate_copy_bufs();
         for cmd_buf in command_buffers {
             self.free_lists.push(cmd_buf.raw);
