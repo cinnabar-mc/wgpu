@@ -18,9 +18,9 @@
 //!   is known to be in some undefined state. Any transition away from UNINITIALIZED
 //!   will treat the contents as junk.
 
-use super::{range::RangedStates, PendingTransition, PendingTransitionList};
+use super::{range::RangedStates, PendingTransition};
 use crate::{
-    resource::{RawResourceAccess, Texture, TextureInner, TextureView, Trackable},
+    resource::{RawResourceAccess, Texture, TextureView, Trackable},
     snatch::SnatchGuard,
     track::{
         skip_barrier, ResourceMetadata, ResourceMetadataProvider, ResourceUsageCompatibilityError,
@@ -333,13 +333,6 @@ impl TextureUsageScope {
         self.ordered_uses_mask = ordered_uses_mask;
     }
 
-    /// Returns true if the tracker owns no resources.
-    ///
-    /// This is a O(n) operation.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.metadata.is_empty()
-    }
-
     /// Merge the list of texture states in the given usage scope into this UsageScope.
     ///
     /// If any of the resulting states is invalid, stops the merge and returns a usage
@@ -500,6 +493,14 @@ impl TextureTracker {
         }
     }
 
+    /// Drop resource references and subresource maps, preserving capacity.
+    pub(super) fn clear(&mut self) {
+        self.start_set.clear();
+        self.end_set.clear();
+        self.metadata.set_size(0);
+        self.temp.clear();
+    }
+
     /// Returns true if the tracker owns the given texture.
     pub fn contains(&self, texture: &Texture) -> bool {
         self.metadata.contains(texture.tracker_index().as_usize())
@@ -509,21 +510,17 @@ impl TextureTracker {
     pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Texture>> + '_ {
         self.metadata.owned_resources()
     }
-    /// Drain all currently pending transitions.
-    pub fn drain_transitions<'a>(
-        &'a mut self,
+
+    /// Resolve pending transitions in order under the encoding guard.
+    pub fn drain_transitions<'a, 'b: 'a>(
+        &'b mut self,
         snatch_guard: &'a SnatchGuard<'a>,
-    ) -> (PendingTransitionList, Vec<Option<&'a TextureInner>>) {
-        let mut textures = Vec::new();
-        let transitions = self
-            .temp
-            .drain(..)
-            .inspect(|pending| {
-                let tex = unsafe { self.metadata.get_resource_unchecked(pending.id as _) };
-                textures.push(tex.try_inner(snatch_guard).ok());
-            })
-            .collect();
-        (transitions, textures)
+    ) -> impl Iterator<Item = TextureBarrier<'a, dyn hal::DynTexture>> {
+        let metadata = &self.metadata;
+        self.temp.drain(..).map(move |pending| {
+            let texture = unsafe { metadata.get_resource_unchecked(pending.id as _) };
+            pending.into_hal(texture.try_raw(snatch_guard).unwrap())
+        })
     }
 
     /// Sets the state of a single texture.
@@ -644,41 +641,26 @@ impl TextureTracker {
         }
     }
 
-    /// Iterates through all textures in the given bind group and adopts
-    /// the state given for those textures in the UsageScope. It also
-    /// removes all touched textures from the usage scope.
-    ///
-    /// If a transition is needed to get the textures into the needed state,
-    /// those transitions are stored within the tracker. A subsequent
-    /// call to [`Self::drain_transitions`] is needed to get those transitions.
-    ///
-    /// This is a really funky method used by Compute Passes to generate
-    /// barriers after a call to dispatch without needing to iterate
-    /// over all elements in the usage scope. We use each the
-    /// bind group as a source of which IDs to look at. The bind groups
-    /// must have first been added to the usage scope.
-    ///
-    /// # Panics
-    ///
-    /// If a resource in `bind_group_state` is not found in the usage scope.
-    pub fn set_and_remove_from_usage_scope_sparse(
+    /// Adopt the listed textures' usage and remove them from the scope.
+    /// Repeated entries have already been removed and are skipped.
+    pub fn set_and_remove_from_usage_scope_sparse<'a>(
         &mut self,
         scope: &mut TextureUsageScope,
-        bind_group_state: &TextureViewBindGroupState,
+        textures: impl IntoIterator<Item = &'a Arc<Texture>>,
     ) {
         let incoming_size = scope.set.size();
         if incoming_size > self.start_set.size() {
             self.set_size(incoming_size);
         }
 
-        for (view, _) in bind_group_state.views.iter() {
-            let index = view.parent.tracker_index().as_usize();
+        for texture in textures {
+            let index = texture.tracker_index().as_usize();
             scope.tracker_assert_in_bounds(index);
 
-            if unsafe { !scope.metadata.contains_unchecked(index) } {
+            if !scope.metadata.contains(index) {
                 continue;
             }
-            let texture_selector = &view.parent.full_range;
+            let texture_selector = &texture.full_range;
             // SAFETY: we checked that the index is in bounds for the scope, and
             // called `set_size` to ensure it is valid for `self`.
             unsafe {
@@ -830,6 +812,20 @@ impl DeviceTextureTracker {
         for index in tracker.metadata.owned_indices() {
             self.tracker_assert_in_bounds(index);
 
+            // A stable ordered whole-image use needs neither a barrier nor an update.
+            // Complex entries still require the subresource walk, even for equal tags.
+            let current = self.current_state_set.simple[index];
+            if current != TextureUses::COMPLEX
+                && current == tracker.end_set.simple[index]
+                && skip_barrier(
+                    current,
+                    self.ordered_uses_mask,
+                    tracker.start_set.simple[index],
+                )
+            {
+                continue;
+            }
+
             let start_state_provider = TextureStateProvider::TextureSet {
                 set: &tracker.start_set,
             };
@@ -862,43 +858,21 @@ impl DeviceTextureTracker {
         })
     }
 
-    /// Sets the given state for all textures in the given UsageScope.
-    ///
-    /// If a transition is needed to get the textures into the needed state,
-    /// those transitions are returned.
-    pub fn set_from_usage_scope_and_drain_transitions<'a, 'b: 'a>(
-        &'a mut self,
-        scope: &'a TextureUsageScope,
-        snatch_guard: &'b SnatchGuard<'b>,
-    ) -> impl Iterator<Item = TextureBarrier<'a, dyn hal::DynTexture>> {
-        for index in scope.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-
-            let start_state_provider = TextureStateProvider::TextureSet { set: &scope.set };
-            unsafe {
-                let texture_selector = &scope.metadata.get_resource_unchecked(index).full_range;
-                barrier(
-                    texture_selector,
-                    &self.current_state_set,
-                    index,
-                    start_state_provider.clone(),
-                    &mut self.temp,
-                    self.ordered_uses_mask,
-                );
-                update(
-                    texture_selector,
-                    &mut self.current_state_set,
-                    index,
-                    start_state_provider,
-                );
-            }
+    /// Transition the submitted drawables without allocating a device-sized usage scope.
+    pub fn present_barriers<'a>(
+        &mut self,
+        surfaces: &'a [Arc<Texture>],
+        snatch_guard: &'a SnatchGuard<'_>,
+    ) -> smallvec::SmallVec<[TextureBarrier<'a, dyn hal::DynTexture>; 2]> {
+        let mut barriers = smallvec::SmallVec::new();
+        for texture in surfaces {
+            let raw = texture.try_raw(snatch_guard).unwrap();
+            barriers.extend(
+                self.set_single(texture, texture.full_range.clone(), TextureUses::PRESENT)
+                    .map(|pending| pending.into_hal(raw)),
+            );
         }
-
-        self.temp.drain(..).map(|pending| {
-            let tex = unsafe { scope.metadata.get_resource_unchecked(pending.id as _) };
-            let tex = tex.try_raw(snatch_guard).unwrap();
-            pending.into_hal(tex)
-        })
+        barriers
     }
 }
 
@@ -1304,6 +1278,16 @@ unsafe fn merge(
 ) -> Result<(), ResourceUsageCompatibilityError> {
     let current_state = unsafe { current_state_set.get_mut_unchecked(index) };
 
+    // A partial view of a uniform texture need not create a subresource map
+    // when its usage is already covered over the whole texture.
+    if let (SingleOrManyStates::Single(current), TextureStateProvider::Selector { state, .. }) =
+        (&current_state, &state_provider)
+    {
+        if TextureUses::INCLUSIVE.contains(**current) && current.contains(*state) {
+            return Ok(());
+        }
+    }
+
     let new_state = unsafe { state_provider.get_state(Some(texture_selector), index) };
 
     match (current_state, new_state) {
@@ -1618,5 +1602,52 @@ unsafe fn update(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn recycled_texture_tracker_forgets_subresources_and_preserves_write_barriers() {
+    let mut tracker = TextureTracker::new(TextureUses::RESOURCE);
+    let full = TextureSelector {
+        mips: 0..2,
+        layers: 0..2,
+    };
+    let layer = TextureSelector {
+        mips: 1..2,
+        layers: 1..2,
+    };
+    tracker.set_size(1);
+    // SAFETY: both sets have slot zero and the selected layer is inside full.
+    unsafe {
+        let complex = ComplexTextureState::from_selector_state_iter(
+            full.clone(),
+            iter::once((layer.clone(), TextureUses::RESOURCE)),
+        );
+        tracker
+            .start_set
+            .insert_complex_unchecked(0, complex.clone());
+        tracker.end_set.insert_complex_unchecked(0, complex);
+        barrier(
+            &full,
+            &tracker.end_set,
+            0,
+            TextureStateProvider::KnownSingle {
+                state: TextureUses::COPY_DST,
+            },
+            &mut tracker.temp,
+            tracker.ordered_uses_mask,
+        );
+    }
+    assert_eq!(tracker.temp.len(), 1);
+    assert_eq!(tracker.temp[0].selector, layer);
+    assert_eq!(tracker.temp[0].usage.from, TextureUses::RESOURCE);
+    assert_eq!(tracker.temp[0].usage.to, TextureUses::COPY_DST);
+
+    tracker.clear();
+    tracker.set_size(1);
+    assert!(tracker.temp.is_empty());
+    for set in [&tracker.start_set, &tracker.end_set] {
+        assert!(set.complex.is_empty());
+        assert_eq!(set.simple[0], TextureUses::UNINITIALIZED);
     }
 }

@@ -336,6 +336,14 @@ impl LifetimeTracker {
         profiling::scope!("triage_submissions");
 
         debug_assert!(self.active.is_sorted_by_key(|a| a.index));
+        if self.work_done_closures.is_empty()
+            && self
+                .active
+                .first()
+                .is_none_or(|first| first.index > last_done)
+        {
+            return SmallVec::new();
+        }
         let done_count = self.active.partition_point(|a| a.index <= last_done);
 
         let mut work_done_closures: SmallVec<_> = self.work_done_closures.drain(..).collect();
@@ -346,7 +354,7 @@ impl LifetimeTracker {
                 // This involves actually decrementing the ref count of all command buffer
                 // resources, so can be _very_ expensive.
                 profiling::scope!("drop command buffer trackers");
-                drop(encoder);
+                encoder.retire();
             }
             work_done_closures.extend(a.work_done_closures);
         }
@@ -434,6 +442,27 @@ impl LifetimeTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_without_progress_still_returns_unattached_callbacks() {
+        let mut tracker = LifetimeTracker::new();
+        assert_eq!(
+            tracker.add_work_done_closure(alloc::boxed::Box::new(|| {})),
+            None
+        );
+        tracker.track_submission(5, Vec::new());
+        assert_eq!(
+            tracker.add_work_done_closure(alloc::boxed::Box::new(|| {})),
+            Some(5)
+        );
+
+        assert_eq!(tracker.triage_submissions(4).len(), 1);
+        assert!(tracker.triage_submissions(4).is_empty());
+        assert!(!tracker.queue_empty());
+        assert_eq!(tracker.triage_submissions(5).len(), 1);
+        assert!(tracker.queue_empty());
+        assert!(tracker.triage_submissions(5).is_empty());
+    }
 
     /// A lost device must reach `Device::poll` callers as an error, not a panic.
     #[test]

@@ -5,15 +5,13 @@ use core::any::Any;
 
 use ash::{google, khr, vk};
 use scopeguard::{guard, ScopeGuard};
-use wgpu_sync::{Mutex, MutexGuard};
+use wgpu_sync::Mutex;
 
 use super::reflex::{self, SwapchainReflexState};
 use crate::vulkan::{
     conv, map_host_device_oom_and_lost_err,
     semaphore_list::SemaphoreType,
-    swapchain::{
-        Surface, SurfaceTextureMetadata, Swapchain, SwapchainSubmissionSemaphoreGuard, WindowHandle,
-    },
+    swapchain::{Surface, SurfaceTextureMetadata, Swapchain, WindowHandle},
     DeviceShared, InstanceShared, PnextChain,
 };
 
@@ -1033,47 +1031,29 @@ struct NativeSurfaceTextureMetadata {
 }
 
 impl SurfaceTextureMetadata for NativeSurfaceTextureMetadata {
-    fn get_semaphore_guard(&self) -> Box<dyn SwapchainSubmissionSemaphoreGuard + '_> {
-        Box::new(NativeSwapchainSubmissionSemaphoreGuard {
-            acquire_semaphore_guard: self
-                .acquire_semaphores
-                .try_lock()
-                .expect("Failed to lock surface acquire semaphore"),
-            present_semaphores_guard: self
-                .present_semaphores
-                .try_lock()
-                .expect("Failed to lock surface present semaphores"),
-        })
+    fn submission_semaphores(
+        &self,
+        device: &DeviceShared,
+        fence_value: crate::FenceValue,
+    ) -> Result<(Option<SemaphoreType>, SemaphoreType), crate::DeviceError> {
+        let mut acquire = self
+            .acquire_semaphores
+            .try_lock()
+            .expect("Failed to lock surface acquire semaphore");
+        let mut present = self
+            .present_semaphores
+            .try_lock()
+            .expect("Failed to lock surface present semaphores");
+        acquire.set_used_fence_value(fence_value);
+        let wait = acquire
+            .get_acquire_wait_semaphore()
+            .map(SemaphoreType::Binary);
+        let signal = present.get_submit_signal_semaphore(device)?;
+        Ok((wait, SemaphoreType::Binary(signal)))
     }
 
     fn as_any(&self) -> &dyn Any {
         self
-    }
-}
-
-struct NativeSwapchainSubmissionSemaphoreGuard<'a> {
-    acquire_semaphore_guard: MutexGuard<'a, SwapchainAcquireSemaphore>,
-    present_semaphores_guard: MutexGuard<'a, SwapchainPresentSemaphores>,
-}
-
-impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphoreGuard<'a> {
-    fn set_used_fence_value(&mut self, value: u64) {
-        self.acquire_semaphore_guard.set_used_fence_value(value);
-    }
-
-    fn get_acquire_wait_semaphore(&mut self) -> Option<SemaphoreType> {
-        self.acquire_semaphore_guard
-            .get_acquire_wait_semaphore()
-            .map(SemaphoreType::Binary)
-    }
-
-    fn get_submit_signal_semaphore(
-        &mut self,
-        device: &DeviceShared,
-    ) -> Result<SemaphoreType, crate::DeviceError> {
-        self.present_semaphores_guard
-            .get_submit_signal_semaphore(device)
-            .map(SemaphoreType::Binary)
     }
 }
 

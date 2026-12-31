@@ -268,8 +268,6 @@ pub(crate) struct PendingTransition<S: ResourceUses> {
     pub usage: hal::StateTransition<S>,
 }
 
-pub(crate) type PendingTransitionList = Vec<PendingTransition<wgt::TextureUses>>;
-
 impl PendingTransition<wgt::BufferUses> {
     /// Produce the hal barrier corresponding to the transition.
     pub fn into_hal<'a>(
@@ -646,7 +644,7 @@ pub(crate) struct Tracker {
     /// the pipeline (e.g. because the pipeline does not use the bound slot, or
     /// because the bind group was replaced by a subsequent call to
     /// `set_bind_group`).
-    pub bind_groups: StatelessTracker<binding_model::BindGroup>,
+    pub bind_groups: stateless::BindGroupTracker<binding_model::BindGroup>,
 
     pub compute_pipelines: StatelessTracker<pipeline::ComputePipeline>,
     pub render_pipelines: StatelessTracker<pipeline::RenderPipeline>,
@@ -666,13 +664,28 @@ impl Tracker {
             blas_s: BlasTracker::new(),
             tlas_s: StatelessTracker::new(),
             views: StatelessTracker::new(),
-            bind_groups: StatelessTracker::new(),
+            bind_groups: stateless::BindGroupTracker::new(),
             compute_pipelines: StatelessTracker::new(),
             render_pipelines: StatelessTracker::new(),
             ray_tracing_pipelines: StatelessTracker::new(),
             bundles: StatelessTracker::new(),
             query_sets: QuerySetTracker::new(),
         }
+    }
+
+    /// Return the tracker to its initial state without changing device ordering masks.
+    pub(crate) fn clear(&mut self) {
+        self.buffers.clear();
+        self.textures.clear();
+        self.blas_s.set_size(0);
+        self.tlas_s.clear();
+        self.views.clear();
+        self.bind_groups.clear();
+        self.compute_pipelines.clear();
+        self.render_pipelines.clear();
+        self.ray_tracing_pipelines.clear();
+        self.bundles.clear();
+        self.query_sets.set_size(0);
     }
 
     /// Iterates through all resources in the given bind group and adopts
@@ -708,7 +721,9 @@ impl Tracker {
                 .used_resources()
                 .map(|b| b.tracker_index()),
         );
-        self.textures
-            .set_and_remove_from_usage_scope_sparse(&mut scope.textures, &bind_group.views);
+        self.textures.set_and_remove_from_usage_scope_sparse(
+            &mut scope.textures,
+            bind_group.views.used_textures(),
+        );
     }
 }

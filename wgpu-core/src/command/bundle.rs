@@ -973,7 +973,7 @@ fn set_bind_group(
         bind_group.validate_dynamic_bindings(index, offsets)?;
 
         unsafe { state.trackers.merge_bind_group(&bind_group.used)? };
-        let bind_group = state.trackers.bind_groups.insert_single(bind_group);
+        state.trackers.bind_groups.insert_single(bind_group.clone());
 
         state
             .binder
@@ -1940,8 +1940,8 @@ impl State {
     ///
     /// This should be further deduplicated with similar code on render/compute passes.
     fn flush_bindings(&mut self) {
-        let start = self.binder.take_rebind_start_index();
-        let entries = self.binder.list_valid_with_start(start);
+        let mask = self.binder.take_rebind_mask();
+        let entries = self.binder.list_valid_in_mask(mask);
 
         self.commands
             .extend(entries.map(|(i, bind_group, dynamic_offsets)| {

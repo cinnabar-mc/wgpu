@@ -1,8 +1,8 @@
 //! Definition of the [`SemaphoreList`] type.
 
-use alloc::vec::Vec;
 use ash::vk;
 use core::mem::MaybeUninit;
+use smallvec::SmallVec;
 
 #[derive(Debug, PartialEq)]
 pub enum SemaphoreListMode {
@@ -31,7 +31,7 @@ pub struct SemaphoreList {
     /// Semaphores to use.
     ///
     /// This can be a mix of binary and timeline semaphores.
-    semaphores: Vec<vk::Semaphore>,
+    semaphores: SmallVec<[vk::Semaphore; 4]>,
 
     /// Values for the timeline semaphores.
     ///
@@ -42,21 +42,21 @@ pub struct SemaphoreList {
     /// Vulkan ignores these.
     ///
     /// [`semaphores`]: Self::semaphores
-    values: Vec<u64>,
+    values: SmallVec<[u64; 4]>,
 
     /// Stage masks for wait semaphores.
     ///
     /// This is only used if `mode` is `Wait`.
-    pub stage_masks: Vec<vk::PipelineStageFlags>,
+    pub stage_masks: SmallVec<[vk::PipelineStageFlags; 4]>,
 }
 
 impl SemaphoreList {
     pub fn new(mode: SemaphoreListMode) -> Self {
         Self {
             mode,
-            semaphores: Vec::new(),
-            values: Vec::new(),
-            stage_masks: Vec::new(),
+            semaphores: SmallVec::new(),
+            values: SmallVec::new(),
+            stage_masks: SmallVec::new(),
         }
     }
 
@@ -230,4 +230,27 @@ impl SemaphoreList {
 pub enum SemaphoreType {
     Binary(vk::Semaphore),
     Timeline(vk::Semaphore, u64),
+}
+
+#[test]
+fn timeline_values_stay_aligned_across_inline_capacity() {
+    use ash::vk::Handle as _;
+
+    let mut waits = SemaphoreList::new(SemaphoreListMode::Wait);
+    let mut extra = SemaphoreList::new(SemaphoreListMode::Wait);
+    let stage = vk::PipelineStageFlags::TOP_OF_PIPE;
+    for id in 1..=4 {
+        waits.push_wait(SemaphoreType::Binary(vk::Semaphore::from_raw(id)), stage);
+    }
+    extra.push_wait(
+        SemaphoreType::Timeline(vk::Semaphore::from_raw(5), 42),
+        stage,
+    );
+    waits.append(&mut extra);
+    assert!(extra.is_empty());
+    assert_eq!(waits.values.as_slice(), &[!0, !0, !0, !0, 42]);
+    assert!(waits.remove(vk::Semaphore::from_raw(2)));
+    assert_eq!(waits.semaphores[1], vk::Semaphore::from_raw(5));
+    assert_eq!(waits.values.as_slice(), &[!0, 42, !0, !0]);
+    assert_eq!(waits.stage_masks.len(), waits.semaphores.len());
 }

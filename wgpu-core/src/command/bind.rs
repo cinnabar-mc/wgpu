@@ -1,4 +1,5 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
+use smallvec::SmallVec;
 
 use thiserror::Error;
 
@@ -152,7 +153,7 @@ pub enum BinderError {
 #[derive(Debug, Default)]
 struct EntryPayload {
     group: Option<Arc<BindGroup>>,
-    dynamic_offsets: Vec<wgt::DynamicOffset>,
+    dynamic_offsets: SmallVec<[wgt::DynamicOffset; 4]>,
 }
 
 impl EntryPayload {
@@ -166,16 +167,18 @@ impl EntryPayload {
 pub(super) struct Binder {
     pub(super) pipeline_layout: Option<Arc<PipelineLayout>>,
     payloads: [EntryPayload; hal::MAX_BIND_GROUPS],
-    /// Index of the first bind group that needs to be rebound.
-    rebind_start: usize,
+    /// A group assignment affects one slot. A layout change invalidates a suffix.
+    rebind_mask: u32,
 }
 
 impl Binder {
+    const ALL_GROUPS: u32 = u32::MAX >> (u32::BITS as usize - hal::MAX_BIND_GROUPS);
+
     pub(super) fn new() -> Self {
         Self {
             pipeline_layout: None,
             payloads: Default::default(),
-            rebind_start: 0,
+            rebind_mask: Self::ALL_GROUPS,
         }
     }
     pub(super) fn reset(&mut self) {
@@ -183,7 +186,7 @@ impl Binder {
         for payload in self.payloads.iter_mut() {
             payload.reset();
         }
-        self.rebind_start = 0;
+        self.rebind_mask = Self::ALL_GROUPS;
     }
 
     fn expected_layout(&self, index: usize) -> Option<&Arc<BindGroupLayout>> {
@@ -210,8 +213,9 @@ impl Binder {
             })
     }
 
-    fn update_rebind_start_index(&mut self, start_index: usize) {
-        self.rebind_start = self.rebind_start.min(start_index);
+    /// Preserve pending assignments below the first incompatible layout.
+    fn invalidate_from(&mut self, start_index: usize) {
+        self.rebind_mask |= Self::ALL_GROUPS & (u32::MAX << start_index);
     }
 
     /// Returns `true` if the pipeline layout has been changed, i.e. if the
@@ -238,51 +242,80 @@ impl Binder {
             }
         });
         if let Some(first_changed) = first_changed {
-            self.update_rebind_start_index(first_changed);
+            self.invalidate_from(first_changed);
         }
 
         if let Some(old) = old {
             // root constants are the base compatibility property
             if old.immediate_size != new.immediate_size {
-                self.update_rebind_start_index(0);
+                self.invalidate_from(0);
             }
         }
 
         true
     }
 
+    /// Whether this slot already retains the same immutable group.
+    pub(super) fn is_assigned(&self, index: usize, group: &Arc<BindGroup>) -> bool {
+        self.payloads[index]
+            .group
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, group))
+    }
+
     pub(super) fn assign_group<'a>(
         &'a mut self,
         index: usize,
-        bind_group: &Arc<BindGroup>,
+        bind_group: Arc<BindGroup>,
         offsets: &[wgt::DynamicOffset],
     ) {
+        self.payloads[index].group = Some(bind_group);
+        self.update_offsets(index, offsets);
+    }
+
+    /// Reusing an assigned group with equal offsets preserves pending layout invalidations.
+    pub(super) fn offsets_match(&self, index: usize, offsets: &[wgt::DynamicOffset]) -> bool {
+        self.payloads[index].dynamic_offsets.as_slice() == offsets
+    }
+
+    /// Mark this slot for rebinding without disturbing pending layout changes.
+    pub(super) fn update_offsets(&mut self, index: usize, offsets: &[wgt::DynamicOffset]) {
         let payload = &mut self.payloads[index];
-        payload.group = Some(bind_group.clone());
         payload.dynamic_offsets.clear();
         payload.dynamic_offsets.extend_from_slice(offsets);
 
-        self.update_rebind_start_index(index);
+        self.rebind_mask |= 1 << index;
     }
 
     pub(super) fn clear_group(&mut self, index: usize) {
         self.payloads[index].reset();
     }
 
-    /// Takes the start index of the bind group range to be rebound, and clears it.
-    pub(super) fn take_rebind_start_index(&mut self) -> usize {
-        core::mem::replace(&mut self.rebind_start, hal::MAX_BIND_GROUPS)
+    /// Consume pending slot changes once per flush.
+    pub(super) fn take_rebind_mask(&mut self) -> u32 {
+        core::mem::take(&mut self.rebind_mask)
     }
 
-    pub(super) fn list_valid_with_start(
+    /// Visit changed slots in binding order, skipping gaps in the current layout.
+    pub(super) fn list_valid_in_mask(
         &self,
-        start: usize,
+        mut mask: u32,
     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
-        self.active_slots()
-            .filter(move |&(index, _, group, expected)| {
-                index >= start && expected.is_equal(&group.layout)
-            })
-            .map(|(index, payload, group, _)| (index, group, payload.dynamic_offsets.as_slice()))
+        core::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(index)
+        })
+        .filter_map(|index| {
+            let payload = &self.payloads[index];
+            let group = payload.group.as_ref()?;
+            self.expected_layout(index)?
+                .is_equal(&group.layout)
+                .then_some((index, group, payload.dynamic_offsets.as_slice()))
+        })
     }
 
     pub(super) fn last_assigned_index(&self) -> Option<usize> {
@@ -298,7 +331,7 @@ impl Binder {
     pub(super) fn list_valid(
         &self,
     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
-        self.list_valid_with_start(0)
+        self.list_valid_in_mask(Self::ALL_GROUPS)
     }
 
     /// Check that the bound groups match the pipeline's layout, and that buffer bindings whose
@@ -358,4 +391,38 @@ impl Binder {
         }
         Ok(())
     }
+}
+
+#[test]
+fn offset_updates_preserve_earlier_layout_rebinds() {
+    let mut binder = Binder::new();
+    assert_eq!(binder.take_rebind_mask(), Binder::ALL_GROUPS);
+    binder.invalidate_from(1);
+    binder.update_offsets(2, &[1, 2, 3, 4, 5]);
+    assert_eq!(binder.take_rebind_mask(), Binder::ALL_GROUPS & !1);
+    binder.update_offsets(2, &[9]);
+    assert!(binder.offsets_match(2, &[9]));
+    assert!(!binder.offsets_match(2, &[9, 0]));
+    assert!(!binder.offsets_match(2, &[8]));
+    assert_eq!(binder.take_rebind_mask(), 1 << 2);
+    assert_eq!(binder.take_rebind_mask(), 0);
+    binder.reset();
+    assert_eq!(binder.take_rebind_mask(), Binder::ALL_GROUPS);
+    assert!(binder.payloads[2].dynamic_offsets.is_empty());
+}
+
+#[test]
+fn sparse_assignments_do_not_rebind_unchanged_groups() {
+    let mut binder = Binder::new();
+    binder.take_rebind_mask();
+    for offset in 0..150 {
+        binder.update_offsets(0, &[offset]);
+        binder.update_offsets(2, &[]);
+        assert_eq!(binder.take_rebind_mask(), 0b101);
+    }
+    binder.update_offsets(0, &[1]);
+    binder.invalidate_from(2);
+    assert_eq!(binder.take_rebind_mask(), Binder::ALL_GROUPS & !0b10);
+    binder.invalidate_from(0);
+    assert_eq!(binder.take_rebind_mask(), Binder::ALL_GROUPS);
 }

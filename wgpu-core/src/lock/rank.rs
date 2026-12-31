@@ -125,6 +125,7 @@ define_lock_ranks! {
     // and SHARED_TRACKER_INDEX_ALLOCATOR_INNER to cover Texture::new.
     // We do not expect all of these to be exercised in CI.
     rank SURFACE_PRESENTATION "Surface::presentation" followed by {
+        DEVICE_RAW_QUEUE,
         DEVICE_SNATCHABLE_LOCK,
         DEVICE_COMMAND_INDICES,
         QUEUE_PENDING_WRITES,
@@ -167,6 +168,7 @@ define_lock_ranks! {
         STAGING_BUFFER_POOL,
     }
     rank DEVICE_COMMAND_INDICES "Device::command_indices" followed by {
+        DEVICE_RAW_QUEUE,
         STAGING_BUFFER_POOL,
         COMMAND_BUFFER_DATA,
         BUFFER_MAP_STATE,
@@ -201,6 +203,7 @@ define_lock_ranks! {
         STAGING_BUFFER_POOL,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
+        DEVICE_RAW_QUEUE,
         BUFFER_MAP_STATE,
         DEVICE_TRACKERS,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
@@ -259,6 +262,7 @@ define_lock_ranks! {
     rank COMMAND_ALLOCATOR_FREE_PASS_RECORDERS "CommandAllocator::free_pass_recorders" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
     rank DEVICE_LOST_CLOSURE "Device::device_lost_closure" followed by { }
+    rank DEVICE_RAW_QUEUE "Device::raw_queue_lock" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
     rank QUERY_SET_INITIALIZED_SLOTS "QuerySet::initialized_slots" followed by { }

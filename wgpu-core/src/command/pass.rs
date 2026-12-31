@@ -13,8 +13,8 @@ use crate::resource::{
 use crate::track::{ResourceUsageCompatibilityError, UsageScope};
 use crate::{api_log, binding_model};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::str;
+use smallvec::SmallVec;
 use thiserror::Error;
 use wgt::DynamicOffset;
 
@@ -33,7 +33,7 @@ pub struct MissingPipeline;
 
 #[derive(Debug, Default)]
 pub(crate) struct ImmediateState {
-    pub(crate) immediates: Vec<u32>,
+    pub(crate) immediates: SmallVec<[u32; 16]>,
     pub(crate) immediates_dirty: bool,
     /// A bitmask, tracking which 4-byte slots have been written via `set_immediates`.
     /// Checked against the pipeline's required slots before each draw call.
@@ -123,8 +123,6 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
 
     pub(crate) binder: Binder,
 
-    pub(crate) temp_offsets: Vec<u32>,
-
     pub(crate) dynamic_offset_count: usize,
 
     pub(crate) string_offset: usize,
@@ -163,43 +161,47 @@ where
         .into());
     }
 
-    state.temp_offsets.clear();
-    state.temp_offsets.extend_from_slice(
-        &dynamic_offsets
-            [state.dynamic_offset_count..state.dynamic_offset_count + num_dynamic_offsets],
-    );
+    let offsets = &dynamic_offsets
+        [state.dynamic_offset_count..state.dynamic_offset_count + num_dynamic_offsets];
     state.dynamic_offset_count += num_dynamic_offsets;
 
     if let Some(bind_group) = bind_group {
-        // Add the bind group to the tracker. This is done for both compute and
-        // render passes, and is used to fail submission of the command buffer if
-        // any resource in any of the bind groups has been destroyed, whether or
-        // not the bind group is actually used by the pipeline.
-        let bind_group = state.base.tracker.bind_groups.insert_single(bind_group);
+        // Changing offsets does not change the group's resources. Its first
+        // assignment already retained them and merged the render usage scope.
+        if state.binder.is_assigned(index as usize, &bind_group) {
+            if state.binder.offsets_match(index as usize, offsets) {
+                return Ok(());
+            }
+            bind_group.validate_dynamic_bindings(index, offsets)?;
+            state.binder.update_offsets(index as usize, offsets);
+            return Ok(());
+        }
 
+        // Tracker indices are unique only within a device.
         bind_group.same_device(device)?;
+        bind_group.validate_dynamic_bindings(index, offsets)?;
 
-        bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
-
-        if merge_bind_groups {
-            // Merge the bind group's resources into the tracker. We only do this
-            // for render passes. For compute passes it is done per dispatch in
-            // [`flush_bindings`].
+        if state
+            .base
+            .tracker
+            .bind_groups
+            .track(&bind_group, merge_bind_groups)
+        {
+            // Render usage only grows within a pass. Rebinding an immutable
+            // group cannot add a usage or introduce another conflict.
             unsafe {
                 state.scope.merge_bind_group(&bind_group.used)?;
             }
         }
-        //Note: stateless trackers are not merged: the lifetime reference
-        // is held to the bind group itself.
 
         state
             .binder
-            .assign_group(index as usize, bind_group, &state.temp_offsets);
+            .assign_group(index as usize, bind_group, offsets);
     } else {
-        if !state.temp_offsets.is_empty() {
+        if !offsets.is_empty() {
             return Err(BindError::DynamicOffsetCountNotZero {
                 group: index,
-                actual: state.temp_offsets.len(),
+                actual: offsets.len(),
             }
             .into());
         }
@@ -217,8 +219,11 @@ where
 pub(super) fn flush_bindings_helper(
     state: &mut PassState,
 ) -> Result<(), InvalidOrDestroyedResourceError> {
-    let start = state.binder.take_rebind_start_index();
-    let entries = state.binder.list_valid_with_start(start);
+    let mask = state.binder.take_rebind_mask();
+    if mask == 0 {
+        return Ok(());
+    }
+    let entries = state.binder.list_valid_in_mask(mask);
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
 
     for (i, bind_group, dynamic_offsets) in entries {
