@@ -266,7 +266,11 @@ impl Queue {
         life_tracker.handle_mapping(snatch_guard, &mut closures);
         closures.blas_compact_ready = life_tracker.handle_compact_read_back();
 
-        (closures, life_tracker.queue_empty())
+        let last_successful = self
+            .device
+            .last_successful_submission_index
+            .load(Ordering::Acquire);
+        (closures, life_tracker.queue_empty(last_successful))
     }
 }
 
@@ -1741,7 +1745,9 @@ impl Queue {
                 if surface.is_some() && command_buffers.is_empty() && reusable.is_none() {
                     return Ok(None);
                 }
-                submission.executions = self.lock_life().take_encoder_storage();
+                if !command_buffers.is_empty() {
+                    submission.executions = self.lock_life().take_encoder_storage();
+                }
                 for buffer in command_buffers {
                     if !Arc::ptr_eq(&buffer.device, &self.device) {
                         return Ok(None);
@@ -1974,6 +1980,12 @@ impl Queue {
                 };
             successfully_submitted = true;
 
+            if matches!(mode, SubmissionMode::Raw(..)) {
+                // Raw callers poll separately to retire encoders and drive callbacks.
+                drop(snatch_guard);
+                break 'error Ok(());
+            }
+
             profiling::scope!("cleanup");
 
             // Failing in `Device::maintain` won't put resource state at risk, but returning
@@ -2029,6 +2041,7 @@ impl Queue {
     }
 
     /// Submit finished HAL commands without replaying WebGPU tracking or initialization.
+    /// Poll the device periodically to retire encoders and run callbacks.
     ///
     /// # Safety
     /// Keep referenced resources live through completion and restore tracked states.
@@ -2091,6 +2104,7 @@ impl Queue {
     }
 
     /// Submits a borrowed recording after staged writes.
+    /// Poll the device periodically to retire staged writes and run callbacks.
     ///
     /// # Safety
     /// Uphold the raw submission contract and retain the recording through GPU
@@ -2181,8 +2195,7 @@ impl Queue {
     /// - Performs a HAL submission of the pending writes command
     ///   encoder and any other command encoders that were added to the
     ///   [`PendingSubmission`].
-    /// - Advances `last_successful_submission_index` and registers the
-    ///   submission with the lifetime tracker.
+    /// - Registers owned encoders before advancing `last_successful_submission_index`.
     /// - Returns a [`SubmissionResult`], which contains the snatch guard.
     fn submit_pending_submission<'a>(
         &self,
@@ -2199,7 +2212,8 @@ impl Queue {
             index: submit_index,
         } = prepared;
 
-        if pending_writes.is_recording || matches!(mode, SubmissionMode::Tracked) {
+        let tracked = matches!(mode, SubmissionMode::Tracked);
+        let pending_execution = if pending_writes.is_recording || tracked {
             let mut written_surfaces = SurfaceTextures::default();
             for texture in pending_writes.dst_textures.values() {
                 match texture.try_inner(&snatch_guard) {
@@ -2233,22 +2247,19 @@ impl Queue {
                 }
             }
 
-            match pending_writes.pre_submit(
+            pending_writes.pre_submit(
                 &self.device.command_allocator,
                 &self.device,
                 self,
                 &snatch_guard,
-            ) {
-                Ok(Some(pending_execution)) => {
-                    executions.insert(0, pending_execution);
-                }
-                Ok(None) => {}
-                Err(e) => return Err(e),
-            }
-        }
+            )?
+        } else {
+            None
+        };
         {
-            let mut hal_command_buffers = executions
+            let mut hal_command_buffers = pending_execution
                 .iter()
+                .chain(&executions)
                 .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
                 .collect::<SmallVec<[_; 8]>>();
 
@@ -2290,26 +2301,27 @@ impl Queue {
                     wgt::TextureUses::PRESENT,
                 ));
             }
+        }
+        drop(pending_writes);
 
-            // Submissions must have strictly increasing indices, so we must hold the
-            // command index guard until we have submitted, to prevent another submission
-            // from claiming the next index and reaching `submit` before we do.
-            drop(pending_writes);
-
-            // Advance the successful submission index.
-            self.device
-                .last_successful_submission_index
-                .fetch_max(submit_index, Ordering::SeqCst);
+        let mut life = (tracked || pending_execution.is_some() || !executions.is_empty())
+            .then(|| self.lock_life());
+        if let Some(life) = &mut life {
+            if let Some(pending) = pending_execution {
+                if executions.is_empty() {
+                    executions = life.take_encoder_storage();
+                }
+                executions.insert(0, pending);
+            }
+            life.track_submission(submit_index, executions);
         }
 
-        // this will register the new submission to the life time tracker
-        self.lock_life().track_submission(submit_index, executions);
-
-        // `device.maintain` relies on being able to prevent new submissions by
-        // using `command_index_guard` while also checking whether there are
-        // no tracked submissions to guarantee no new submissions will happen
-        // after a device is lost. This requires `command_index_guard` to be
-        // held over `self.lock_life()`
+        // Callback registration must see the tracker entry and successful index
+        // together. The command index guard serializes submissions and device teardown.
+        self.device
+            .last_successful_submission_index
+            .fetch_max(submit_index, Ordering::SeqCst);
+        drop(life);
         drop(command_index_guard);
 
         Ok(SubmissionResult { snatch_guard })
@@ -2339,7 +2351,12 @@ impl Queue {
         // for an error case that it is unlikely the caller will be able to handle).
         let _: Result<_, DeviceError> = self.flush_pending_writes();
 
-        self.lock_life().add_work_done_closure(closure)
+        let mut life = self.lock_life();
+        let last_successful = self
+            .device
+            .last_successful_submission_index
+            .load(Ordering::Acquire);
+        life.add_work_done_closure(last_successful, closure)
     }
 
     #[allow(trivial_casts)]

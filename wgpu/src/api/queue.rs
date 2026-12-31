@@ -353,6 +353,9 @@ impl Queue {
     /// (`EncodingApi::Raw`) with optional swapchain surface semaphore/fence synchronization,
     /// bypassing `wgpu-core` command validation, memory initialization, and tracker merges.
     ///
+    /// This method does not poll the device. Call [`Device::poll`] periodically to
+    /// retire submitted encoders and staged writes and to run completion callbacks.
+    ///
     /// # Safety
     /// - Every command buffer must have been encoded exclusively via `as_hal_mut` with valid
     ///   backend resource states and barriers.
@@ -387,6 +390,9 @@ impl Queue {
 
     /// Submits a borrowed raw recording after staged writes, with surface synchronization
     /// and fence tracking. The caller retains ownership of the recording.
+    ///
+    /// This method does not poll the device. Call [`Device::poll`] periodically to
+    /// retire staged writes and run completion callbacks.
     ///
     /// # Safety
     /// Follow [`Self::submit_raw_for_surface`]. Keep the recording alive until GPU
