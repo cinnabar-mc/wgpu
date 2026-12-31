@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use core::{convert::Infallible, fmt, num::NonZeroU32, ops::Range, str};
 use smallvec::SmallVec;
 
@@ -44,10 +44,10 @@ use crate::{
         Buffer, DestroyedResourceError, InvalidOrDestroyedResourceError, InvalidResourceError,
         Labeled, MissingBufferUsageError, MissingTextureUsageError, ParentDevice, QuerySet,
         RawResourceAccess, ResourceErrorIdent, Texture, TextureView,
-        TextureViewNotRenderableReason,
+        TextureViewNotRenderableReason, Trackable,
     },
     snatch::SnatchGuard,
-    track::{ResourceUsageCompatibilityError, Tracker, UsageScope},
+    track::{ResourceUsageCompatibilityError, Tracker, TrackerIndex, UsageScope},
     validation::{self, WorkgroupSizeCheck},
     Label,
 };
@@ -409,6 +409,7 @@ impl OptionalState {
 
 #[derive(Debug, Default)]
 struct IndexState {
+    binding: Option<(TrackerIndex, Range<BufferAddress>)>,
     buffer_format: Option<IndexFormat>,
     limit: u64,
 }
@@ -424,8 +425,7 @@ impl IndexState {
     }
 
     fn reset(&mut self) {
-        self.buffer_format = None;
-        self.limit = 0;
+        *self = Self::default();
     }
 }
 
@@ -654,6 +654,9 @@ impl VertexState {
 }
 
 struct State<'scope, 'snatch_guard, 'cmd_enc> {
+    prepared: Option<DrawCommandFamily>,
+    viewport: Option<[u32; 6]>,
+    scissor: Option<Rect<u32>>,
     pipeline_flags: PipelineFlags,
     blend_constant: OptionalState,
     stencil_reference: u32,
@@ -723,6 +726,22 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
         }
     }
 
+    /// Reuse only the binding checks and flushes for this draw family.
+    /// Draw arguments, indirect buffers and bounds are checked by each caller.
+    fn prepare_draw(&mut self, family: DrawCommandFamily) -> Result<(), RenderPassErrorInner> {
+        if self.prepared != Some(family) {
+            self.is_ready(family)?;
+            self.flush_vertex_buffers()?;
+            self.flush_bindings()?;
+            self.prepared = Some(family);
+        }
+        // Writes can only add initialized slots, but their values may change.
+        if self.pass.immediate_state.immediates_dirty {
+            self.flush_immediates();
+        }
+        Ok(())
+    }
+
     fn flush_immediates(&mut self) {
         let pipeline = self.pipeline.as_ref().unwrap();
         let layout = pipeline.layout().unwrap();
@@ -742,6 +761,7 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
 
     /// Reset the `RenderBundle`-related states.
     fn reset_bundle(&mut self) {
+        self.prepared = None;
         self.pass.binder.reset();
         self.pipeline = None;
         self.index.reset();
@@ -1545,7 +1565,7 @@ impl RenderPassInfo {
             .map_err(RenderPassErrorInner::ColorAttachment)?;
 
             fn check_attachment_overlap(
-                attachment_set: &mut crate::FastHashSet<(crate::track::TrackerIndex, u32, u32)>,
+                attachment_set: &mut crate::FastHashSet<(TrackerIndex, u32, u32)>,
                 view: &TextureView,
                 depth_slice: Option<u32>,
             ) -> Result<(), ColorAttachmentError> {
@@ -2323,7 +2343,11 @@ pub(super) fn encode_render_pass(
 
         let mut debug_scope_depth = 0;
 
+        parent_state.tracker.bind_groups.begin_render_pass();
         let mut state = State {
+            prepared: None,
+            viewport: None,
+            scissor: None,
             pipeline_flags: PipelineFlags::empty(),
             blend_constant: OptionalState::Unused,
             stencil_reference: 0,
@@ -2353,7 +2377,6 @@ pub(super) fn encode_render_pass(
                 scope: device.new_usage_scope(),
                 binder: Binder::new(),
 
-                temp_offsets: Vec::new(),
                 dynamic_offset_count: 0,
 
                 string_offset: 0,
@@ -2373,6 +2396,7 @@ pub(super) fn encode_render_pass(
                     bind_group,
                 } => {
                     let scope = PassErrorScope::SetBindGroup;
+                    state.prepared = None;
                     pass::set_bind_group::<RenderPassErrorInner>(
                         &mut state.pass,
                         device,
@@ -2747,15 +2771,13 @@ fn set_pipeline(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::set_pipeline {}", pipeline.error_ident());
 
-    state.pipeline = Some(pipeline.clone());
-
-    let pipeline = state
+    state.prepared = None;
+    state
         .pass
         .base
         .tracker
         .render_pipelines
-        .insert_single(pipeline)
-        .clone();
+        .insert_single(pipeline.clone());
 
     pipeline.same_device(device)?;
 
@@ -2801,6 +2823,7 @@ fn set_pipeline(
 
     // Update vertex buffer limits.
     state.vertex.update_limits(&pipeline.vertex_steps);
+    state.pipeline = Some(pipeline);
     Ok(())
 }
 
@@ -2814,12 +2837,6 @@ fn set_index_buffer(
     size: Option<BufferAddress>,
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::set_index_buffer {}", buffer.error_ident());
-
-    state
-        .pass
-        .scope
-        .buffers
-        .merge_single(&buffer, wgt::BufferUses::INDEX)?;
 
     buffer.same_device(device)?;
 
@@ -2837,8 +2854,21 @@ fn set_index_buffer(
         .resolve_vertex_or_index_binding_range(offset, size)
         .map_err(RenderCommandError::from)?;
 
+    let binding = (buffer.tracker_index(), range.clone());
+    if state.index.binding.as_ref() == Some(&binding)
+        && state.index.buffer_format == Some(index_format)
+    {
+        return Ok(());
+    }
+    state
+        .pass
+        .scope
+        .buffers
+        .merge_single(&buffer, wgt::BufferUses::INDEX)?;
     let raw = buffer.try_raw(state.pass.base.snatch_guard)?;
 
+    state.prepared = None;
+    state.index.binding = Some(binding);
     state.index.update_buffer(range.clone(), index_format);
 
     state.pass.base.buffer_memory_init_actions.extend(
@@ -2898,6 +2928,13 @@ fn set_vertex_buffer(
             .resolve_vertex_or_index_binding_range(offset, size)
             .map_err(RenderCommandError::from)?;
 
+        if state.vertex.slots[slot as usize]
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.buffer, &buffer) && old.range == range)
+        {
+            return Ok(());
+        }
+
         state
             .pass
             .scope
@@ -2912,12 +2949,7 @@ fn set_vertex_buffer(
             ),
         );
 
-        state
-            .vertex
-            .set_buffer(slot as usize, buffer, range.clone());
-        if let Some(pipeline) = state.pipeline.as_ref() {
-            state.vertex.update_limits(&pipeline.vertex_steps);
-        }
+        state.vertex.set_buffer(slot as usize, buffer, range);
     } else {
         if offset != 0 {
             return Err(RenderCommandError::from(
@@ -2942,9 +2974,10 @@ fn set_vertex_buffer(
         }
 
         state.vertex.clear_buffer(slot as usize);
-        if let Some(pipeline) = state.pipeline.as_ref() {
-            state.vertex.update_limits(&pipeline.vertex_steps);
-        }
+    }
+    state.prepared = None;
+    if let Some(pipeline) = state.pipeline.as_ref() {
+        state.vertex.update_limits(&pipeline.vertex_steps);
     }
 
     Ok(())
@@ -3020,6 +3053,11 @@ fn set_viewport(
     {
         return Err(RenderCommandError::InvalidViewportDepth(depth_min, depth_max).into());
     }
+    let viewport = [rect.x, rect.y, rect.w, rect.h, depth_min, depth_max].map(f32::to_bits);
+    if state.viewport == Some(viewport) {
+        return Ok(());
+    }
+    state.viewport = Some(viewport);
     let r = hal::Rect {
         x: rect.x,
         y: rect.y,
@@ -3044,6 +3082,10 @@ fn set_scissor(state: &mut State, rect: Rect<u32>) -> Result<(), RenderPassError
     {
         return Err(RenderCommandError::InvalidScissorRect(rect, state.info.extent).into());
     }
+    if state.scissor == Some(rect) {
+        return Ok(());
+    }
+    state.scissor = Some(rect);
     let r = hal::Rect {
         x: rect.x,
         y: rect.y,
@@ -3065,10 +3107,7 @@ fn draw(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::draw {vertex_count} {instance_count} {first_vertex} {first_instance}");
 
-    state.is_ready(DrawCommandFamily::Draw)?;
-    state.flush_vertex_buffers()?;
-    state.flush_bindings()?;
-    state.flush_immediates();
+    state.prepare_draw(DrawCommandFamily::Draw)?;
 
     state
         .vertex
@@ -3102,10 +3141,7 @@ fn draw_indexed(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::draw_indexed {index_count} {instance_count} {first_index} {base_vertex} {first_instance}");
 
-    state.is_ready(DrawCommandFamily::DrawIndexed)?;
-    state.flush_vertex_buffers()?;
-    state.flush_bindings()?;
-    state.flush_immediates();
+    state.prepare_draw(DrawCommandFamily::DrawIndexed)?;
 
     let last_index = first_index as u64 + index_count as u64;
     let index_limit = state.index.limit;
@@ -3199,10 +3235,7 @@ fn multi_draw_indirect(
         indirect_buffer.error_ident()
     );
 
-    state.is_ready(family)?;
-    state.flush_vertex_buffers()?;
-    state.flush_bindings()?;
-    state.flush_immediates();
+    state.prepare_draw(family)?;
 
     if family == DrawCommandFamily::DrawMeshTasks {
         validate_mesh_draw_multiview(state.pass.base.device, state.info.multiview_mask)?;
@@ -3335,10 +3368,7 @@ fn multi_draw_indirect_count(
         count_buffer.error_ident()
     );
 
-    state.is_ready(family)?;
-    state.flush_vertex_buffers()?;
-    state.flush_bindings()?;
-    state.flush_immediates();
+    state.prepare_draw(family)?;
 
     if family == DrawCommandFamily::DrawMeshTasks {
         validate_mesh_draw_multiview(state.pass.base.device, state.info.multiview_mask)?;

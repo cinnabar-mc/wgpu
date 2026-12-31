@@ -176,7 +176,7 @@ impl Queue {
         // Computing transitions afterward ensures they reflect the actual current state.
         let pending = {
             let mut trackers = device.trackers.lock();
-            let pending: Vec<track::PendingTransition<wgt::TextureUses>> = trackers
+            let pending: SmallVec<[track::PendingTransition<wgt::TextureUses>; 1]> = trackers
                 .textures
                 .set_single(
                     texture,
@@ -202,7 +202,7 @@ impl Queue {
             let raw_texture = texture
                 .raw(&submission.snatch_guard)
                 .ok_or(DeviceError::Lost)?;
-            let barriers: Vec<hal::TextureBarrier<'_, dyn hal::DynTexture>> = pending
+            let barriers: SmallVec<[hal::TextureBarrier<'_, dyn hal::DynTexture>; 1]> = pending
                 .into_iter()
                 .map(|pt| pt.into_hal(raw_texture))
                 .collect();
@@ -270,6 +270,7 @@ impl Drop for Queue {
         let result = {
             // Synchronizes with surfaces being configured on other threads.
             let _command_indices = self.device.command_indices.write();
+            let _queue = self.device.raw_queue_lock.lock();
             unsafe { self.raw.wait_for_idle() }
         };
         match result {
@@ -347,6 +348,17 @@ pub(crate) struct EncoderInFlight {
     /// These are the shader binding data buffers that have been tracked by `PendingWrites`.
     /// Only need to keep these live while the writes wait.
     _pending_shader_binding_data: Vec<Arc<ray_tracing_pipeline::ShaderBindingData>>,
+}
+
+impl EncoderInFlight {
+    /// Reset the HAL encoder before releasing the resources it referenced.
+    pub(super) fn retire(self) {
+        if self.inner.api != crate::command::EncodingApi::InternalUse {
+            let device = self.inner.device.clone();
+            drop(self.inner);
+            device.command_allocator.release_tracker(self.trackers);
+        }
+    }
 }
 
 /// A private command encoder for writes made directly on the device
@@ -584,7 +596,7 @@ impl PendingWrites {
                     usage: usage.clone(),
                 })
             }))
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 8]>>();
 
         if !barriers.is_empty() {
             encoder
@@ -594,6 +606,7 @@ impl PendingWrites {
             encoder.inner.close_and_push_front()?;
         }
 
+        drop(barriers);
         Ok(staging_buffers)
     }
 
@@ -753,6 +766,19 @@ impl WebGpuError for QueueSubmitError {
     }
 }
 
+/// A submission usually targets just one window. HAL requires unique images.
+#[derive(Default)]
+struct SurfaceTextures(SmallVec<[Arc<Texture>; 2]>);
+
+impl SurfaceTextures {
+    /// Retain each image once across command buffers and pending writes.
+    fn insert(&mut self, texture: &Arc<Texture>) {
+        if !self.0.iter().any(|other| Arc::ptr_eq(other, texture)) {
+            self.0.push(Arc::clone(texture));
+        }
+    }
+}
+
 /// A command submission in the process of being assembled.
 ///
 /// Within `wgpu_core`, enqueuing commands for execution on the GPU is a
@@ -823,10 +849,8 @@ pub(crate) struct PendingSubmission<'a> {
 
     /// Surface textures referenced by command buffers in this submission.
     ///
-    /// These need to be passed to [`wgpu_hal::Queue::submit`], which
-    /// requires that the list contains no duplicates, so we store them in a
-    /// `HashMap` keyed by `SurfaceTexture` address.
-    surface_textures: FastHashMap<*const Texture, Arc<Texture>>,
+    /// The last command buffer transitions these images to PRESENT.
+    surface_textures: SurfaceTextures,
 
     /// The index this submission has been assigned.
     pub index: SubmissionIndex,
@@ -1653,7 +1677,6 @@ impl Queue {
         let mut callbacks = UserClosures::default();
 
         let res = 'error: {
-            let mut used_surface_textures = track::TextureUsageScope::default();
             let mut baked_command_buffers = Vec::with_capacity(command_buffers.len());
 
             if !command_buffers.is_empty() {
@@ -1666,10 +1689,6 @@ impl Queue {
                 #[deny(clippy::question_mark_used)]
                 for command_buffer in command_buffers {
                     profiling::scope!("process command buffer");
-
-                    // we reset the used surface textures every time we use
-                    // it, so make sure to set_size on it.
-                    used_surface_textures.set_size(self.device.tracker_indices.textures.size());
 
                     // Anything other than our own submission work in the remainder of this
                     // function that attempts to use the WebGPU command buffer after this
@@ -1695,7 +1714,6 @@ impl Queue {
                                 &cmd_buf_data,
                                 &submission.snatch_guard,
                                 &mut submission.surface_textures,
-                                &mut used_surface_textures,
                                 &mut submission.command_index_guard,
                             );
                             if let Err(err) = res {
@@ -1754,7 +1772,15 @@ impl Queue {
                 // Note: locking the trackers has to be done after the storages
                 let mut trackers = self.device.trackers.lock();
 
-                for mut baked in baked_command_buffers {
+                let mut baked_command_buffers = baked_command_buffers.into_iter();
+                while let Some(mut baked) = baked_command_buffers.next() {
+                    // Validation collected images for the entire submission. Transition them
+                    // only after the final use, even when several encoders share a drawable.
+                    let surfaces = if baked_command_buffers.len() == 0 {
+                        submission.surface_textures.0.as_slice()
+                    } else {
+                        &[]
+                    };
                     profiling::scope!("process baked commands");
 
                     if let Err(e) = baked
@@ -1801,16 +1827,15 @@ impl Queue {
                                 Err(e) => break 'error Err(e.into()),
                             }
                         };
-                        unsafe {
-                            raw.transition_buffers(&transitions.buffers);
-                            raw.transition_textures(&transitions.textures);
-                        }
+                        transitions.encode(raw);
                         if let Err(e) = baked.encoder.close_and_push_front() {
                             break 'error Err(e.into());
                         }
                     }
 
-                    if !depth_slice_discards.is_empty() || !used_surface_textures.is_empty() {
+                    drop(transitions);
+
+                    if !depth_slice_discards.is_empty() || !surfaces.is_empty() {
                         if let Err(e) = baked.encoder.open_pass(hal_label(
                             Some("(wgpu internal) Finalize"),
                             self.device.instance_flags,
@@ -1829,23 +1854,16 @@ impl Queue {
                             ));
                         }
 
-                        // Transition surface textures into `Present` state.
-                        // Note: we could technically do it after all of the command buffers,
-                        // but here we have a command encoder by hand, so it's easier to use it.
                         let texture_barriers = trackers
                             .textures
-                            .set_from_usage_scope_and_drain_transitions(
-                                &used_surface_textures,
-                                &submission.snatch_guard,
-                            )
-                            .collect::<Vec<_>>();
-                        unsafe {
-                            baked.encoder.raw.transition_textures(&texture_barriers);
-                        };
+                            .present_barriers(surfaces, &submission.snatch_guard);
+                        if !texture_barriers.is_empty() {
+                            unsafe { baked.encoder.raw.transition_textures(&texture_barriers) };
+                        }
+                        drop(texture_barriers);
                         if let Err(e) = baked.encoder.close() {
                             break 'error Err(e.into());
                         }
-                        used_surface_textures = track::TextureUsageScope::default();
                     }
 
                     // done
@@ -1970,7 +1988,7 @@ impl Queue {
             command_index_guard,
             snatch_guard,
             executions: Vec::new(),
-            surface_textures: FastHashMap::default(),
+            surface_textures: SurfaceTextures::default(),
             index,
         };
 
@@ -2006,20 +2024,13 @@ impl Queue {
             index: submit_index,
         } = prepared;
 
-        let mut used_surface_textures = track::TextureUsageScope::default();
-        used_surface_textures.set_size(self.device.tracker_indices.textures.size());
+        let mut written_surfaces = SurfaceTextures::default();
         for texture in pending_writes.dst_textures.values() {
             match texture.try_inner(&snatch_guard) {
                 Ok(TextureInner::Native { .. }) => {}
                 Ok(TextureInner::Surface { .. }) => {
-                    // Compare the Arcs by pointer as Textures don't implement Eq
-                    surface_textures.insert(Arc::as_ptr(texture), texture.clone());
-
-                    unsafe {
-                        used_surface_textures
-                            .merge_single(texture, None, wgt::TextureUses::PRESENT)
-                            .unwrap()
-                    };
+                    surface_textures.insert(texture);
+                    written_surfaces.insert(texture);
                 }
                 // The texture must not have been destroyed when its usage here was
                 // encoded. If it was destroyed after that, then it was transferred
@@ -2032,18 +2043,18 @@ impl Queue {
             }
         }
 
-        if !used_surface_textures.is_empty() {
+        if !written_surfaces.0.is_empty() {
             let mut trackers = self.device.trackers.lock();
-
-            let texture_barriers = trackers
+            let barriers = trackers
                 .textures
-                .set_from_usage_scope_and_drain_transitions(&used_surface_textures, &snatch_guard)
-                .collect::<Vec<_>>();
-            unsafe {
-                pending_writes
-                    .command_encoder
-                    .transition_textures(&texture_barriers);
-            };
+                .present_barriers(&written_surfaces.0, &snatch_guard);
+            if !barriers.is_empty() {
+                unsafe {
+                    pending_writes
+                        .command_encoder
+                        .transition_textures(&barriers)
+                };
+            }
         }
 
         match pending_writes.pre_submit(
@@ -2058,15 +2069,17 @@ impl Queue {
             Ok(None) => {}
             Err(e) => return Err(e),
         }
-        let hal_command_buffers = executions
-            .iter()
-            .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
-            .collect::<Vec<_>>();
-
         {
+            let hal_command_buffers = executions
+                .iter()
+                .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
+                .collect::<SmallVec<[_; 8]>>();
+
             let mut submit_surface_textures =
-                SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(surface_textures.len());
-            for texture in surface_textures.values() {
+                SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(
+                    surface_textures.0.len(),
+                );
+            for texture in &surface_textures.0 {
                 let raw = match texture.try_inner(&snatch_guard).ok() {
                     Some(TextureInner::Surface { raw, .. }) => raw.as_ref(),
                     _ => unreachable!(),
@@ -2074,14 +2087,17 @@ impl Queue {
                 submit_surface_textures.push(raw);
             }
 
-            unsafe {
-                self.raw().submit(
-                    &hal_command_buffers,
-                    &submit_surface_textures,
-                    (self.device.fence.as_ref(), submit_index),
-                )
-            }
-            .map_err(|e| self.device.handle_hal_error(e))?;
+            let result = {
+                let _queue = self.device.raw_queue_lock.lock();
+                unsafe {
+                    self.raw().submit(
+                        &hal_command_buffers,
+                        &submit_surface_textures,
+                        (self.device.fence.as_ref(), submit_index),
+                    )
+                }
+            };
+            result.map_err(|e| self.device.handle_hal_error(e))?;
 
             // Submissions must have strictly increasing indices, so we must hold the
             // command index guard until we have submitted, to prevent another submission
@@ -2265,8 +2281,7 @@ fn validate_command_buffer(
     queue: &Queue,
     cmd_buf_data: &crate::command::CommandBufferMutable,
     snatch_guard: &SnatchGuard,
-    surface_textures: &mut FastHashMap<*const Texture, Arc<Texture>>,
-    used_surface_textures: &mut track::TextureUsageScope,
+    surface_textures: &mut SurfaceTextures,
     command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
 ) -> Result<(), QueueSubmitError> {
     command_buffer.same_device_as(queue)?;
@@ -2288,21 +2303,8 @@ fn validate_command_buffer(
         {
             profiling::scope!("textures");
             for texture in cmd_buf_data.trackers.textures.used_resources() {
-                let should_extend = match texture.try_inner(snatch_guard)? {
-                    TextureInner::Native { .. } => false,
-                    TextureInner::Surface { .. } => {
-                        // Compare the Arcs by pointer as Textures don't implement Eq.
-                        surface_textures.insert(Arc::as_ptr(texture), texture.clone());
-
-                        true
-                    }
-                };
-                if should_extend {
-                    unsafe {
-                        used_surface_textures
-                            .merge_single(texture, None, wgt::TextureUses::PRESENT)
-                            .unwrap();
-                    };
+                if let TextureInner::Surface { .. } = texture.try_inner(snatch_guard)? {
+                    surface_textures.insert(texture);
                 }
             }
         }
@@ -2314,10 +2316,9 @@ fn validate_command_buffer(
         }
         // WebGPU requires that we check every bind group referenced during
         // encoding, even ones that may have been replaced before being used.
-        // TODO(<https://github.com/gfx-rs/wgpu/issues/8510>): Optimize this.
         {
             profiling::scope!("bind groups");
-            for bind_group in &cmd_buf_data.trackers.bind_groups {
+            for bind_group in cmd_buf_data.trackers.bind_groups.used_resources() {
                 // This checks the bind group and all resources it references.
                 bind_group.try_raw(snatch_guard)?;
             }

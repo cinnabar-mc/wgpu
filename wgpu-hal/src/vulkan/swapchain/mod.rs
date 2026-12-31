@@ -105,24 +105,14 @@ pub(super) trait Swapchain: Send + Sync + 'static {
 
 /// Swapchain specific metadata associated with a surface texture.
 pub(super) trait SurfaceTextureMetadata: Debug + Send + Sync + 'static {
-    /// Returns a guard which can yield the semaphores needed for submission using this swapchain texture.
-    fn get_semaphore_guard(&self) -> Box<dyn SwapchainSubmissionSemaphoreGuard + '_>;
+    /// Record the submission and return its optional acquire wait and completion signal
+    /// while holding the image's synchronization state exclusively.
+    fn submission_semaphores(
+        &self,
+        device: &DeviceShared,
+        fence_value: crate::FenceValue,
+    ) -> Result<(Option<SemaphoreType>, SemaphoreType), crate::DeviceError>;
 
     /// Allows downcasting to the concrete type.
     fn as_any(&self) -> &dyn Any;
-}
-
-/// Guard type for managing swapchain submission semaphores.
-pub(super) trait SwapchainSubmissionSemaphoreGuard {
-    /// Sets the Fence value for this submission.
-    fn set_used_fence_value(&mut self, value: u64);
-
-    /// Gets semaphores to wait on before doing GPU work for this swapchain texture.
-    fn get_acquire_wait_semaphore(&mut self) -> Option<SemaphoreType>;
-
-    /// Gets the semaphore to signal when GPU work for this swapchain texture is complete.
-    fn get_submit_signal_semaphore(
-        &mut self,
-        device: &DeviceShared,
-    ) -> Result<SemaphoreType, crate::DeviceError>;
 }

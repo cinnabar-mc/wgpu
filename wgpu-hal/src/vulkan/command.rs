@@ -333,11 +333,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 self.device.features,
             );
             src_stages |= src_stage;
-            let (dst_stage, dst_access) = conv::map_buffer_usage_to_barrier(
-                bar.usage.to,
-                self.device.queue_flags,
-                self.device.features,
-            );
+            // Equal unordered uses still need the barrier, with identical access masks.
+            let (dst_stage, dst_access) = if bar.usage.to == bar.usage.from {
+                (src_stage, src_access)
+            } else {
+                conv::map_buffer_usage_to_barrier(
+                    bar.usage.to,
+                    self.device.queue_flags,
+                    self.device.features,
+                )
+            };
             dst_stages |= dst_stage;
 
             vk_barriers.push(
@@ -387,13 +392,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
             );
             let src_layout = barrier_image_layout(bar.texture, bar.usage.from);
             src_stages |= src_stage;
-            let (dst_stage, dst_access) = conv::map_texture_usage_to_barrier(
-                bar.usage.to,
-                self.device.queue_flags,
-                self.device.private_caps.store_op_none,
-                self.device.features,
-            );
-            let dst_layout = barrier_image_layout(bar.texture, bar.usage.to);
+            let (dst_stage, dst_access, dst_layout) = if bar.usage.to == bar.usage.from {
+                (src_stage, src_access, src_layout)
+            } else {
+                let (stage, access) = conv::map_texture_usage_to_barrier(
+                    bar.usage.to,
+                    self.device.queue_flags,
+                    self.device.private_caps.store_op_none,
+                    self.device.features,
+                );
+                (
+                    stage,
+                    access,
+                    barrier_image_layout(bar.texture, bar.usage.to),
+                )
+            };
             dst_stages |= dst_stage;
 
             // Insert a queue family ownership transfer if the caller requested

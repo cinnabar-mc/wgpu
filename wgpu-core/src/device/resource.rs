@@ -242,10 +242,12 @@ pub struct Device {
 
     pub(crate) command_allocator: command::CommandAllocator,
 
-    /// Holding this lock for writing also serializes the operations on the
-    /// device's [`hal::Queue`] that must be externally synchronized:
-    /// submission, presentation, waiting for idle, and surface configuration.
+    /// Orders submissions and the validity check in maintain. Acquire before raw_queue_lock.
     pub(crate) command_indices: RwLock<CommandIndices>,
+
+    /// Serializes HAL submission, presentation, idle waits and surface configuration.
+    /// Surface configuration must still synchronize when the weak queue cannot upgrade.
+    pub(crate) raw_queue_lock: Mutex<()>,
 
     /// The index of the last successful submission to this device's
     /// [`hal::Queue`].
@@ -346,6 +348,7 @@ const _: () = {
             label,
             command_allocator,
             command_indices,
+            raw_queue_lock,
             last_successful_submission_index,
             fence,
             snatchable_lock,
@@ -380,6 +383,7 @@ const _: () = {
         _check_bound(label);
         _check_bound(command_allocator);
         _check_bound(command_indices);
+        _check_bound(raw_queue_lock);
         _check_bound(last_successful_submission_index);
         _check_bound(fence);
         _check_bound(snatchable_lock);
@@ -706,6 +710,7 @@ impl Device {
                 ),
                 label: desc.label.to_string(),
                 command_allocator,
+                raw_queue_lock: Mutex::new(rank::DEVICE_RAW_QUEUE, ()),
                 command_indices: RwLock::new(
                     rank::DEVICE_COMMAND_INDICES,
                     CommandIndices {

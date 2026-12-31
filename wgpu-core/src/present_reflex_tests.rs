@@ -60,6 +60,7 @@ struct Script {
     events: Vec<Event>,
     /// Runs in the next `configure`, once the surface is unconfigured.
     on_configure: Option<Hook>,
+    on_present: Option<Hook>,
     /// Runs in the next Reflex call, before it uses the configuration.
     before_reflex: Option<Hook>,
     on_sleep: Option<SleepHook>,
@@ -379,6 +380,10 @@ impl hal::DynQueue for TestQueue {
         _texture: Box<dyn hal::DynSurfaceTexture>,
         _damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), hal::SurfaceError> {
+        let hook = self.script.lock().unwrap().on_present.take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.script.lock().unwrap().events.push(Event::Present);
         Ok(())
     }
@@ -819,6 +824,69 @@ fn device_loss_is_attributed_across_a_reconfiguration() {
     );
     assert!(!first.device.is_valid() && second.device.is_valid());
     assert_eq!(fixture.surface.reflex_sleep(), Ok(()));
+}
+
+#[test]
+fn shared_drawable_is_ready_to_present_after_the_last_command_buffer() {
+    let fixture = Fixture::new();
+    let device = fixture.device();
+    fixture.configure(&device);
+    let texture = fixture
+        .surface
+        .get_current_texture()
+        .unwrap()
+        .texture
+        .unwrap();
+    let draw = || {
+        let encoder = device
+            .device
+            .create_command_encoder(&wgt::CommandEncoderDescriptor { label: None });
+        encoder.transition_resources(
+            core::iter::empty(),
+            core::iter::once(wgt::TextureTransition {
+                texture: Arc::clone(&texture),
+                selector: None,
+                state: wgt::TextureUses::COLOR_TARGET,
+            }),
+        );
+        encoder.finish(&wgt::CommandBufferDescriptor { label: None })
+    };
+    assert!(device.queue.submit(&[draw(), draw()]).is_some());
+    // Inspect the source state of the next transition before present's fallback clear.
+    let mut trackers = device.device.trackers.lock();
+    let transition = trackers
+        .textures
+        .set_single(
+            &texture,
+            texture.full_range.clone(),
+            wgt::TextureUses::COLOR_TARGET,
+        )
+        .next()
+        .unwrap();
+    assert_eq!(transition.usage.from, wgt::TextureUses::PRESENT);
+    drop(trackers);
+    fixture.surface.discard().unwrap();
+}
+
+#[test]
+fn poll_completes_while_the_driver_is_presenting() {
+    let fixture = Fixture::new();
+    let device = fixture.device();
+    fixture.configure(&device);
+    fixture.surface.get_current_texture().unwrap();
+    let (started, entering) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    fixture.script.lock().unwrap().on_present = Some(Box::new(move || {
+        started.send(()).unwrap();
+        resume.recv().unwrap();
+    }));
+    let surface = Arc::clone(&fixture.surface);
+    let queue = Arc::clone(&device.queue);
+    let presenter = thread::spawn(move || queue.present(&surface).unwrap());
+    entering.recv_timeout(TIMEOUT).unwrap();
+    finishes(move || device.device.poll(wgt::PollType::Poll).unwrap());
+    release.send(()).unwrap();
+    presenter.join().unwrap();
 }
 
 #[test]

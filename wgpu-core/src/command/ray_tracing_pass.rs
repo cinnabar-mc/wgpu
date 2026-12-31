@@ -1,6 +1,6 @@
 use core::{convert::Infallible, fmt};
 
-use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 
 use thiserror::Error;
 use wgt::{
@@ -763,7 +763,6 @@ pub(super) fn encode_ray_tracing_pass(
                 deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
             },
             binder: Binder::new(),
-            temp_offsets: Vec::new(),
             dynamic_offset_count: 0,
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
             scope: device.new_usage_scope(),

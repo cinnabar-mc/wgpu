@@ -473,36 +473,39 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         &mut self,
         desc: &RenderPassDescriptor<dyn DynQuerySet, dyn DynTextureView>,
     ) -> Result<(), DeviceError> {
-        let color_attachments = desc
-            .color_attachments
-            .iter()
-            .map(|attachment| {
-                attachment
-                    .as_ref()
-                    .map(|attachment| attachment.expect_downcast())
-            })
-            .collect::<Vec<_>>();
+        let color_attachments = desc.color_attachments.iter().map(|attachment| {
+            attachment
+                .as_ref()
+                .map(|attachment| attachment.expect_downcast())
+        });
 
-        let desc: RenderPassDescriptor<<C::A as Api>::QuerySet, <C::A as Api>::TextureView> =
-            RenderPassDescriptor {
-                label: desc.label,
-                extent: desc.extent,
-                sample_count: desc.sample_count,
-                color_attachments: &color_attachments,
-                depth_stencil_attachment: desc
-                    .depth_stencil_attachment
-                    .as_ref()
-                    .map(|ds| ds.expect_downcast()),
-                multiview_mask: desc.multiview_mask,
-                timestamp_writes: desc
-                    .timestamp_writes
-                    .as_ref()
-                    .map(|writes| writes.expect_downcast()),
-                occlusion_query_set: desc
-                    .occlusion_query_set
-                    .map(|set| set.expect_downcast_ref()),
-            };
-        unsafe { C::begin_render_pass(self, &desc) }
+        super::with_slice::<{ crate::MAX_COLOR_ATTACHMENTS }, _, _>(
+            color_attachments,
+            |color_attachments| {
+                let desc: RenderPassDescriptor<
+                    <C::A as Api>::QuerySet,
+                    <C::A as Api>::TextureView,
+                > = RenderPassDescriptor {
+                    label: desc.label,
+                    extent: desc.extent,
+                    sample_count: desc.sample_count,
+                    color_attachments,
+                    depth_stencil_attachment: desc
+                        .depth_stencil_attachment
+                        .as_ref()
+                        .map(|ds| ds.expect_downcast()),
+                    multiview_mask: desc.multiview_mask,
+                    timestamp_writes: desc
+                        .timestamp_writes
+                        .as_ref()
+                        .map(|writes| writes.expect_downcast()),
+                    occlusion_query_set: desc
+                        .occlusion_query_set
+                        .map(|set| set.expect_downcast_ref()),
+                };
+                unsafe { C::begin_render_pass(self, &desc) }
+            },
+        )
     }
 
     unsafe fn end_render_pass(&mut self) {

@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 
 use crate::{
     DeviceError, DynCommandBuffer, DynFence, DynResource, DynSurface, DynSurfaceTexture,
@@ -35,16 +35,16 @@ impl<Q: Queue + DynResource> DynQueue for Q {
         surface_textures: &[&dyn DynSurfaceTexture],
         signal_fence: (&dyn DynFence, FenceValue),
     ) -> Result<(), DeviceError> {
-        let command_buffers = command_buffers
+        let commands = command_buffers.iter().map(|cb| (*cb).expect_downcast_ref());
+        let surfaces = surface_textures
             .iter()
-            .map(|cb| (*cb).expect_downcast_ref())
-            .collect::<Vec<_>>();
-        let surface_textures = surface_textures
-            .iter()
-            .map(|surface| (*surface).expect_downcast_ref())
-            .collect::<Vec<_>>();
+            .map(|surface| (*surface).expect_downcast_ref());
         let signal_fence = (signal_fence.0.expect_downcast_ref(), signal_fence.1);
-        unsafe { Q::submit(self, &command_buffers, &surface_textures, signal_fence) }
+        super::with_slice::<8, _, _>(commands, |commands| {
+            super::with_slice::<2, _, _>(surfaces, |surfaces| unsafe {
+                Q::submit(self, commands, surfaces, signal_fence)
+            })
+        })
     }
 
     unsafe fn present(

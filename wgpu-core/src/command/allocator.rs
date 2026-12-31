@@ -3,7 +3,14 @@ use alloc::{boxed::Box, vec::Vec};
 use crate::{
     command::pass_recorder::PassRecorder,
     lock::{rank, Mutex},
+    track::Tracker,
 };
+
+#[derive(Default)]
+struct FreeEncoders {
+    raw: Vec<Box<dyn hal::DynCommandEncoder>>,
+    trackers: Vec<Tracker>,
+}
 
 /// A pool of free [`wgpu_hal::CommandEncoder`]s, owned by a `Device`.
 ///
@@ -18,7 +25,7 @@ use crate::{
 /// [ce]: hal::CommandEncoder
 /// [cb]: hal::Api::CommandBuffer
 pub(crate) struct CommandAllocator {
-    free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
+    free_encoders: Mutex<FreeEncoders>,
     /// Empty [`PassRecorder`]s, kept to reuse their allocations.
     free_pass_recorders: Mutex<Vec<PassRecorder>>,
 }
@@ -26,7 +33,10 @@ pub(crate) struct CommandAllocator {
 impl CommandAllocator {
     pub(crate) fn new() -> Self {
         Self {
-            free_encoders: Mutex::new(rank::COMMAND_ALLOCATOR_FREE_ENCODERS, Vec::new()),
+            free_encoders: Mutex::new(
+                rank::COMMAND_ALLOCATOR_FREE_ENCODERS,
+                FreeEncoders::default(),
+            ),
             free_pass_recorders: Mutex::new(
                 rank::COMMAND_ALLOCATOR_FREE_PASS_RECORDERS,
                 Vec::new(),
@@ -46,7 +56,7 @@ impl CommandAllocator {
         queue: &dyn hal::DynQueue,
     ) -> Result<Box<dyn hal::DynCommandEncoder>, hal::DeviceError> {
         let mut free_encoders = self.free_encoders.lock();
-        match free_encoders.pop() {
+        match free_encoders.raw.pop() {
             Some(encoder) => Ok(encoder),
             None => unsafe {
                 let hal_desc = hal::CommandEncoderDescriptor { label: None, queue };
@@ -58,7 +68,20 @@ impl CommandAllocator {
     /// Add `encoder` back to the free pool.
     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
         let mut free_encoders = self.free_encoders.lock();
-        free_encoders.push(encoder);
+        free_encoders.raw.push(encoder);
+    }
+
+    /// Reuse only trackers from this device, with its backend's ordering masks.
+    pub(crate) fn acquire_tracker(&self, device: &crate::device::Device) -> Tracker {
+        self.free_encoders.lock().trackers.pop().unwrap_or_else(|| {
+            Tracker::new(device.ordered_buffer_usages, device.ordered_texture_usages)
+        })
+    }
+
+    /// Drop references outside the allocator lock before caching empty storage.
+    pub(crate) fn release_tracker(&self, mut tracker: Tracker) {
+        tracker.clear();
+        self.free_encoders.lock().trackers.push(tracker);
     }
 
     /// Return an empty [`PassRecorder`], reusing a released one if there is one.

@@ -72,9 +72,7 @@ use crate::{
     },
     vulkan::{
         semaphore_list::SemaphoreType,
-        swapchain::{
-            Surface, SurfaceTextureMetadata, Swapchain, SwapchainSubmissionSemaphoreGuard,
-        },
+        swapchain::{Surface, SurfaceTextureMetadata, Swapchain},
         DeviceShared, InstanceShared,
     },
     Device,
@@ -1237,46 +1235,21 @@ struct DxgiSurfaceTextureMetadata {
 }
 
 impl SurfaceTextureMetadata for DxgiSurfaceTextureMetadata {
-    fn get_semaphore_guard(&self) -> Box<dyn SwapchainSubmissionSemaphoreGuard + '_> {
-        Box::new(DxgiSwapchainSubmissionSemaphoreGuard {
-            vulkan_progress: self.vulkan_progress,
-            interop_progress: self.interop_progress,
-            vulkan_progress_counter: &self.vulkan_progress_counter,
-            sync: self.sync.lock(),
-        })
+    fn submission_semaphores(
+        &self,
+        _device: &DeviceShared,
+        _fence_value: crate::FenceValue,
+    ) -> Result<(Option<SemaphoreType>, SemaphoreType), crate::DeviceError> {
+        let mut sync = self.sync.lock();
+        // Only the first submission waits for interop. Relay semaphores order later work.
+        let value = core::mem::take(&mut sync.interop_progress_value);
+        let wait = (value != 0).then_some(SemaphoreType::Timeline(self.interop_progress, value));
+        let signal = self.vulkan_progress_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        sync.vulkan_progress_value = signal;
+        Ok((wait, SemaphoreType::Timeline(self.vulkan_progress, signal)))
     }
 
     fn as_any(&self) -> &dyn Any {
         self
-    }
-}
-
-struct DxgiSwapchainSubmissionSemaphoreGuard<'a> {
-    vulkan_progress: vk::Semaphore,
-    interop_progress: vk::Semaphore,
-    vulkan_progress_counter: &'a AtomicU64,
-    sync: wgpu_sync::MutexGuard<'a, ImageSync>,
-}
-
-impl SwapchainSubmissionSemaphoreGuard for DxgiSwapchainSubmissionSemaphoreGuard<'_> {
-    fn set_used_fence_value(&mut self, _value: u64) {
-        // Unused: the DXGI path does not gate back-buffer reuse on the device fence.
-    }
-
-    fn get_acquire_wait_semaphore(&mut self) -> Option<SemaphoreType> {
-        // Stage 1's cross-API wait (see module docs). Consume the value so only the first
-        // submission of the frame waits; later submissions are ordered after it by the relay
-        // semaphores.
-        let value = core::mem::take(&mut self.sync.interop_progress_value);
-        (value != 0).then_some(SemaphoreType::Timeline(self.interop_progress, value))
-    }
-
-    fn get_submit_signal_semaphore(
-        &mut self,
-        _device: &DeviceShared,
-    ) -> Result<SemaphoreType, crate::DeviceError> {
-        let value = self.vulkan_progress_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        self.sync.vulkan_progress_value = value;
-        Ok(SemaphoreType::Timeline(self.vulkan_progress, value))
     }
 }

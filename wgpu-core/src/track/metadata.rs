@@ -53,13 +53,6 @@ impl<T: Clone> ResourceMetadata<T> {
         });
     }
 
-    /// Returns true if the tracker owns no resources.
-    ///
-    /// This is a O(n) operation.
-    pub(super) fn is_empty(&self) -> bool {
-        !self.owned.any()
-    }
-
     /// Returns true if the set contains the resource with the given index.
     pub(super) fn contains(&self, index: usize) -> bool {
         self.owned.get(index).unwrap_or(false)
@@ -196,13 +189,29 @@ fn iterate_bitvec_indices(ownership: &BitVec<usize>) -> impl Iterator<Item = usi
         .filter(|&(_, word)| word != 0)
         .flat_map(move |(word_index, mut word)| {
             let bit_start = word_index * BITS_PER_BLOCK;
-            let bit_end = (bit_start + BITS_PER_BLOCK).min(size);
-
-            (bit_start..bit_end).filter(move |_| {
-                let active = word & 0b1 != 0;
-                word >>= 1;
-
-                active
+            core::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let index = bit_start + word.trailing_zeros() as usize;
+                word &= word - 1;
+                (index < size).then_some(index)
             })
         })
+}
+
+#[test]
+fn sparse_indices_survive_shrinking_and_reuse() {
+    let bits = usize::BITS as usize;
+    let mut owned = BitVec::<usize>::from_elem_general(2 * bits + 3, false);
+    let indices = [0, 2, bits - 1, bits, 2 * bits + 2];
+    for index in indices {
+        owned.set(index, true);
+    }
+    assert!(iterate_bitvec_indices(&owned).eq(indices));
+    resize_bitvec(&mut owned, bits);
+    assert!(iterate_bitvec_indices(&owned).eq([0, 2, bits - 1]));
+    resize_bitvec(&mut owned, 0);
+    resize_bitvec(&mut owned, 2 * bits + 3);
+    assert!(iterate_bitvec_indices(&owned).next().is_none());
 }
