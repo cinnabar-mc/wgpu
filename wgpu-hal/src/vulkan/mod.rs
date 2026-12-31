@@ -76,7 +76,7 @@ use semaphore_list::SemaphoreList;
 pub use memory::MemoryAllocation;
 use memory::{MemoryAllocators, MemoryPool};
 
-use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
+use crate::vulkan::semaphore_list::SemaphoreType;
 
 const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
 
@@ -875,11 +875,18 @@ impl RelaySemaphores {
     }
 }
 
+struct SubmitScratch {
+    relay: RelaySemaphores,
+    waits: SemaphoreList,
+    signals: SemaphoreList,
+    commands: SmallVec<[vk::CommandBuffer; 8]>,
+}
+
 pub struct Queue {
     raw: vk::Queue,
     device: Arc<DeviceShared>,
     family_index: u32,
-    relay_semaphores: Mutex<RelaySemaphores>,
+    submit: Mutex<SubmitScratch>,
     signal_semaphores: Mutex<SemaphoreList>,
     wait_semaphores: Mutex<SemaphoreList>,
     /// A caller-provided `pNext` chain to attach to the [`vk::SubmitInfo`] of the
@@ -895,7 +902,7 @@ impl fmt::Debug for Queue {
             raw: _,
             device: _,
             family_index,
-            relay_semaphores: _,
+            submit: _,
             signal_semaphores: _,
             wait_semaphores: _,
             next_submit_chain: _,
@@ -914,7 +921,7 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        unsafe { self.relay_semaphores.lock().destroy(&self.device.raw) };
+        unsafe { self.submit.lock().relay.destroy(&self.device.raw) };
     }
 }
 #[derive(Debug)]
@@ -1204,6 +1211,16 @@ pub struct BindGroup {
     set: descriptor::DescriptorSet,
 }
 
+impl BindGroup {
+    /// Borrows the native descriptor set.
+    ///
+    /// # Safety
+    /// Do not destroy the handle or use it beyond the resource lifetime.
+    pub unsafe fn raw_handle(&self) -> vk::DescriptorSet {
+        self.set.raw()
+    }
+}
+
 impl crate::DynBindGroup for BindGroup {}
 
 /// Miscellaneous allocation recycling pool for `CommandAllocator`.
@@ -1461,11 +1478,31 @@ pub struct RenderPipeline {
     is_multiview: bool,
 }
 
+impl RenderPipeline {
+    /// Borrows the native pipeline.
+    ///
+    /// # Safety
+    /// Do not destroy the handle or use it beyond the resource lifetime.
+    pub unsafe fn raw_handle(&self) -> vk::Pipeline {
+        self.raw
+    }
+}
+
 impl crate::DynRenderPipeline for RenderPipeline {}
 
 #[derive(Debug)]
 pub struct ComputePipeline {
     raw: vk::Pipeline,
+}
+
+impl ComputePipeline {
+    /// Borrows the native pipeline.
+    ///
+    /// # Safety
+    /// Do not destroy the handle or use it beyond the resource lifetime.
+    pub unsafe fn raw_handle(&self) -> vk::Pipeline {
+        self.raw
+    }
 }
 
 impl crate::ComputePipeline for ComputePipeline {
@@ -1575,16 +1612,20 @@ impl Fence {
         mut last_completed: crate::FenceValue,
         active: &[(crate::FenceValue, SynchronizedFence)],
     ) -> Result<crate::FenceValue, crate::DeviceError> {
-        for &(value, ref raw) in active.iter() {
+        // Values are ascending. The newest completed fence covers older submissions.
+        for &(value, ref raw) in active.iter().rev() {
+            if value <= last_completed {
+                break;
+            }
             unsafe {
-                if value > last_completed
-                    && device
-                        // Don't need to clone as active should be from a read or
-                        // write lock which means this is already synchronised.
-                        .get_fence_status(**raw)
-                        .map_err(map_host_device_oom_and_lost_err)?
+                if device
+                    // Don't need to clone as active should be from a read or
+                    // write lock which means this is already synchronised.
+                    .get_fence_status(**raw)
+                    .map_err(map_host_device_oom_and_lost_err)?
                 {
                     last_completed = value;
+                    break;
                 }
             }
         }
@@ -1683,8 +1724,17 @@ impl crate::Queue for Queue {
     ) -> Result<(), crate::DeviceError> {
         let mut fence_raw = vk::Fence::null();
 
-        let mut wait_semaphores = SemaphoreList::new(SemaphoreListMode::Wait);
-        let mut signal_semaphores = SemaphoreList::new(SemaphoreListMode::Signal);
+        let mut scratch = self.submit.lock();
+        let SubmitScratch {
+            relay,
+            waits: wait_semaphores,
+            signals: signal_semaphores,
+            commands: vk_cmd_buffers,
+        } = &mut *scratch;
+        // Clear on entry so failed submissions cannot replay stale handles.
+        wait_semaphores.clear();
+        signal_semaphores.clear();
+        vk_cmd_buffers.clear();
 
         // Queue::submit requires unique surface textures. Each image owns its sync
         // state, so prepare one pair at a time without allocating boxed lock guards.
@@ -1713,7 +1763,7 @@ impl crate::Queue for Queue {
 
         // In order for submissions to be strictly ordered, we encode a dependency between each submission
         // using a pair of semaphores. This adds a wait if it is needed, and signals the next semaphore.
-        let semaphore_state = self.relay_semaphores.lock().advance(&self.device)?;
+        let semaphore_state = relay.advance(&self.device)?;
 
         if let Some(sem) = semaphore_state.wait {
             wait_semaphores.push_wait(
@@ -1757,16 +1807,12 @@ impl crate::Queue for Queue {
             }
         }
 
-        let vk_cmd_buffers = command_buffers
-            .iter()
-            .map(|cmd| cmd.raw)
-            .collect::<SmallVec<[_; 8]>>();
-
-        let mut vk_info = vk::SubmitInfo::default().command_buffers(&vk_cmd_buffers);
+        vk_cmd_buffers.extend(command_buffers.iter().map(|cmd| cmd.raw));
+        let mut vk_info = vk::SubmitInfo::default().command_buffers(vk_cmd_buffers);
         let mut vk_timeline_info = mem::MaybeUninit::uninit();
         vk_info = SemaphoreList::add_to_submit(
-            &mut wait_semaphores,
-            &mut signal_semaphores,
+            wait_semaphores,
+            signal_semaphores,
             vk_info,
             &mut vk_timeline_info,
         );

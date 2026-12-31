@@ -179,6 +179,48 @@ impl crate::resource::TextureView {
     }
 }
 
+impl RawResourceAccess for crate::binding_model::BindGroup {
+    type DynResource = dyn hal::DynBindGroup;
+
+    fn raw<'a>(&'a self, guard: &'a SnatchGuard) -> Option<&'a Self::DynResource> {
+        self.try_raw(guard).ok()
+    }
+}
+
+impl crate::binding_model::BindGroup {
+    /// # Safety
+    /// The handle must remain owned by wgpu. Observe HAL lifetime and synchronization rules.
+    pub unsafe fn as_hal<A: hal::Api>(
+        self: Arc<Self>,
+    ) -> Option<impl Deref<Target = A::BindGroup>> {
+        SnatchableResourceGuard::new(self)
+    }
+}
+
+impl crate::pipeline::RenderPipeline {
+    /// # Safety
+    /// The handle must remain owned by wgpu. Observe HAL lifetime and synchronization rules.
+    pub unsafe fn as_hal<A: hal::Api>(
+        self: Arc<Self>,
+    ) -> Option<impl Deref<Target = A::RenderPipeline>> {
+        SimpleResourceGuard::new(self, |pipeline| {
+            pipeline.raw().ok()?.as_any().downcast_ref()
+        })
+    }
+}
+
+impl crate::pipeline::ComputePipeline {
+    /// # Safety
+    /// The handle must remain owned by wgpu. Observe HAL lifetime and synchronization rules.
+    pub unsafe fn as_hal<A: hal::Api>(
+        self: Arc<Self>,
+    ) -> Option<impl Deref<Target = A::ComputePipeline>> {
+        SimpleResourceGuard::new(self, |pipeline| {
+            pipeline.raw().ok()?.as_any().downcast_ref()
+        })
+    }
+}
+
 impl crate::instance::Adapter {
     /// # Safety
     ///

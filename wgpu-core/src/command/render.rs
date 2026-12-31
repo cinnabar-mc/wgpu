@@ -548,7 +548,6 @@ impl VertexLimits {
 pub(crate) struct VertexSlot {
     pub(crate) buffer: Arc<Buffer>,
     pub(crate) range: Range<BufferAddress>,
-    pub(crate) is_dirty: bool,
 }
 
 /// Vertex buffer tracking state, shared between render passes and render bundles.
@@ -558,6 +557,7 @@ pub(crate) struct VertexSlot {
 #[derive(Debug, Default)]
 pub(crate) struct VertexState {
     slots: [Option<VertexSlot>; hal::MAX_VERTEX_BUFFERS],
+    dirty: u32,
     pub(crate) limits: VertexLimits,
 }
 
@@ -569,16 +569,15 @@ impl VertexState {
         buffer: Arc<Buffer>,
         range: Range<BufferAddress>,
     ) {
-        self.slots[slot] = Some(VertexSlot {
-            buffer,
-            range,
-            is_dirty: true,
-        });
+        const { assert!(hal::MAX_VERTEX_BUFFERS <= u32::BITS as usize) };
+        self.slots[slot] = Some(VertexSlot { buffer, range });
+        self.dirty |= 1 << slot;
     }
 
     /// Clear a vertex buffer slot.
     pub(crate) fn clear_buffer(&mut self, slot: usize) {
         self.slots[slot] = None;
+        self.dirty &= !(1 << slot);
     }
 
     /// Recompute the cached vertex and instance limits based on the current slots and pipeline.
@@ -641,12 +640,10 @@ impl VertexState {
     where
         F: FnMut(u32, &Arc<Buffer>, BufferAddress, BufferAddress),
     {
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            let Some(slot) = slot.as_mut() else { continue };
-            if !slot.is_dirty {
-                continue;
-            }
-            slot.is_dirty = false;
+        while self.dirty != 0 {
+            let i = self.dirty.trailing_zeros() as usize;
+            self.dirty &= self.dirty - 1;
+            let slot = self.slots[i].as_ref().unwrap();
             let size = slot.range.end - slot.range.start;
             f(i as u32, &slot.buffer, slot.range.start, size);
         }
@@ -1796,12 +1793,12 @@ impl RenderPassInfo {
             trackers.query_sets.insert_single(occlusion_query_set);
         };
         if let Some(at) = depth_stencil_attachment.take() {
-            trackers.views.insert_single(at.view.clone());
+            trackers.views.retain(&at.view);
         }
         for at in color_attachments.iter().flatten() {
-            trackers.views.insert_single(at.view.clone());
-            if let Some(resolve_target) = at.resolve_target.clone() {
-                trackers.views.insert_single(resolve_target);
+            trackers.views.retain(&at.view);
+            if let Some(resolve_target) = &at.resolve_target {
+                trackers.views.retain(resolve_target);
             }
         }
 
@@ -2772,12 +2769,7 @@ fn set_pipeline(
     api_log!("RenderPass::set_pipeline {}", pipeline.error_ident());
 
     state.prepared = None;
-    state
-        .pass
-        .base
-        .tracker
-        .render_pipelines
-        .insert_single(pipeline.clone());
+    state.pass.base.tracker.render_pipelines.retain(&pipeline);
 
     pipeline.same_device(device)?;
 

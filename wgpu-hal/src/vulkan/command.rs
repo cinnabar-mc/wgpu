@@ -79,6 +79,19 @@ impl super::Texture {
 }
 
 impl super::CommandEncoder {
+    /// Records a transfer directly into the active command buffer.
+    ///
+    /// # Safety
+    /// Record outside a pass with a synchronized, in-bounds COPY_DST range.
+    /// Offset and size must be four-byte aligned and size in 1..=65536.
+    pub unsafe fn update_buffer(&mut self, buffer: &super::Buffer, offset: u64, data: &[u8]) {
+        unsafe {
+            self.device
+                .raw
+                .cmd_update_buffer(self.active, buffer.raw, offset, data)
+        };
+    }
+
     fn ray_tracing_pipeline_functions(&self) -> &ash::khr::ray_tracing_pipeline::Device {
         self.device
             .extension_fns

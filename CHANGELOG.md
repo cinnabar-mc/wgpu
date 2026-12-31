@@ -46,6 +46,8 @@ Bottom level categories:
 
 #### General
 
+- Borrow native render pipelines, compute pipelines and bind groups through `as_hal`.
+
 - Add surface APIs for querying NVIDIA Reflex support, pacing frames, recording latency markers and reading frame timings. Use `Surface::reflex_handle` to share these operations without keeping the window alive.
 
 ### Changes
