@@ -276,7 +276,14 @@ impl CommandEncoder {
 
     /// Get the [`wgpu_hal`] command encoder from this `CommandEncoder`.
     ///
-    /// The returned command encoder will be ready to record onto.
+    /// Use separate encoders for raw and regular commands and submit their finished
+    /// buffers together in execution order. Regular commands are deferred until finish.
+    /// Keep raw resources alive through completion and restore the resource states
+    /// expected by wgpu before returning control to regular commands.
+    ///
+    /// # Panics
+    ///
+    /// Mixing raw and regular recording on one encoder panics.
     ///
     /// # Errors
     ///

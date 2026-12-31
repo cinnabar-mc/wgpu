@@ -966,6 +966,16 @@ pub struct BindGroup {
     dynamic_buffers: Vec<DynamicBuffer>,
 }
 
+impl BindGroup {
+    /// Borrows the view table, if present. Dynamic root bindings and samplers are separate.
+    ///
+    /// # Safety
+    /// Keep the bind group alive and use the device's matching descriptor heap.
+    pub unsafe fn raw_view_table(&self) -> Option<Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.handle_views.as_ref().map(|views| views.gpu)
+    }
+}
+
 impl crate::DynBindGroup for BindGroup {}
 
 bitflags::bitflags! {
@@ -1088,6 +1098,16 @@ pub struct RenderPipeline {
     vertex_strides: [Option<u32>; crate::MAX_VERTEX_BUFFERS],
 }
 
+impl RenderPipeline {
+    /// Borrows the native pipeline.
+    ///
+    /// # Safety
+    /// Do not destroy the handle or use it beyond the resource lifetime.
+    pub unsafe fn raw_handle(&self) -> &Direct3D12::ID3D12PipelineState {
+        &self.raw
+    }
+}
+
 impl crate::DynRenderPipeline for RenderPipeline {}
 
 unsafe impl Send for RenderPipeline {}
@@ -1097,6 +1117,16 @@ unsafe impl Sync for RenderPipeline {}
 pub struct ComputePipeline {
     raw: Direct3D12::ID3D12PipelineState,
     layout: PipelineLayoutShared,
+}
+
+impl ComputePipeline {
+    /// Borrows the native pipeline.
+    ///
+    /// # Safety
+    /// Do not destroy the handle or use it beyond the resource lifetime.
+    pub unsafe fn raw_handle(&self) -> &Direct3D12::ID3D12PipelineState {
+        &self.raw
+    }
 }
 
 impl crate::ComputePipeline for ComputePipeline {
@@ -1492,9 +1522,15 @@ impl crate::Queue for Queue {
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         let mut temp_lists = self.temp_lists.lock();
-        temp_lists.clear();
-        for cmd_buf in command_buffers {
-            temp_lists.push(Some(cmd_buf.raw.clone().into()));
+        temp_lists.resize_with(command_buffers.len(), || None);
+        for (slot, cmd_buf) in temp_lists.iter_mut().zip(command_buffers) {
+            // An encoder can reset and resubmit the same COM object.
+            if !slot
+                .as_ref()
+                .is_some_and(|list| list.as_raw() == cmd_buf.raw.as_raw())
+            {
+                *slot = Some(cmd_buf.raw.clone().into());
+            }
         }
 
         // Drain caller-staged waits before ExecuteCommandLists so the

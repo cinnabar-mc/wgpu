@@ -184,13 +184,16 @@ impl WaitIdleError {
 /// Only calling [`Buffer::map_async`] clones a new `Arc` for the
 /// buffer. This new `Arc` is only dropped by `handle_mapping`.
 pub(crate) struct LifetimeTracker {
-    /// Resources used by queue submissions still in flight. One entry per
-    /// submission, with older submissions appearing before younger.
+    /// Submissions with resources or callbacks to retire, oldest first.
+    /// Borrowed raw recordings without pending writes need neither by default.
     ///
     /// Entries are added by `track_submission` and drained by
     /// `LifetimeTracker::triage_submissions`. Lots of methods contribute data
     /// to particular entries.
     active: Vec<ActiveSubmission>,
+    /// Highest fence value observed, including submissions absent from `active`.
+    last_done: SubmissionIndex,
+    spare_encoders: Vec<EncoderInFlight>,
 
     /// Buffers the user has asked us to map, and which are not used by any
     /// queue submission still in flight.
@@ -211,6 +214,8 @@ impl LifetimeTracker {
     pub fn new() -> Self {
         Self {
             active: Vec::new(),
+            last_done: 0,
+            spare_encoders: Vec::new(),
             ready_to_map: Vec::new(),
             ready_to_compact: Vec::new(),
             work_done_closures: SmallVec::new(),
@@ -218,8 +223,13 @@ impl LifetimeTracker {
     }
 
     /// Return true if there are no queue submissions still in flight.
-    pub fn queue_empty(&self) -> bool {
-        self.active.is_empty()
+    pub fn queue_empty(&self, last_successful: SubmissionIndex) -> bool {
+        self.active.is_empty() && self.last_done >= last_successful
+    }
+
+    /// Reuse only storage from a submission whose encoders have retired.
+    pub(super) fn take_encoder_storage(&mut self) -> Vec<EncoderInFlight> {
+        core::mem::take(&mut self.spare_encoders)
     }
 
     /// Start tracking resources associated with a new queue submission.
@@ -335,6 +345,8 @@ impl LifetimeTracker {
     ) -> SmallVec<[SubmittedWorkDoneClosure; 1]> {
         profiling::scope!("triage_submissions");
 
+        // Concurrent polls may take this lock in a different order than their fence reads.
+        self.last_done = self.last_done.max(last_done);
         debug_assert!(self.active.is_sorted_by_key(|a| a.index));
         if self.work_done_closures.is_empty()
             && self
@@ -347,14 +359,17 @@ impl LifetimeTracker {
         let done_count = self.active.partition_point(|a| a.index <= last_done);
 
         let mut work_done_closures: SmallVec<_> = self.work_done_closures.drain(..).collect();
-        for a in self.active.drain(..done_count) {
+        for mut a in self.active.drain(..done_count) {
             self.ready_to_map.extend(a.mapped);
             self.ready_to_compact.extend(a.compact_read_back);
-            for encoder in a.encoders {
+            for encoder in a.encoders.drain(..) {
                 // This involves actually decrementing the ref count of all command buffer
                 // resources, so can be _very_ expensive.
                 profiling::scope!("drop command buffer trackers");
                 encoder.retire();
+            }
+            if a.encoders.capacity() > self.spare_encoders.capacity() {
+                self.spare_encoders = a.encoders;
             }
             work_done_closures.extend(a.work_done_closures);
         }
@@ -383,8 +398,15 @@ impl LifetimeTracker {
 
     pub fn add_work_done_closure(
         &mut self,
+        last_successful: SubmissionIndex,
         closure: SubmittedWorkDoneClosure,
     ) -> Option<SubmissionIndex> {
+        // A raw submission needs an entry only if a callback must wait for it.
+        if last_successful > self.last_done
+            && self.active.last().is_none_or(|a| a.index < last_successful)
+        {
+            self.track_submission(last_successful, Vec::new());
+        }
         match self.active.last_mut() {
             Some(active) => {
                 active.work_done_closures.push(closure);
@@ -444,24 +466,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encoder_storage_is_reusable_only_after_completion() {
+        let mut tracker = LifetimeTracker::new();
+        tracker.track_submission(5, Vec::with_capacity(2));
+        assert!(tracker.triage_submissions(4).is_empty());
+        assert_eq!(tracker.take_encoder_storage().capacity(), 0);
+        assert!(tracker.triage_submissions(5).is_empty());
+        let storage = tracker.take_encoder_storage();
+        assert!(storage.is_empty());
+        assert!(storage.capacity() >= 2);
+        assert_eq!(tracker.take_encoder_storage().capacity(), 0);
+    }
+
+    #[test]
     fn poll_without_progress_still_returns_unattached_callbacks() {
         let mut tracker = LifetimeTracker::new();
         assert_eq!(
-            tracker.add_work_done_closure(alloc::boxed::Box::new(|| {})),
+            tracker.add_work_done_closure(0, alloc::boxed::Box::new(|| {})),
             None
         );
         tracker.track_submission(5, Vec::new());
         assert_eq!(
-            tracker.add_work_done_closure(alloc::boxed::Box::new(|| {})),
+            tracker.add_work_done_closure(5, alloc::boxed::Box::new(|| {})),
             Some(5)
         );
 
         assert_eq!(tracker.triage_submissions(4).len(), 1);
         assert!(tracker.triage_submissions(4).is_empty());
-        assert!(!tracker.queue_empty());
+        assert!(!tracker.queue_empty(5));
         assert_eq!(tracker.triage_submissions(5).len(), 1);
-        assert!(tracker.queue_empty());
+        assert!(tracker.queue_empty(5));
         assert!(tracker.triage_submissions(5).is_empty());
+    }
+
+    #[test]
+    fn borrowed_raw_work_keeps_queue_busy_until_its_fence() {
+        let mut tracker = LifetimeTracker::new();
+        tracker.track_submission(2, Vec::new());
+        assert!(tracker.triage_submissions(2).is_empty());
+        assert!(!tracker.queue_empty(4));
+        assert!(tracker.triage_submissions(4).is_empty());
+        assert!(tracker.queue_empty(4));
+        // An older poll arriving late cannot make completed work pending again.
+        assert!(tracker.triage_submissions(3).is_empty());
+        assert_eq!(
+            tracker.add_work_done_closure(4, alloc::boxed::Box::new(|| {})),
+            None
+        );
+        assert_eq!(tracker.triage_submissions(4).len(), 1);
+    }
+
+    #[test]
+    fn raw_callbacks_wait_for_their_own_fences_between_tracked_submissions() {
+        let mut tracker = LifetimeTracker::new();
+        tracker.track_submission(1, Vec::new());
+        for index in [3, 3, 5] {
+            assert_eq!(
+                tracker.add_work_done_closure(index, alloc::boxed::Box::new(|| {})),
+                Some(index)
+            );
+        }
+        tracker.track_submission(6, Vec::new());
+        assert!(tracker.triage_submissions(2).is_empty());
+        assert_eq!(tracker.triage_submissions(3).len(), 2);
+        assert!(tracker.triage_submissions(4).is_empty());
+        assert_eq!(tracker.triage_submissions(5).len(), 1);
+        assert!(!tracker.queue_empty(6));
+        assert!(tracker.triage_submissions(6).is_empty());
+        assert!(tracker.queue_empty(6));
     }
 
     /// A lost device must reach `Device::poll` callers as an error, not a panic.

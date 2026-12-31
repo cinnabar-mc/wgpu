@@ -3469,7 +3469,12 @@ impl super::Adapter {
             raw: raw_queue,
             device: Arc::clone(&shared),
             family_index,
-            relay_semaphores: Mutex::new(relay_semaphores),
+            submit: Mutex::new(super::SubmitScratch {
+                relay: relay_semaphores,
+                waits: SemaphoreList::new(SemaphoreListMode::Wait),
+                signals: SemaphoreList::new(SemaphoreListMode::Signal),
+                commands: Default::default(),
+            }),
             signal_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Signal)),
             wait_semaphores: Mutex::new(SemaphoreList::new(SemaphoreListMode::Wait)),
             next_submit_chain: Mutex::new(None),

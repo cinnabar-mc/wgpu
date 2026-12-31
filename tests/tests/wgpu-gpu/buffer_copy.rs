@@ -8,7 +8,42 @@ use wgpu_test::{
 
 pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
     vec.push(COPY_ALIGNMENT);
+    vec.push(MIXED_QUEUE_WRITES);
 }
+
+#[apply(gpu_test!)]
+static MIXED_QUEUE_WRITES: GpuTestConfiguration =
+    GpuTestConfiguration::new().run_async(|ctx| async move {
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            size: 65544,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            ..BUFFER_DESCRIPTOR
+        });
+        ctx.queue.write_buffer(&buffer, 0, &[1; 4]);
+        ctx.queue.write_buffer(&buffer, 0, &vec![2; 65540]);
+        ctx.queue.write_buffer(&buffer, 4, &vec![3; 65536]);
+        {
+            let mut view = ctx
+                .queue
+                .write_buffer_with(&buffer, 8, wgpu::BufferSize::new(8).unwrap())
+                .unwrap();
+            view.slice(..4).copy_from_slice(&[4; 4]);
+            view.slice(4..).copy_from_slice(&[5; 4]);
+        }
+        ctx.queue.submit([]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        ctx.async_poll(wgpu::PollType::wait_indefinitely())
+            .await
+            .unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        assert_eq!(&data[..4], &[2; 4]);
+        assert_eq!(&data[4..8], &[3; 4]);
+        assert_eq!(&data[8..12], &[4; 4]);
+        assert_eq!(&data[12..16], &[5; 4]);
+        assert!(data[16..65540].iter().all(|&byte| byte == 3));
+        assert_eq!(&data[65540..], &[0; 4]);
+    });
 
 fn try_copy(
     ctx: &wgpu_test::TestingContext,

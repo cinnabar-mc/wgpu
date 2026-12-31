@@ -55,6 +55,16 @@ fn skip_barrier_ignore_texture_flags(
     )
 }
 
+/// A whole-texture ordered use needs neither a barrier nor a state update.
+fn unchanged_ordered_use(
+    current: TextureUses,
+    start: TextureUses,
+    end: TextureUses,
+    ordered: TextureUses,
+) -> bool {
+    current != TextureUses::COMPLEX && current == end && skip_barrier(current, ordered, start)
+}
+
 impl ResourceUses for TextureUses {
     const EXCLUSIVE: Self = Self::EXCLUSIVE;
 
@@ -497,7 +507,7 @@ impl TextureTracker {
     pub(super) fn clear(&mut self) {
         self.start_set.clear();
         self.end_set.clear();
-        self.metadata.set_size(0);
+        self.metadata.clear();
         self.temp.clear();
     }
 
@@ -580,6 +590,16 @@ impl TextureTracker {
         for index in tracker.metadata.owned_indices() {
             self.tracker_assert_in_bounds(index);
             tracker.tracker_assert_in_bounds(index);
+            if self.metadata.contains(index)
+                && unchanged_ordered_use(
+                    self.end_set.simple[index],
+                    tracker.start_set.simple[index],
+                    tracker.end_set.simple[index],
+                    self.ordered_uses_mask,
+                )
+            {
+                continue;
+            }
             unsafe {
                 let texture_selector = &tracker.metadata.get_resource_unchecked(index).full_range;
                 insert_or_barrier_update(
@@ -621,6 +641,17 @@ impl TextureTracker {
         for index in scope.metadata.owned_indices() {
             self.tracker_assert_in_bounds(index);
             scope.tracker_assert_in_bounds(index);
+            let usage = scope.set.simple[index];
+            if self.metadata.contains(index)
+                && unchanged_ordered_use(
+                    self.end_set.simple[index],
+                    usage,
+                    usage,
+                    self.ordered_uses_mask,
+                )
+            {
+                continue;
+            }
             unsafe {
                 let texture_selector = &scope.metadata.get_resource_unchecked(index).full_range;
                 insert_or_barrier_update(
@@ -815,14 +846,12 @@ impl DeviceTextureTracker {
             // A stable ordered whole-image use needs neither a barrier nor an update.
             // Complex entries still require the subresource walk, even for equal tags.
             let current = self.current_state_set.simple[index];
-            if current != TextureUses::COMPLEX
-                && current == tracker.end_set.simple[index]
-                && skip_barrier(
-                    current,
-                    self.ordered_uses_mask,
-                    tracker.start_set.simple[index],
-                )
-            {
+            if unchanged_ordered_use(
+                current,
+                tracker.start_set.simple[index],
+                tracker.end_set.simple[index],
+                self.ordered_uses_mask,
+            ) {
                 continue;
             }
 
@@ -1650,4 +1679,16 @@ fn recycled_texture_tracker_forgets_subresources_and_preserves_write_barriers() 
         assert!(set.complex.is_empty());
         assert_eq!(set.simple[0], TextureUses::UNINITIALIZED);
     }
+}
+
+#[test]
+fn only_unchanged_ordered_whole_texture_uses_can_skip_tracking() {
+    let read = TextureUses::RESOURCE;
+    let write = TextureUses::COPY_DST;
+    let complex = TextureUses::COMPLEX;
+    assert!(unchanged_ordered_use(read, read, read, read));
+    assert!(!unchanged_ordered_use(read, read, write, read));
+    assert!(!unchanged_ordered_use(read, write, read, read));
+    assert!(!unchanged_ordered_use(write, write, write, read));
+    assert!(!unchanged_ordered_use(complex, complex, complex, complex));
 }

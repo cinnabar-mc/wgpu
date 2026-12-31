@@ -5,6 +5,15 @@ use core::ops::RangeBounds;
 
 use crate::{api::DeferredCommandBufferActions, *};
 
+/// A reusable raw recording and its command pool. Retain through GPU completion.
+#[cfg(wgpu_core)]
+#[derive(Debug)]
+pub struct ReusableRawCommandBuffer {
+    pub(crate) inner: wgc::device::queue::ReusableRawCommandBuffer,
+}
+#[cfg(all(wgpu_core, send_sync))]
+static_assertions::assert_impl_all!(ReusableRawCommandBuffer: Send, Sync);
+
 /// Handle to a command queue on a device.
 ///
 /// A `Queue` executes recorded [`CommandBuffer`] objects and provides convenience methods
@@ -20,6 +29,53 @@ pub struct Queue {
 static_assertions::assert_impl_all!(Queue: Send, Sync);
 
 crate::cmp::impl_eq_ord_hash_proxy!(Queue => .inner);
+
+#[cfg(all(test, feature = "noop", wgpu_core))]
+#[test]
+fn noop_rejects_reusable_recording() {
+    let (device, _queue) = Device::noop(&DeviceDescriptor::default());
+    // SAFETY: No commands are recorded.
+    let recording = unsafe {
+        device.create_reusable_raw_command_buffer::<hal::api::Noop>(None, |_| {
+            panic!("Noop must not invoke the recording callback")
+        })
+    };
+    assert!(recording.is_none());
+}
+
+#[cfg(all(test, feature = "noop", wgpu_core))]
+#[test]
+fn raw_submission_flushes_staged_writes_and_retires_encoders() {
+    let (device, queue) = Device::noop(&DeviceDescriptor::default());
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 65536,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    for byte in [17u8, 42] {
+        queue.write_buffer(&buffer, 0, &alloc::vec![byte; 65536]);
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        // SAFETY: The empty raw command stream references no resources.
+        unsafe {
+            encoder.as_hal_mut::<hal::api::Noop, _, _>(|raw| assert!(raw.is_some()));
+            queue
+                .submit_raw_for_surface([encoder.finish()], None)
+                .unwrap();
+        }
+        buffer
+            .slice(..)
+            .map_async(MapMode::Read, |result| result.unwrap());
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        assert!(buffer
+            .slice(..)
+            .get_mapped_range()
+            .unwrap()
+            .iter()
+            .all(|&value| value == byte));
+        buffer.unmap();
+    }
+}
 
 impl Queue {
     #[cfg(custom)]
@@ -291,6 +347,72 @@ impl Queue {
         actions.execute(&self.inner);
 
         index.map(|index| SubmissionIndex { index })
+    }
+
+    /// Submits command buffers encoded exclusively through `CommandEncoder::as_hal_mut`
+    /// (`EncodingApi::Raw`) with optional swapchain surface semaphore/fence synchronization,
+    /// bypassing `wgpu-core` command validation, memory initialization, and tracker merges.
+    ///
+    /// This method does not poll the device. Call [`Device::poll`] periodically to
+    /// retire submitted encoders and staged writes and to run completion callbacks.
+    ///
+    /// # Safety
+    /// - Every command buffer must have been encoded exclusively via `as_hal_mut` with valid
+    ///   backend resource states and barriers.
+    /// - Any referenced `surface_texture` must have been acquired from a live surface on this
+    ///   device and transitioned to its presentable layout by the submitted command buffers.
+    ///   Keep the acquired frame unpresented and undiscarded until submission returns.
+    /// - Supply the sole surface image used and fully initialize it. Keep other resources
+    ///   live through completion and restore their tracked states. Do not submit acceleration
+    ///   structure build notifications through this path.
+    #[cfg(wgpu_core)]
+    pub unsafe fn submit_raw_for_surface(
+        &self,
+        command_buffers: impl IntoIterator<Item = CommandBuffer>,
+        surface_texture: Option<&Texture>,
+    ) -> Option<SubmissionIndex> {
+        let queue = &self.inner.as_core_opt()?.wgpu_queue;
+        let surface = match surface_texture {
+            Some(texture) => Some(&texture.inner.as_core_opt()?.wgpu_texture),
+            None => None,
+        };
+        let mut actions = DeferredCommandBufferActions::default();
+        let mut buffers = smallvec::SmallVec::<[_; 4]>::new();
+        for buffer in command_buffers {
+            buffers.push(buffer.as_core()?);
+            actions.append(&mut buffer.actions.lock());
+        }
+        // SAFETY: The caller supplies raw commands and owns their resource transitions.
+        let index = unsafe { queue.submit_raw_for_surface(&buffers, surface) }?;
+        actions.execute(&self.inner);
+        Some(SubmissionIndex { index })
+    }
+
+    /// Submits a borrowed raw recording after staged writes, with surface synchronization
+    /// and fence tracking. The caller retains ownership of the recording.
+    ///
+    /// This method does not poll the device. Call [`Device::poll`] periodically to
+    /// retire staged writes and run completion callbacks.
+    ///
+    /// # Safety
+    /// Follow [`Self::submit_raw_for_surface`]. Keep the recording alive until GPU
+    /// completion of each submission. Vulkan permits resubmission while pending when
+    /// surface semaphores synchronize the reacquired image and the caller synchronizes
+    /// other conflicting resource accesses.
+    #[cfg(wgpu_core)]
+    pub unsafe fn submit_reusable_raw_for_surface(
+        &self,
+        command_buffer: &ReusableRawCommandBuffer,
+        surface_texture: Option<&Texture>,
+    ) -> Option<SubmissionIndex> {
+        let queue = &self.inner.as_core_opt()?.wgpu_queue;
+        let surface = match surface_texture {
+            Some(texture) => Some(&texture.inner.as_core_opt()?.wgpu_texture),
+            None => None,
+        };
+        let index =
+            unsafe { queue.submit_reusable_raw_for_surface(&command_buffer.inner, surface) }?;
+        Some(SubmissionIndex { index })
     }
 
     /// Gets the amount of nanoseconds each tick of a timestamp query represents.
