@@ -49,7 +49,18 @@ use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 #[derive(Clone, Copy)]
 enum SubmissionMode<'a> {
     Tracked,
-    Raw(Option<&'a Arc<Texture>>),
+    Raw(
+        Option<&'a Arc<Texture>>,
+        Option<&'a dyn hal::DynCommandBuffer>,
+    ),
+}
+
+/// A caller-retained recording. Drop the buffer before its pool, then the device.
+#[derive(Debug)]
+pub struct ReusableRawCommandBuffer {
+    buffer: Box<dyn hal::DynCommandBuffer>,
+    _encoder: Box<dyn hal::DynCommandEncoder>,
+    device: Arc<Device>,
 }
 
 pub struct Queue {
@@ -1726,8 +1737,8 @@ impl Queue {
         let mut callbacks = UserClosures::default();
 
         let res = 'error: {
-            if let SubmissionMode::Raw(surface) = mode {
-                if surface.is_some() && command_buffers.is_empty() {
+            if let SubmissionMode::Raw(surface, reusable) = mode {
+                if surface.is_some() && command_buffers.is_empty() && reusable.is_none() {
                     return Ok(None);
                 }
                 submission.executions = self.lock_life().take_encoder_storage();
@@ -2028,7 +2039,74 @@ impl Queue {
         command_buffers: &[Arc<CommandBuffer>],
         surface_texture: Option<&Arc<Texture>>,
     ) -> Option<SubmissionIndex> {
-        self.submit_mode(command_buffers, SubmissionMode::Raw(surface_texture))
+        self.submit_mode(command_buffers, SubmissionMode::Raw(surface_texture, None))
+    }
+
+    /// Records directly on a dedicated Vulkan pool without holding a snatch guard.
+    ///
+    /// # Safety
+    /// The callback must obey HAL recording rules and leave the encoder recording.
+    pub unsafe fn create_reusable_raw_command_buffer<A: hal::Api>(
+        &self,
+        label: Option<&str>,
+        record: impl FnOnce(&mut A::CommandEncoder) -> bool,
+    ) -> Option<ReusableRawCommandBuffer> {
+        #[cfg(not(vulkan))]
+        {
+            let _ = (label, record);
+            None
+        }
+        #[cfg(vulkan)]
+        {
+            use core::any::Any;
+            use hal::{CommandEncoder as _, Device as _};
+
+            if core::any::TypeId::of::<A>() != core::any::TypeId::of::<hal::api::Vulkan>() {
+                return None;
+            }
+            self.device.check_is_valid().ok()?;
+            let device = self
+                .device
+                .raw()
+                .as_any()
+                .downcast_ref::<hal::vulkan::Device>()?;
+            let queue = self.raw().as_any().downcast_ref::<hal::vulkan::Queue>()?;
+            let mut encoder = unsafe {
+                device.create_command_encoder(&hal::CommandEncoderDescriptor { label, queue })
+            }
+            .ok()?;
+            unsafe { encoder.begin_reusable_encoding(label) }.ok()?;
+            let any: &mut dyn Any = &mut encoder;
+            if !record(any.downcast_mut::<A::CommandEncoder>()?) {
+                unsafe { encoder.discard_encoding() };
+                return None;
+            }
+            let buffer = unsafe { encoder.end_encoding() }.ok()?;
+            Some(ReusableRawCommandBuffer {
+                buffer: Box::new(buffer),
+                _encoder: Box::new(encoder),
+                device: self.device.clone(),
+            })
+        }
+    }
+
+    /// Submits a borrowed recording after staged writes.
+    ///
+    /// # Safety
+    /// Uphold the raw submission contract and retain the recording through GPU
+    /// completion of each submission. Synchronize conflicting accesses across executions.
+    pub unsafe fn submit_reusable_raw_for_surface(
+        &self,
+        command_buffer: &ReusableRawCommandBuffer,
+        surface_texture: Option<&Arc<Texture>>,
+    ) -> Option<SubmissionIndex> {
+        if !Arc::ptr_eq(&self.device, &command_buffer.device) {
+            return None;
+        }
+        self.submit_mode(
+            &[],
+            SubmissionMode::Raw(surface_texture, Some(command_buffer.buffer.as_ref())),
+        )
     }
 
     fn submit_mode(
@@ -2169,10 +2247,14 @@ impl Queue {
             }
         }
         {
-            let hal_command_buffers = executions
+            let mut hal_command_buffers = executions
                 .iter()
                 .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
                 .collect::<SmallVec<[_; 8]>>();
+
+            if let SubmissionMode::Raw(_, Some(buffer)) = mode {
+                hal_command_buffers.push(buffer);
+            }
 
             let mut submit_surface_textures =
                 SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(
@@ -2198,7 +2280,7 @@ impl Queue {
             };
             result.map_err(|e| self.device.handle_hal_error(e))?;
 
-            if let SubmissionMode::Raw(Some(texture)) = mode {
+            if let SubmissionMode::Raw(Some(texture), _) = mode {
                 // The HAL batch already performed this transition. Publish it before
                 // another writer or present can observe the acquired image.
                 texture.initialization_status.write().mips[0].drain(0..1);

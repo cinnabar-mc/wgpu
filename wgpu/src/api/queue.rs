@@ -5,6 +5,15 @@ use core::ops::RangeBounds;
 
 use crate::{api::DeferredCommandBufferActions, *};
 
+/// A reusable raw recording and its command pool. Retain through GPU completion.
+#[cfg(wgpu_core)]
+#[derive(Debug)]
+pub struct ReusableRawCommandBuffer {
+    pub(crate) inner: wgc::device::queue::ReusableRawCommandBuffer,
+}
+#[cfg(all(wgpu_core, send_sync))]
+static_assertions::assert_impl_all!(ReusableRawCommandBuffer: Send, Sync);
+
 /// Handle to a command queue on a device.
 ///
 /// A `Queue` executes recorded [`CommandBuffer`] objects and provides convenience methods
@@ -20,6 +29,19 @@ pub struct Queue {
 static_assertions::assert_impl_all!(Queue: Send, Sync);
 
 crate::cmp::impl_eq_ord_hash_proxy!(Queue => .inner);
+
+#[cfg(all(test, feature = "noop", wgpu_core))]
+#[test]
+fn noop_rejects_reusable_recording() {
+    let (device, _queue) = Device::noop(&DeviceDescriptor::default());
+    // SAFETY: No commands are recorded.
+    let recording = unsafe {
+        device.create_reusable_raw_command_buffer::<hal::api::Noop>(None, |_| {
+            panic!("Noop must not invoke the recording callback")
+        })
+    };
+    assert!(recording.is_none());
+}
 
 #[cfg(all(test, feature = "noop", wgpu_core))]
 #[test]
@@ -336,6 +358,7 @@ impl Queue {
     ///   backend resource states and barriers.
     /// - Any referenced `surface_texture` must have been acquired from a live surface on this
     ///   device and transitioned to its presentable layout by the submitted command buffers.
+    ///   Keep the acquired frame unpresented and undiscarded until submission returns.
     /// - Supply the sole surface image used and fully initialize it. Keep other resources
     ///   live through completion and restore their tracked states. Do not submit acceleration
     ///   structure build notifications through this path.
@@ -343,11 +366,11 @@ impl Queue {
     pub unsafe fn submit_raw_for_surface(
         &self,
         command_buffers: impl IntoIterator<Item = CommandBuffer>,
-        surface_texture: Option<&SurfaceTexture>,
+        surface_texture: Option<&Texture>,
     ) -> Option<SubmissionIndex> {
         let queue = &self.inner.as_core_opt()?.wgpu_queue;
         let surface = match surface_texture {
-            Some(frame) => Some(&frame.texture.inner.as_core_opt()?.wgpu_texture),
+            Some(texture) => Some(&texture.inner.as_core_opt()?.wgpu_texture),
             None => None,
         };
         let mut actions = DeferredCommandBufferActions::default();
@@ -359,6 +382,30 @@ impl Queue {
         // SAFETY: The caller supplies raw commands and owns their resource transitions.
         let index = unsafe { queue.submit_raw_for_surface(&buffers, surface) }?;
         actions.execute(&self.inner);
+        Some(SubmissionIndex { index })
+    }
+
+    /// Submits a borrowed raw recording after staged writes, with surface synchronization
+    /// and fence tracking. The caller retains ownership of the recording.
+    ///
+    /// # Safety
+    /// Follow [`Self::submit_raw_for_surface`]. Keep the recording alive until GPU
+    /// completion of each submission. Vulkan permits resubmission while pending when
+    /// surface semaphores synchronize the reacquired image and the caller synchronizes
+    /// other conflicting resource accesses.
+    #[cfg(wgpu_core)]
+    pub unsafe fn submit_reusable_raw_for_surface(
+        &self,
+        command_buffer: &ReusableRawCommandBuffer,
+        surface_texture: Option<&Texture>,
+    ) -> Option<SubmissionIndex> {
+        let queue = &self.inner.as_core_opt()?.wgpu_queue;
+        let surface = match surface_texture {
+            Some(texture) => Some(&texture.inner.as_core_opt()?.wgpu_texture),
+            None => None,
+        };
+        let index =
+            unsafe { queue.submit_reusable_raw_for_surface(&command_buffer.inner, surface) }?;
         Some(SubmissionIndex { index })
     }
 

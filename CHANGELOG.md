@@ -46,6 +46,8 @@ Bottom level categories:
 
 #### General
 
+- Record reusable Vulkan HAL commands with `Device::create_reusable_raw_command_buffer` and submit them with `Queue::submit_reusable_raw_for_surface`. Both raw submit methods accept an optional borrowed `Texture` for surface synchronization.
+
 - Borrow native render pipelines, compute pipelines and bind groups through `as_hal`.
 
 - Add surface APIs for querying NVIDIA Reflex support, pacing frames, recording latency markers and reading frame timings. Use `Surface::reflex_handle` to share these operations without keeping the window alive.

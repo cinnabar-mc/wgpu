@@ -857,6 +857,25 @@ impl Device {
         unsafe { device.as_hal::<A>() }
     }
 
+    /// Records reusable raw HAL commands. Returns None on unsupported backends
+    /// (currently only Vulkan supports reuse), recording failure, or callback rejection.
+    ///
+    /// # Safety
+    /// Follow HAL recording rules and leave the encoder recording. Keep referenced
+    /// resources alive and in the expected states for each execution. Vulkan permits
+    /// simultaneous use when surface semaphores synchronize the swapchain image
+    /// and the caller synchronizes other conflicting resource accesses.
+    #[cfg(wgpu_core)]
+    pub unsafe fn create_reusable_raw_command_buffer<A: hal::Api>(
+        &self,
+        label: Option<&str>,
+        record: impl FnOnce(&mut A::CommandEncoder) -> bool,
+    ) -> Option<ReusableRawCommandBuffer> {
+        let queue = self.inner.as_core_opt()?.wgpu_device.get_queue()?;
+        let inner = unsafe { queue.create_reusable_raw_command_buffer::<A>(label, record) }?;
+        Some(ReusableRawCommandBuffer { inner })
+    }
+
     /// Destroy this device.
     ///
     /// Panics if there is any [`BufferView`] or [`BufferViewMut`] alive.
