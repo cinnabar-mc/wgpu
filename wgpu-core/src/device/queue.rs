@@ -46,6 +46,12 @@ use crate::{
 };
 use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
+#[derive(Clone, Copy)]
+enum SubmissionMode<'a> {
+    Tracked,
+    Raw(Option<&'a Arc<Texture>>),
+}
+
 pub struct Queue {
     raw: Box<dyn hal::DynQueue>,
     pub(crate) pending_writes: Mutex<PendingWrites>,
@@ -351,6 +357,20 @@ pub(crate) struct EncoderInFlight {
 }
 
 impl EncoderInFlight {
+    /// Keep the encoder and its resources together through fence retirement.
+    fn from_baked(baked: crate::command::BakedCommands) -> Self {
+        EncoderInFlight {
+            inner: baked.encoder,
+            trackers: baked.trackers,
+            temp_resources: baked.temp_resources,
+            _indirect_draw_validation_resources: baked.indirect_draw_validation_resources,
+            pending_buffers: FastHashMap::default(),
+            pending_textures: FastHashMap::default(),
+            pending_blas_s: FastHashMap::default(),
+            _pending_shader_binding_data: Vec::new(),
+        }
+    }
+
     /// Reset the HAL encoder before releasing the resources it referenced.
     pub(super) fn retire(self) {
         if self.inner.api != crate::command::EncodingApi::InternalUse {
@@ -871,7 +891,8 @@ impl<'a> PendingSubmission<'a> {
         self,
         pending_writes: MutexGuard<'a, PendingWrites>,
     ) -> Result<SubmissionResult<'a>, DeviceError> {
-        self.queue.submit_pending_submission(pending_writes, self)
+        self.queue
+            .submit_pending_submission(pending_writes, self, SubmissionMode::Tracked)
     }
 }
 
@@ -1686,7 +1707,8 @@ impl Queue {
     fn submit_inner(
         &self,
         command_buffers: &[Arc<CommandBuffer>],
-    ) -> Result<SubmissionIndex, Box<(Option<SubmissionIndex>, QueueSubmitError)>> {
+        mode: SubmissionMode<'_>,
+    ) -> Result<Option<SubmissionIndex>, Box<(Option<SubmissionIndex>, QueueSubmitError)>> {
         profiling::scope!("Queue::submit");
         api_log!("Queue::submit");
 
@@ -1704,12 +1726,42 @@ impl Queue {
         let mut callbacks = UserClosures::default();
 
         let res = 'error: {
-            let mut baked_command_buffers =
-                SmallVec::<[_; 1]>::with_capacity(command_buffers.len());
-
-            if !command_buffers.is_empty() {
+            if let SubmissionMode::Raw(surface) = mode {
+                if surface.is_some() && command_buffers.is_empty() {
+                    return Ok(None);
+                }
+                submission.executions = self.lock_life().take_encoder_storage();
+                for buffer in command_buffers {
+                    if !Arc::ptr_eq(&buffer.device, &self.device) {
+                        return Ok(None);
+                    }
+                    let data = match buffer.take_finished() {
+                        Ok(data) => data,
+                        Err(e) => break 'error Err(e.into()),
+                    };
+                    if data.encoder.api != crate::command::EncodingApi::Raw {
+                        return Ok(None);
+                    }
+                    submission
+                        .executions
+                        .push(EncoderInFlight::from_baked(data.into_baked_commands()));
+                }
+                if let Some(texture) = surface {
+                    if !Arc::ptr_eq(&texture.device, &self.device)
+                        || !matches!(
+                            texture.try_inner(&submission.snatch_guard),
+                            Ok(TextureInner::Surface { .. })
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    submission.surface_textures.insert(texture);
+                }
+                lose_device_on_error = true;
+            } else if !command_buffers.is_empty() {
                 profiling::scope!("prepare");
-
+                let mut baked_command_buffers =
+                    SmallVec::<[_; 1]>::with_capacity(command_buffers.len());
                 let mut first_error = None;
 
                 // We are required to invalidate all command buffers in both the success and
@@ -1896,26 +1948,19 @@ impl Queue {
                     }
 
                     // done
-                    submission.executions.push(EncoderInFlight {
-                        inner: baked.encoder,
-                        trackers: baked.trackers,
-                        temp_resources: baked.temp_resources,
-                        _indirect_draw_validation_resources: baked
-                            .indirect_draw_validation_resources,
-                        pending_buffers: FastHashMap::default(),
-                        pending_textures: FastHashMap::default(),
-                        pending_blas_s: FastHashMap::default(),
-                        _pending_shader_binding_data: Vec::new(),
-                    });
+                    submission
+                        .executions
+                        .push(EncoderInFlight::from_baked(baked));
                 }
             }
 
             let pending_writes = self.pending_writes.lock();
 
-            let SubmissionResult { snatch_guard } = match submission.submit(pending_writes) {
-                Ok(result) => result,
-                Err(e) => break 'error Err(e.into()),
-            };
+            let SubmissionResult { snatch_guard } =
+                match self.submit_pending_submission(pending_writes, submission, mode) {
+                    Ok(result) => result,
+                    Err(e) => break 'error Err(e.into()),
+                };
             successfully_submitted = true;
 
             profiling::scope!("cleanup");
@@ -1965,12 +2010,34 @@ impl Queue {
 
         api_log!("Queue::submit returned submit index {submit_index}");
 
-        Ok(submit_index)
+        Ok(Some(submit_index))
     }
 
     pub fn submit(&self, command_buffers: &[Arc<CommandBuffer>]) -> Option<SubmissionIndex> {
-        match self.submit_inner(command_buffers) {
-            Ok(submit_index) => Some(submit_index),
+        self.submit_mode(command_buffers, SubmissionMode::Tracked)
+    }
+
+    /// Submit finished HAL commands without replaying WebGPU tracking or initialization.
+    ///
+    /// # Safety
+    /// Keep referenced resources live through completion and restore tracked states.
+    /// The supplied surface must be the only acquired image used, fully initialized
+    /// and transitioned to PRESENT by this batch. Raw AS build tracking is unsupported.
+    pub unsafe fn submit_raw_for_surface(
+        &self,
+        command_buffers: &[Arc<CommandBuffer>],
+        surface_texture: Option<&Arc<Texture>>,
+    ) -> Option<SubmissionIndex> {
+        self.submit_mode(command_buffers, SubmissionMode::Raw(surface_texture))
+    }
+
+    fn submit_mode(
+        &self,
+        command_buffers: &[Arc<CommandBuffer>],
+        mode: SubmissionMode<'_>,
+    ) -> Option<SubmissionIndex> {
+        match self.submit_inner(command_buffers, mode) {
+            Ok(submit_index) => submit_index,
             Err(e) => {
                 let (submit_index, e) = *e;
                 self.device
@@ -2043,6 +2110,7 @@ impl Queue {
         &self,
         mut pending_writes: MutexGuard<'_, PendingWrites>,
         prepared: PendingSubmission<'a>,
+        mode: SubmissionMode<'_>,
     ) -> Result<SubmissionResult<'a>, DeviceError> {
         let PendingSubmission {
             queue: _,
@@ -2053,50 +2121,52 @@ impl Queue {
             index: submit_index,
         } = prepared;
 
-        let mut written_surfaces = SurfaceTextures::default();
-        for texture in pending_writes.dst_textures.values() {
-            match texture.try_inner(&snatch_guard) {
-                Ok(TextureInner::Native { .. }) => {}
-                Ok(TextureInner::Surface { .. }) => {
-                    surface_textures.insert(texture);
-                    written_surfaces.insert(texture);
+        if pending_writes.is_recording || matches!(mode, SubmissionMode::Tracked) {
+            let mut written_surfaces = SurfaceTextures::default();
+            for texture in pending_writes.dst_textures.values() {
+                match texture.try_inner(&snatch_guard) {
+                    Ok(TextureInner::Native { .. }) => {}
+                    Ok(TextureInner::Surface { .. }) => {
+                        surface_textures.insert(texture);
+                        written_surfaces.insert(texture);
+                    }
+                    // The texture must not have been destroyed when its usage here was
+                    // encoded. If it was destroyed after that, then it was transferred
+                    // to `pending_writes.temp_resources` at the time of destruction, so
+                    // we are still okay to use it.
+                    Err(InvalidOrDestroyedResourceError::DestroyedResource(_)) => {}
+                    Err(InvalidOrDestroyedResourceError::InvalidResource(_)) => {
+                        unreachable!()
+                    }
                 }
-                // The texture must not have been destroyed when its usage here was
-                // encoded. If it was destroyed after that, then it was transferred
-                // to `pending_writes.temp_resources` at the time of destruction, so
-                // we are still okay to use it.
-                Err(InvalidOrDestroyedResourceError::DestroyedResource(_)) => {}
-                Err(InvalidOrDestroyedResourceError::InvalidResource(_)) => {
-                    unreachable!()
+            }
+
+            if !written_surfaces.0.is_empty() {
+                let mut trackers = self.device.trackers.lock();
+                let barriers = trackers
+                    .textures
+                    .present_barriers(&written_surfaces.0, &snatch_guard);
+                if !barriers.is_empty() {
+                    unsafe {
+                        pending_writes
+                            .command_encoder
+                            .transition_textures(&barriers)
+                    };
                 }
             }
-        }
 
-        if !written_surfaces.0.is_empty() {
-            let mut trackers = self.device.trackers.lock();
-            let barriers = trackers
-                .textures
-                .present_barriers(&written_surfaces.0, &snatch_guard);
-            if !barriers.is_empty() {
-                unsafe {
-                    pending_writes
-                        .command_encoder
-                        .transition_textures(&barriers)
-                };
+            match pending_writes.pre_submit(
+                &self.device.command_allocator,
+                &self.device,
+                self,
+                &snatch_guard,
+            ) {
+                Ok(Some(pending_execution)) => {
+                    executions.insert(0, pending_execution);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
-        }
-
-        match pending_writes.pre_submit(
-            &self.device.command_allocator,
-            &self.device,
-            self,
-            &snatch_guard,
-        ) {
-            Ok(Some(pending_execution)) => {
-                executions.insert(0, pending_execution);
-            }
-            Ok(None) => {}
-            Err(e) => return Err(e),
         }
         {
             let hal_command_buffers = executions
@@ -2127,6 +2197,17 @@ impl Queue {
                 }
             };
             result.map_err(|e| self.device.handle_hal_error(e))?;
+
+            if let SubmissionMode::Raw(Some(texture)) = mode {
+                // The HAL batch already performed this transition. Publish it before
+                // another writer or present can observe the acquired image.
+                texture.initialization_status.write().mips[0].drain(0..1);
+                drop(self.device.trackers.lock().textures.set_single(
+                    texture,
+                    texture.full_range.clone(),
+                    wgt::TextureUses::PRESENT,
+                ));
+            }
 
             // Submissions must have strictly increasing indices, so we must hold the
             // command index guard until we have submitted, to prevent another submission

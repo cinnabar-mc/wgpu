@@ -21,6 +21,40 @@ static_assertions::assert_impl_all!(Queue: Send, Sync);
 
 crate::cmp::impl_eq_ord_hash_proxy!(Queue => .inner);
 
+#[cfg(all(test, feature = "noop", wgpu_core))]
+#[test]
+fn raw_submission_flushes_staged_writes_and_retires_encoders() {
+    let (device, queue) = Device::noop(&DeviceDescriptor::default());
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 65536,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    for byte in [17u8, 42] {
+        queue.write_buffer(&buffer, 0, &alloc::vec![byte; 65536]);
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        // SAFETY: The empty raw command stream references no resources.
+        unsafe {
+            encoder.as_hal_mut::<hal::api::Noop, _, _>(|raw| assert!(raw.is_some()));
+            queue
+                .submit_raw_for_surface([encoder.finish()], None)
+                .unwrap();
+        }
+        buffer
+            .slice(..)
+            .map_async(MapMode::Read, |result| result.unwrap());
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        assert!(buffer
+            .slice(..)
+            .get_mapped_range()
+            .unwrap()
+            .iter()
+            .all(|&value| value == byte));
+        buffer.unmap();
+    }
+}
+
 impl Queue {
     #[cfg(custom)]
     /// Returns custom implementation of Queue (if custom backend and is internally T)
@@ -291,6 +325,41 @@ impl Queue {
         actions.execute(&self.inner);
 
         index.map(|index| SubmissionIndex { index })
+    }
+
+    /// Submits command buffers encoded exclusively through `CommandEncoder::as_hal_mut`
+    /// (`EncodingApi::Raw`) with optional swapchain surface semaphore/fence synchronization,
+    /// bypassing `wgpu-core` command validation, memory initialization, and tracker merges.
+    ///
+    /// # Safety
+    /// - Every command buffer must have been encoded exclusively via `as_hal_mut` with valid
+    ///   backend resource states and barriers.
+    /// - Any referenced `surface_texture` must have been acquired from a live surface on this
+    ///   device and transitioned to its presentable layout by the submitted command buffers.
+    /// - Supply the sole surface image used and fully initialize it. Keep other resources
+    ///   live through completion and restore their tracked states. Do not submit acceleration
+    ///   structure build notifications through this path.
+    #[cfg(wgpu_core)]
+    pub unsafe fn submit_raw_for_surface(
+        &self,
+        command_buffers: impl IntoIterator<Item = CommandBuffer>,
+        surface_texture: Option<&SurfaceTexture>,
+    ) -> Option<SubmissionIndex> {
+        let queue = &self.inner.as_core_opt()?.wgpu_queue;
+        let surface = match surface_texture {
+            Some(frame) => Some(&frame.texture.inner.as_core_opt()?.wgpu_texture),
+            None => None,
+        };
+        let mut actions = DeferredCommandBufferActions::default();
+        let mut buffers = smallvec::SmallVec::<[_; 4]>::new();
+        for buffer in command_buffers {
+            buffers.push(buffer.as_core()?);
+            actions.append(&mut buffer.actions.lock());
+        }
+        // SAFETY: The caller supplies raw commands and owns their resource transitions.
+        let index = unsafe { queue.submit_raw_for_surface(&buffers, surface) }?;
+        actions.execute(&self.inner);
+        Some(SubmissionIndex { index })
     }
 
     /// Gets the amount of nanoseconds each tick of a timestamp query represents.
