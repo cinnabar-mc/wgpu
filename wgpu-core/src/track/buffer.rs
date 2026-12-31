@@ -672,22 +672,15 @@ impl DeviceBufferTracker {
         for index in tracker.metadata.owned_indices() {
             self.tracker_assert_in_bounds(index);
 
-            let start_state_provider = BufferStateProvider::Indirect {
-                state: &tracker.start,
-            };
-            let end_state_provider = BufferStateProvider::Indirect {
-                state: &tracker.end,
-            };
-            unsafe {
-                barrier(
-                    &mut self.current_states,
-                    index,
-                    start_state_provider,
-                    &mut self.temp,
-                    self.ordered_uses_mask,
-                )
-            };
-            unsafe { update(&mut self.current_states, index, end_state_provider) };
+            let current = &mut self.current_states[index];
+            let start = tracker.start[index];
+            let end = tracker.end[index];
+            if let Some(transition) = transition(index, *current, start, self.ordered_uses_mask) {
+                self.temp.push(transition);
+            } else if start == end {
+                continue;
+            }
+            *current = end;
         }
 
         self.temp.drain(..).map(|pending| {
@@ -793,18 +786,24 @@ unsafe fn barrier(
     let current_state = unsafe { *current_states.get_unchecked(index) };
     let new_state = unsafe { state_provider.get_state(index) };
 
-    if skip_barrier(current_state, ordered_uses_mask, new_state) {
-        return;
+    if let Some(transition) = transition(index, current_state, new_state, ordered_uses_mask) {
+        barriers.push(transition);
     }
+}
 
-    barriers.push(PendingTransition {
+/// Equal unordered writes still require a memory barrier.
+#[inline]
+fn transition(
+    index: usize,
+    from: BufferUses,
+    to: BufferUses,
+    ordered_uses_mask: BufferUses,
+) -> Option<PendingTransition<BufferUses>> {
+    (!skip_barrier(from, ordered_uses_mask, to)).then_some(PendingTransition {
         id: index as _,
         selector: (),
-        usage: hal::StateTransition {
-            from: current_state,
-            to: new_state,
-        },
-    });
+        usage: hal::StateTransition { from, to },
+    })
 }
 
 #[inline(always)]

@@ -960,6 +960,7 @@ impl Surface {
     unsafe fn unconfigure_raw(&self, device: &Device) {
         if let Some(surface) = self.raw(device.backend()) {
             let _command_indices = device.command_indices.write();
+            let _queue = device.raw_queue_lock.lock();
             unsafe { surface.unconfigure(device.raw()) };
         }
     }
@@ -1071,8 +1072,7 @@ impl Surface {
             (previous_device, user_callbacks) = self.take_presentation(&mut presentation);
 
             let surface_raw = self.raw(device.backend()).unwrap();
-            // `command_indices` serializes these calls with other queue
-            // operations. For the same device, hold it across both calls.
+            // Keep the raw queue exclusive across same-device unconfigure/configure.
             let result = {
                 let same_device = match previous_device {
                     Some(previous_device) if Arc::ptr_eq(&previous_device, device) => true,
@@ -1083,6 +1083,7 @@ impl Surface {
                     None => false,
                 };
                 let _command_indices = device.command_indices.write();
+                let _queue = device.raw_queue_lock.lock();
                 if same_device {
                     unsafe { surface_raw.unconfigure(device.raw()) };
                 }

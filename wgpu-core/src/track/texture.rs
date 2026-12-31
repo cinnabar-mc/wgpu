@@ -333,13 +333,6 @@ impl TextureUsageScope {
         self.ordered_uses_mask = ordered_uses_mask;
     }
 
-    /// Returns true if the tracker owns no resources.
-    ///
-    /// This is a O(n) operation.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.metadata.is_empty()
-    }
-
     /// Merge the list of texture states in the given usage scope into this UsageScope.
     ///
     /// If any of the resulting states is invalid, stops the merge and returns a usage
@@ -819,6 +812,20 @@ impl DeviceTextureTracker {
         for index in tracker.metadata.owned_indices() {
             self.tracker_assert_in_bounds(index);
 
+            // A stable ordered whole-image use needs neither a barrier nor an update.
+            // Complex entries still require the subresource walk, even for equal tags.
+            let current = self.current_state_set.simple[index];
+            if current != TextureUses::COMPLEX
+                && current == tracker.end_set.simple[index]
+                && skip_barrier(
+                    current,
+                    self.ordered_uses_mask,
+                    tracker.start_set.simple[index],
+                )
+            {
+                continue;
+            }
+
             let start_state_provider = TextureStateProvider::TextureSet {
                 set: &tracker.start_set,
             };
@@ -851,43 +858,21 @@ impl DeviceTextureTracker {
         })
     }
 
-    /// Sets the given state for all textures in the given UsageScope.
-    ///
-    /// If a transition is needed to get the textures into the needed state,
-    /// those transitions are returned.
-    pub fn set_from_usage_scope_and_drain_transitions<'a, 'b: 'a>(
-        &'a mut self,
-        scope: &'a TextureUsageScope,
-        snatch_guard: &'b SnatchGuard<'b>,
-    ) -> impl Iterator<Item = TextureBarrier<'a, dyn hal::DynTexture>> {
-        for index in scope.metadata.owned_indices() {
-            self.tracker_assert_in_bounds(index);
-
-            let start_state_provider = TextureStateProvider::TextureSet { set: &scope.set };
-            unsafe {
-                let texture_selector = &scope.metadata.get_resource_unchecked(index).full_range;
-                barrier(
-                    texture_selector,
-                    &self.current_state_set,
-                    index,
-                    start_state_provider.clone(),
-                    &mut self.temp,
-                    self.ordered_uses_mask,
-                );
-                update(
-                    texture_selector,
-                    &mut self.current_state_set,
-                    index,
-                    start_state_provider,
-                );
-            }
+    /// Transition the submitted drawables without allocating a device-sized usage scope.
+    pub fn present_barriers<'a>(
+        &mut self,
+        surfaces: &'a [Arc<Texture>],
+        snatch_guard: &'a SnatchGuard<'_>,
+    ) -> smallvec::SmallVec<[TextureBarrier<'a, dyn hal::DynTexture>; 2]> {
+        let mut barriers = smallvec::SmallVec::new();
+        for texture in surfaces {
+            let raw = texture.try_raw(snatch_guard).unwrap();
+            barriers.extend(
+                self.set_single(texture, texture.full_range.clone(), TextureUses::PRESENT)
+                    .map(|pending| pending.into_hal(raw)),
+            );
         }
-
-        self.temp.drain(..).map(|pending| {
-            let tex = unsafe { scope.metadata.get_resource_unchecked(pending.id as _) };
-            let tex = tex.try_raw(snatch_guard).unwrap();
-            pending.into_hal(tex)
-        })
+        barriers
     }
 }
 

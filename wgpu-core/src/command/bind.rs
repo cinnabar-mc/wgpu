@@ -273,6 +273,11 @@ impl Binder {
         self.update_offsets(index, offsets);
     }
 
+    /// Reusing an assigned group with equal offsets preserves pending layout invalidations.
+    pub(super) fn offsets_match(&self, index: usize, offsets: &[wgt::DynamicOffset]) -> bool {
+        self.payloads[index].dynamic_offsets.as_slice() == offsets
+    }
+
     /// Mark this slot for rebinding without disturbing pending layout changes.
     pub(super) fn update_offsets(&mut self, index: usize, offsets: &[wgt::DynamicOffset]) {
         let payload = &mut self.payloads[index];
@@ -396,7 +401,9 @@ fn offset_updates_preserve_earlier_layout_rebinds() {
     binder.update_offsets(2, &[1, 2, 3, 4, 5]);
     assert_eq!(binder.take_rebind_mask(), Binder::ALL_GROUPS & !1);
     binder.update_offsets(2, &[9]);
-    assert_eq!(binder.payloads[2].dynamic_offsets.as_slice(), &[9]);
+    assert!(binder.offsets_match(2, &[9]));
+    assert!(!binder.offsets_match(2, &[9, 0]));
+    assert!(!binder.offsets_match(2, &[8]));
     assert_eq!(binder.take_rebind_mask(), 1 << 2);
     assert_eq!(binder.take_rebind_mask(), 0);
     binder.reset();

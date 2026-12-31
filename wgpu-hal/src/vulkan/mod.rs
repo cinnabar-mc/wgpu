@@ -65,7 +65,6 @@ use core::{
 use arrayvec::ArrayVec;
 use ash::{ext, khr, vk};
 use bytemuck::{Pod, Zeroable};
-use hashbrown::HashSet;
 use smallvec::SmallVec;
 use wgpu_sync::{Mutex, RwLock};
 
@@ -1687,44 +1686,19 @@ impl crate::Queue for Queue {
         let mut wait_semaphores = SemaphoreList::new(SemaphoreListMode::Wait);
         let mut signal_semaphores = SemaphoreList::new(SemaphoreListMode::Signal);
 
-        // Assert that we will not deadlock as we try to lock each `SurfaceTexture`'s
-        // metadata.
-        //
-        // The documentation for [`wgpu_hal::Queue::submit`] requires that
-        // `surface_textures` must not contain duplicates, so simply iterating over
-        // the slice and locking each one should be fine.
-        debug_assert!(
-            {
-                let mut check = HashSet::with_capacity(surface_textures.len());
-                // We compare the Box by pointer, as Eq isn't well defined for SurfaceSemaphores.
-                for st in surface_textures {
-                    let ptr: *const () = <*const _>::cast(&*st.metadata);
-                    check.insert(ptr as usize);
-                }
-                check.len() == surface_textures.len()
-            },
-            "More than one surface texture is being used from the same swapchain. This will cause a deadlock in release."
-        );
-
-        let locked_swapchain_semaphores = surface_textures
-            .iter()
-            .map(|st| st.metadata.get_semaphore_guard())
-            .collect::<SmallVec<[_; 2]>>();
-
-        for mut semaphores in locked_swapchain_semaphores {
-            semaphores.set_used_fence_value(signal_value);
-
-            // If we're the first submission to operate on this image, wait on
-            // its acquire semaphore, to make sure the presentation engine is
-            // done with it.
-            if let Some(sem) = semaphores.get_acquire_wait_semaphore() {
-                wait_semaphores.push_wait(sem, vk::PipelineStageFlags::TOP_OF_PIPE);
+        // Queue::submit requires unique surface textures. Each image owns its sync
+        // state, so prepare one pair at a time without allocating boxed lock guards.
+        for (index, texture) in surface_textures.iter().enumerate() {
+            debug_assert!(!surface_textures[..index]
+                .iter()
+                .any(|other| core::ptr::addr_eq(&*other.metadata, &*texture.metadata)));
+            let (wait, signal) = texture
+                .metadata
+                .submission_semaphores(&self.device, signal_value)?;
+            if let Some(wait) = wait {
+                wait_semaphores.push_wait(wait, vk::PipelineStageFlags::TOP_OF_PIPE);
             }
-
-            // Get a semaphore to signal when we're done writing to this surface
-            // image. Presentation of this image will wait for this.
-            let signal_semaphore = semaphores.get_submit_signal_semaphore(&self.device)?;
-            signal_semaphores.push_signal(signal_semaphore);
+            signal_semaphores.push_signal(signal);
         }
 
         let mut guard = self.signal_semaphores.lock();

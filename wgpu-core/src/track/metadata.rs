@@ -53,13 +53,6 @@ impl<T: Clone> ResourceMetadata<T> {
         });
     }
 
-    /// Returns true if the tracker owns no resources.
-    ///
-    /// This is a O(n) operation.
-    pub(super) fn is_empty(&self) -> bool {
-        !self.owned.any()
-    }
-
     /// Returns true if the set contains the resource with the given index.
     pub(super) fn contains(&self, index: usize) -> bool {
         self.owned.get(index).unwrap_or(false)

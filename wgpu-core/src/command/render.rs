@@ -2838,12 +2838,6 @@ fn set_index_buffer(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::set_index_buffer {}", buffer.error_ident());
 
-    state
-        .pass
-        .scope
-        .buffers
-        .merge_single(&buffer, wgt::BufferUses::INDEX)?;
-
     buffer.same_device(device)?;
 
     buffer.check_usage(BufferUsages::INDEX)?;
@@ -2866,6 +2860,11 @@ fn set_index_buffer(
     {
         return Ok(());
     }
+    state
+        .pass
+        .scope
+        .buffers
+        .merge_single(&buffer, wgt::BufferUses::INDEX)?;
     let raw = buffer.try_raw(state.pass.base.snatch_guard)?;
 
     state.prepared = None;

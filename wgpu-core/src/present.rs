@@ -494,7 +494,7 @@ impl Queue {
             let damage_rects = damage_rects
                 .iter()
                 .filter_map(|rect| rect.intersect(&surface_rect))
-                .collect::<Vec<_>>();
+                .collect::<smallvec::SmallVec<[_; 4]>>();
 
             (texture, damage_rects)
         };
@@ -518,10 +518,9 @@ impl Queue {
             Some(resource::TextureInner::Surface { raw }) => {
                 let raw_surface = surface.raw(device.backend()).unwrap();
                 let raw_queue = self.raw();
-                // [`wgpu_hal::Queue::present`] requires the queue to be synchronized with submit calls and
-                // other present calls. Locking command indices prevents submits which must increment the
-                // submission index, and by `write`ing prevents other present calls.
-                let _command_indices = device.command_indices.write();
+                // Present has no submission index. Poll can check device validity while
+                // the driver owns the queue, including during the Reflex markers.
+                let _queue = device.raw_queue_lock.lock();
                 let reflex_frame_id = reflex_frame_id.filter(|&id| id != 0);
                 let mark = |marker| {
                     if let Some(frame_id) = reflex_frame_id {

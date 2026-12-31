@@ -13,8 +13,8 @@ use crate::resource::{
 use crate::track::{ResourceUsageCompatibilityError, UsageScope};
 use crate::{api_log, binding_model};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::str;
+use smallvec::SmallVec;
 use thiserror::Error;
 use wgt::DynamicOffset;
 
@@ -33,7 +33,7 @@ pub struct MissingPipeline;
 
 #[derive(Debug, Default)]
 pub(crate) struct ImmediateState {
-    pub(crate) immediates: Vec<u32>,
+    pub(crate) immediates: SmallVec<[u32; 16]>,
     pub(crate) immediates_dirty: bool,
     /// A bitmask, tracking which 4-byte slots have been written via `set_immediates`.
     /// Checked against the pipeline's required slots before each draw call.
@@ -169,6 +169,9 @@ where
         // Changing offsets does not change the group's resources. Its first
         // assignment already retained them and merged the render usage scope.
         if state.binder.is_assigned(index as usize, &bind_group) {
+            if state.binder.offsets_match(index as usize, offsets) {
+                return Ok(());
+            }
             bind_group.validate_dynamic_bindings(index, offsets)?;
             state.binder.update_offsets(index as usize, offsets);
             return Ok(());
