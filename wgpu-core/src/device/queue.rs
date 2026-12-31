@@ -46,29 +46,6 @@ use crate::{
 };
 use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
-enum BufferUpload<'a> {
-    Staged(&'a FlushedStagingBuffer),
-    #[cfg(vulkan)]
-    Inline(&'a [u8]),
-}
-
-#[cfg(any(vulkan, test))]
-fn update_fits(offset: u64, size: u64) -> bool {
-    (1..=65536).contains(&size)
-        && size.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT)
-        && offset.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT)
-}
-
-#[test]
-fn update_requires_whole_words_within_vulkan_limit() {
-    assert!(update_fits(4, 4));
-    assert!(update_fits(0, 65536));
-    assert!(!update_fits(0, 65540));
-    assert!(!update_fits(0, 0));
-    assert!(!update_fits(2, 4));
-    assert!(!update_fits(4, 6));
-}
-
 pub struct Queue {
     raw: Box<dyn hal::DynQueue>,
     pub(crate) pending_writes: Mutex<PendingWrites>,
@@ -901,19 +878,6 @@ impl<'a> PendingSubmission<'a> {
 //TODO: move out common parts of write_xxx.
 
 impl Queue {
-    /// Whether a validated write can use command-buffer storage.
-    pub fn supports_inline_write(&self, offset: u64, size: u64) -> bool {
-        #[cfg(vulkan)]
-        {
-            update_fits(offset, size) && self.device.raw().as_any().is::<hal::vulkan::Device>()
-        }
-        #[cfg(not(vulkan))]
-        {
-            let _ = (offset, size);
-            false
-        }
-    }
-
     pub(crate) fn write_buffer_inner(
         &self,
         buffer: Arc<Buffer>,
@@ -956,18 +920,6 @@ impl Queue {
             log::trace!("Ignoring write_buffer of size 0");
             return Ok(());
         };
-
-        #[cfg(vulkan)]
-        if self.supports_inline_write(buffer_offset, data_size.get()) {
-            let guard = self.device.snatchable_lock.read();
-            return self.record_buffer_upload(
-                &guard,
-                &mut self.pending_writes.lock(),
-                BufferUpload::Inline(data),
-                buffer,
-                buffer_offset,
-            );
-        }
 
         let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
 
@@ -1102,13 +1054,7 @@ impl Queue {
         buffer: Arc<Buffer>,
         offset: u64,
     ) -> Result<(), QueueWriteError> {
-        let result = self.record_buffer_upload(
-            guard,
-            pending,
-            BufferUpload::Staged(&staging),
-            buffer,
-            offset,
-        );
+        let result = self.record_buffer_upload(guard, pending, &staging, buffer, offset);
         if result.is_ok() && self.device.backend() == wgt::Backend::Dx12 {
             pending.consume_temp(TempResource::StagingBuffer(staging));
         } else {
@@ -1122,7 +1068,7 @@ impl Queue {
         &self,
         snatch_guard: &SnatchGuard,
         pending_writes: &mut PendingWrites,
-        upload: BufferUpload<'_>,
+        staging: &FlushedStagingBuffer,
         buffer: Arc<Buffer>,
         buffer_offset: u64,
     ) -> Result<(), QueueWriteError> {
@@ -1130,11 +1076,7 @@ impl Queue {
 
         self.same_device_as(buffer.as_ref())?;
         let dst_raw = buffer.try_raw(snatch_guard)?;
-        let size = match &upload {
-            BufferUpload::Staged(staging) => staging.size.get(),
-            #[cfg(vulkan)]
-            BufferUpload::Inline(data) => data.len() as u64,
-        };
+        let size = staging.size.get();
         self.validate_write_buffer_impl(&buffer, buffer_offset, size)?;
         let transition = self
             .device
@@ -1142,10 +1084,10 @@ impl Queue {
             .lock()
             .buffers
             .set_single(&buffer, wgt::BufferUses::COPY_DST);
-        // An inline update or DX12 upload can transition at the point of use,
+        // A DX12 upload can transition at the point of use,
         // without opening a second command buffer for the batch.
         let dx12 = self.device.backend() == wgt::Backend::Dx12;
-        let transition = if !dx12 && matches!(upload, BufferUpload::Staged(_)) {
+        let transition = if !dx12 {
             pending_writes.hoist_buffer_barrier(&buffer, transition)
         } else {
             transition
@@ -1158,47 +1100,28 @@ impl Queue {
                 buffer: dst_raw,
                 usage: t.usage,
             });
-            match upload {
-                BufferUpload::Staged(staging) => {
-                    if dx12 {
-                        let src = hal::BufferBarrier {
-                            buffer: staging.raw(),
-                            usage: hal::StateTransition {
-                                from: wgt::BufferUses::MAP_WRITE,
-                                to: wgt::BufferUses::COPY_SRC,
-                            },
-                        };
-                        if let Some(dst) = dst {
-                            encoder.transition_buffers(&[src, dst]);
-                        } else {
-                            encoder.transition_buffers(&[src]);
-                        }
-                    } else if let Some(dst) = dst {
-                        encoder.transition_buffers(&[dst]);
-                    }
-                    let region = hal::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: buffer_offset,
-                        size: staging.size,
-                    };
-                    encoder.copy_buffer_to_buffer(staging.raw(), dst_raw, &[region]);
+            if dx12 {
+                let src = hal::BufferBarrier {
+                    buffer: staging.raw(),
+                    usage: hal::StateTransition {
+                        from: wgt::BufferUses::MAP_WRITE,
+                        to: wgt::BufferUses::COPY_SRC,
+                    },
+                };
+                if let Some(dst) = dst {
+                    encoder.transition_buffers(&[src, dst]);
+                } else {
+                    encoder.transition_buffers(&[src]);
                 }
-                #[cfg(vulkan)]
-                BufferUpload::Inline(data) => {
-                    if let Some(dst) = dst {
-                        encoder.transition_buffers(&[dst]);
-                    }
-                    let vk = encoder
-                        .as_any_mut()
-                        .downcast_mut::<hal::vulkan::CommandEncoder>()
-                        .unwrap();
-                    vk.update_buffer(
-                        dst_raw.as_any().downcast_ref().unwrap(),
-                        buffer_offset,
-                        data,
-                    );
-                }
+            } else if let Some(dst) = dst {
+                encoder.transition_buffers(&[dst]);
             }
+            let region = hal::BufferCopy {
+                src_offset: 0,
+                dst_offset: buffer_offset,
+                size: staging.size,
+            };
+            encoder.copy_buffer_to_buffer(staging.raw(), dst_raw, &[region]);
         }
 
         pending_writes.insert_buffer(&buffer);
@@ -1874,6 +1797,7 @@ impl Queue {
                 //    everything to device loss, just in case.
                 lose_device_on_error = true;
 
+                submission.executions = self.lock_life().take_encoder_storage();
                 // Note: locking the trackers has to be done after the storages
                 let mut trackers = self.device.trackers.lock();
 

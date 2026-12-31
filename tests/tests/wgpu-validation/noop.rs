@@ -58,6 +58,37 @@ fn device_and_buffers() {
 }
 
 #[test]
+fn passive_poll_delivers_work_and_device_loss_callbacks() {
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(AtomicBool::new(false));
+    let work = done.clone();
+    queue.on_submitted_work_done(move || work.store(true, Relaxed));
+    let loss = lost.clone();
+    device.set_device_lost_callback(move |reason, _| {
+        assert_eq!(reason, wgpu::DeviceLostReason::Destroyed);
+        assert!(!loss.swap(true, Relaxed));
+    });
+    device.poll(wgpu::PollType::Poll).unwrap();
+    assert!(done.load(Relaxed));
+    assert!(!lost.load(Relaxed));
+    device.destroy();
+    device.poll(wgpu::PollType::Poll).unwrap();
+    assert!(lost.load(Relaxed));
+    device.poll(wgpu::PollType::Poll).unwrap();
+}
+
+#[test]
+fn hal_guard_keeps_pipeline_layout_alive() {
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let layout = device.create_pipeline_layout(&Default::default());
+    // SAFETY: Only borrow the resource through the guard.
+    let guard = unsafe { layout.as_hal::<wgpu::hal::api::Noop>() }.unwrap();
+    drop(layout);
+    let _raw = &*guard;
+}
+
+#[test]
 fn hal_guard_keeps_compute_pipeline_alive() {
     let (device, _queue) = wgpu::Device::noop(&Default::default());
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

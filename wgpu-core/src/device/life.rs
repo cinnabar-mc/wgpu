@@ -191,6 +191,7 @@ pub(crate) struct LifetimeTracker {
     /// `LifetimeTracker::triage_submissions`. Lots of methods contribute data
     /// to particular entries.
     active: Vec<ActiveSubmission>,
+    spare_encoders: Vec<EncoderInFlight>,
 
     /// Buffers the user has asked us to map, and which are not used by any
     /// queue submission still in flight.
@@ -211,6 +212,7 @@ impl LifetimeTracker {
     pub fn new() -> Self {
         Self {
             active: Vec::new(),
+            spare_encoders: Vec::new(),
             ready_to_map: Vec::new(),
             ready_to_compact: Vec::new(),
             work_done_closures: SmallVec::new(),
@@ -220,6 +222,11 @@ impl LifetimeTracker {
     /// Return true if there are no queue submissions still in flight.
     pub fn queue_empty(&self) -> bool {
         self.active.is_empty()
+    }
+
+    /// Reuse only storage from a submission whose encoders have retired.
+    pub(super) fn take_encoder_storage(&mut self) -> Vec<EncoderInFlight> {
+        core::mem::take(&mut self.spare_encoders)
     }
 
     /// Start tracking resources associated with a new queue submission.
@@ -347,14 +354,17 @@ impl LifetimeTracker {
         let done_count = self.active.partition_point(|a| a.index <= last_done);
 
         let mut work_done_closures: SmallVec<_> = self.work_done_closures.drain(..).collect();
-        for a in self.active.drain(..done_count) {
+        for mut a in self.active.drain(..done_count) {
             self.ready_to_map.extend(a.mapped);
             self.ready_to_compact.extend(a.compact_read_back);
-            for encoder in a.encoders {
+            for encoder in a.encoders.drain(..) {
                 // This involves actually decrementing the ref count of all command buffer
                 // resources, so can be _very_ expensive.
                 profiling::scope!("drop command buffer trackers");
                 encoder.retire();
+            }
+            if a.encoders.capacity() > self.spare_encoders.capacity() {
+                self.spare_encoders = a.encoders;
             }
             work_done_closures.extend(a.work_done_closures);
         }
@@ -442,6 +452,19 @@ impl LifetimeTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_storage_is_reusable_only_after_completion() {
+        let mut tracker = LifetimeTracker::new();
+        tracker.track_submission(5, Vec::with_capacity(2));
+        assert!(tracker.triage_submissions(4).is_empty());
+        assert_eq!(tracker.take_encoder_storage().capacity(), 0);
+        assert!(tracker.triage_submissions(5).is_empty());
+        let storage = tracker.take_encoder_storage();
+        assert!(storage.is_empty());
+        assert!(storage.capacity() >= 2);
+        assert_eq!(tracker.take_encoder_storage().capacity(), 0);
+    }
 
     #[test]
     fn poll_without_progress_still_returns_unattached_callbacks() {

@@ -1085,8 +1085,6 @@ impl CommandEncoder {
         cmd_buf_data: &mut CommandBufferMutable,
     ) -> Result<(), CommandEncoderError> {
         device.check_is_valid()?;
-        let snatch_guard = device.snatchable_lock.read();
-        let mut debug_scope_depth = 0;
 
         if cmd_buf_data.encoder.api == EncodingApi::Raw {
             // Should have panicked on the first call that switched APIs,
@@ -1105,6 +1103,14 @@ impl CommandEncoder {
                     .collect(),
             );
         }
+
+        // Raw commands were recorded directly. Only replay needs resource access.
+        if commands.is_empty() {
+            cmd_buf_data.encoder.close_if_open()?;
+            return Ok(());
+        }
+        let snatch_guard = device.snatchable_lock.read();
+        let mut debug_scope_depth = 0;
 
         // Records each pass so its barriers can precede it in the same raw command buffer.
         // Taken from the device's pool when the first pass is encoded.

@@ -2993,15 +2993,31 @@ fn set_blend_constant(state: &mut State, color: &Color) {
 fn set_stencil_reference(state: &mut State, value: u32) {
     api_log!("RenderPass::set_stencil_reference {value}");
 
-    state.stencil_reference = value;
-    if state
-        .pipeline_flags
-        .contains(PipelineFlags::STENCIL_REFERENCE)
-    {
+    if update_stencil_reference(&mut state.stencil_reference, value, state.pipeline_flags) {
         unsafe {
             state.pass.base.raw_encoder.set_stencil_reference(value);
         }
     }
+}
+
+/// Remember changes even when only a later pipeline will consume the reference.
+fn update_stencil_reference(current: &mut u32, value: u32, flags: PipelineFlags) -> bool {
+    core::mem::replace(current, value) != value && flags.contains(PipelineFlags::STENCIL_REFERENCE)
+}
+
+#[test]
+fn stencil_changes_are_remembered_until_pipeline_bind() {
+    let mut current = 0;
+    let enabled = PipelineFlags::STENCIL_REFERENCE;
+    assert!(!update_stencil_reference(
+        &mut current,
+        7,
+        PipelineFlags::empty()
+    ));
+    assert_eq!(current, 7);
+    assert!(!update_stencil_reference(&mut current, 7, enabled));
+    assert!(update_stencil_reference(&mut current, 0, enabled));
+    assert_eq!(current, 0);
 }
 
 fn set_viewport(

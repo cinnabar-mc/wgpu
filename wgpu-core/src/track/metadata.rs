@@ -30,13 +30,18 @@ impl<T: Clone> ResourceMetadata<T> {
     }
 
     pub(super) fn set_size(&mut self, size: usize) {
-        self.resources.resize(size, None);
+        if size < self.owned.len() || size > self.resources.len() {
+            self.resources.resize(size, None);
+        }
         resize_bitvec(&mut self.owned, size);
     }
 
     pub(super) fn clear(&mut self) {
-        self.resources.clear();
-        self.owned.fill(false);
+        // Drop only occupied slots. Sparse trackers can span the device's entire ID range.
+        for index in iterate_bitvec_indices(&self.owned) {
+            self.resources[index] = None;
+        }
+        self.owned.truncate(0);
     }
 
     /// Ensures a given index is in bounds for all arrays and does
@@ -214,4 +219,23 @@ fn sparse_indices_survive_shrinking_and_reuse() {
     resize_bitvec(&mut owned, 0);
     resize_bitvec(&mut owned, 2 * bits + 3);
     assert!(iterate_bitvec_indices(&owned).next().is_none());
+}
+
+#[test]
+fn clearing_sparse_metadata_releases_occupied_slots_and_allows_reuse() {
+    use alloc::sync::Arc;
+    let mut metadata = ResourceMetadata::new();
+    let resource = Arc::new(());
+    for size in [4097, 3, 4097] {
+        metadata.set_size(size);
+        // SAFETY: both slots are within the new size.
+        unsafe {
+            metadata.insert(0, resource.clone());
+            metadata.insert(size - 1, resource.clone());
+        }
+        assert_eq!(Arc::strong_count(&resource), 3);
+        metadata.clear();
+        assert_eq!(Arc::strong_count(&resource), 1);
+        assert!(metadata.owned_indices().next().is_none());
+    }
 }

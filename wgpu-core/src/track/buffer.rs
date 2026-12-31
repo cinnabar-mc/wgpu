@@ -329,7 +329,9 @@ impl BufferTracker {
 
     /// Reset both ends and discard pending transitions before reuse.
     pub(super) fn clear(&mut self) {
-        self.set_size(0);
+        self.start.clear();
+        self.end.clear();
+        self.metadata.clear();
         self.temp.clear();
     }
 
@@ -552,19 +554,14 @@ impl BufferTracker {
             return;
         }
 
-        let update_state_provider =
-            end_state_provider.unwrap_or_else(|| start_state_provider.clone());
-        unsafe {
-            barrier(
-                &mut self.end,
-                index,
-                start_state_provider,
-                &mut self.temp,
-                self.ordered_uses_mask,
-            )
-        };
-
-        unsafe { update(&mut self.end, index, update_state_provider) };
+        let start = unsafe { start_state_provider.get_state(index) };
+        let current = &mut self.end[index];
+        if let Some(pending) = transition(index, *current, start, self.ordered_uses_mask) {
+            self.temp.push(pending);
+        } else if end_state_provider.is_none() {
+            return;
+        }
+        *current = end_state_provider.map_or(start, |end| unsafe { end.get_state(index) });
     }
 }
 
@@ -642,22 +639,10 @@ impl DeviceBufferTracker {
 
         self.tracker_assert_in_bounds(index);
 
-        let start_state_provider = BufferStateProvider::Direct { state };
-
-        unsafe {
-            barrier(
-                &mut self.current_states,
-                index,
-                start_state_provider.clone(),
-                &mut self.temp,
-                self.ordered_uses_mask,
-            )
-        };
-        unsafe { update(&mut self.current_states, index, start_state_provider) };
-
-        strict_assert!(self.temp.len() <= 1);
-
-        self.temp.pop()
+        let current = &mut self.current_states[index];
+        let pending = transition(index, *current, state, self.ordered_uses_mask)?;
+        *current = state;
+        Some(pending)
     }
 
     /// Sets the given state for all buffers in the given tracker.
@@ -775,22 +760,6 @@ unsafe fn merge(
     Ok(())
 }
 
-#[inline(always)]
-unsafe fn barrier(
-    current_states: &mut [BufferUses],
-    index: usize,
-    state_provider: BufferStateProvider<'_>,
-    barriers: &mut Vec<PendingTransition<BufferUses>>,
-    ordered_uses_mask: BufferUses,
-) {
-    let current_state = unsafe { *current_states.get_unchecked(index) };
-    let new_state = unsafe { state_provider.get_state(index) };
-
-    if let Some(transition) = transition(index, current_state, new_state, ordered_uses_mask) {
-        barriers.push(transition);
-    }
-}
-
 /// Equal unordered writes still require a memory barrier.
 #[inline]
 fn transition(
@@ -806,48 +775,29 @@ fn transition(
     })
 }
 
-#[inline(always)]
-unsafe fn update(
-    current_states: &mut [BufferUses],
-    index: usize,
-    state_provider: BufferStateProvider<'_>,
-) {
-    let current_state = unsafe { current_states.get_unchecked_mut(index) };
-    let new_state = unsafe { state_provider.get_state(index) };
-
-    *current_state = new_state;
-}
-
 #[test]
 fn recycled_tracker_preserves_ordering_and_discards_pending_barriers() {
     let read = BufferUses::STORAGE_READ_ONLY;
     let write = BufferUses::STORAGE_READ_WRITE;
     let mut tracker = BufferTracker::new(read);
-    let transition = |tracker: &mut BufferTracker, from, to| {
+    let record = |tracker: &mut BufferTracker, from, to| {
         tracker.end[0] = from;
-        // SAFETY: slot zero was sized by the caller and the source is direct.
-        unsafe {
-            barrier(
-                &mut tracker.end,
-                0,
-                BufferStateProvider::Direct { state: to },
-                &mut tracker.temp,
-                tracker.ordered_uses_mask,
-            );
+        if let Some(pending) = transition(0, tracker.end[0], to, tracker.ordered_uses_mask) {
+            tracker.temp.push(pending);
         }
     };
     tracker.set_size(1);
-    transition(&mut tracker, read, write);
+    record(&mut tracker, read, write);
     assert_eq!(tracker.temp.len(), 1);
     let capacity = tracker.temp.capacity();
     tracker.clear();
     tracker.set_size(1);
     assert_eq!(tracker.temp.capacity(), capacity);
     assert!(tracker.used_resources().next().is_none());
-    transition(&mut tracker, read, read);
+    record(&mut tracker, read, read);
     assert!(tracker.temp.is_empty());
-    transition(&mut tracker, write, write);
-    transition(&mut tracker, write, read);
+    record(&mut tracker, write, write);
+    record(&mut tracker, write, read);
     assert_eq!(tracker.temp.len(), 2);
     assert_eq!(tracker.temp[1].usage.from, write);
     assert_eq!(tracker.temp[1].usage.to, read);

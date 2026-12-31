@@ -197,6 +197,16 @@ impl crate::binding_model::BindGroup {
     }
 }
 
+impl crate::binding_model::PipelineLayout {
+    /// # Safety
+    /// The handle must remain owned by wgpu. Observe HAL lifetime and synchronization rules.
+    pub unsafe fn as_hal<A: hal::Api>(
+        self: Arc<Self>,
+    ) -> Option<impl Deref<Target = A::PipelineLayout>> {
+        SimpleResourceGuard::new(self, |layout| layout.raw().ok()?.as_any().downcast_ref())
+    }
+}
+
 impl crate::pipeline::RenderPipeline {
     /// # Safety
     /// The handle must remain owned by wgpu. Observe HAL lifetime and synchronization rules.

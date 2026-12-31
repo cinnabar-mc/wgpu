@@ -64,26 +64,14 @@ pub type PollType = wgt::PollType<SubmissionIndex>;
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(PollType: Send, Sync);
 
-/// A write-only view into temporary upload storage.
+/// A write-only view into a staging buffer.
 ///
 /// This type is what [`Queue::write_buffer_with()`] returns.
 pub struct QueueWriteBufferView {
     queue: Queue,
     buffer: Buffer,
     offset: BufferAddress,
-    inner: WriteStorage,
-}
-
-#[cfg(wgpu_core)]
-const INLINE_WRITE_BYTES: usize = 128;
-
-enum WriteStorage {
-    Staged(ManuallyDrop<dispatch::DispatchQueueWriteBuffer>),
-    #[cfg(wgpu_core)]
-    Inline {
-        bytes: [u8; INLINE_WRITE_BYTES],
-        len: usize,
-    },
+    inner: ManuallyDrop<dispatch::DispatchQueueWriteBuffer>,
 }
 #[cfg(send_sync)]
 static_assertions::assert_impl_all!(QueueWriteBufferView: Send, Sync);
@@ -92,11 +80,7 @@ impl QueueWriteBufferView {
     #[cfg(custom)]
     /// Returns custom implementation of QueueWriteBufferView (if custom backend and is internally T)
     pub fn as_custom<T: custom::QueueWriteBufferInterface>(&self) -> Option<&T> {
-        match &self.inner {
-            WriteStorage::Staged(staging) => staging.as_custom(),
-            #[cfg(wgpu_core)]
-            WriteStorage::Inline { .. } => None,
-        }
+        self.inner.as_custom()
     }
 }
 
@@ -111,19 +95,12 @@ impl fmt::Debug for QueueWriteBufferView {
 
 impl Drop for QueueWriteBufferView {
     fn drop(&mut self) {
-        match &mut self.inner {
-            WriteStorage::Staged(staging) => self.queue.inner.write_staging_buffer(
-                &self.buffer.inner,
-                self.offset,
-                // SAFETY: Drop takes the staging buffer exactly once.
-                unsafe { ManuallyDrop::take(staging) },
-            ),
-            #[cfg(wgpu_core)]
-            WriteStorage::Inline { bytes, len } => {
-                self.queue
-                    .write_buffer(&self.buffer, self.offset, &bytes[..*len])
-            }
-        }
+        self.queue
+            .inner
+            .write_staging_buffer(&self.buffer.inner, self.offset, unsafe {
+                // SAFETY: We are in drop
+                ManuallyDrop::take(&mut self.inner)
+            });
     }
 }
 
@@ -131,11 +108,7 @@ impl Drop for QueueWriteBufferView {
 impl QueueWriteBufferView {
     /// Returns the length of this view; the number of bytes to be written.
     pub fn len(&self) -> usize {
-        match &self.inner {
-            WriteStorage::Staged(staging) => staging.len(),
-            #[cfg(wgpu_core)]
-            WriteStorage::Inline { len, .. } => *len,
-        }
+        self.inner.len()
     }
 
     /// Returns `true` if the view has a length of 0.
@@ -147,13 +120,10 @@ impl QueueWriteBufferView {
     ///
     /// `.slice(..)` can be used to access the whole data.
     pub fn slice<'a, S: RangeBounds<usize>>(&'a mut self, bounds: S) -> WriteOnly<'a, [u8]> {
-        let slice = match &mut self.inner {
-            // SAFETY: This view exclusively owns the write mapping.
-            WriteStorage::Staged(staging) => unsafe { staging.write_slice() },
-            #[cfg(wgpu_core)]
-            WriteStorage::Inline { bytes, len } => WriteOnly::from(&mut bytes[..*len]),
-        };
-        slice.into_slice(bounds)
+        // SAFETY:
+        // * this is a write mapping
+        // * function signature ensures no aliasing
+        unsafe { self.inner.write_slice() }.into_slice(bounds)
     }
 
     /// Copies all elements from src into `self`.
@@ -202,15 +172,14 @@ impl Queue {
     ///   there will likely be no difference, since the compiler will be able to
     ///   optimize out unnecessary copies regardless.
     ///
-    /// * Vulkan can record small writes directly into the command buffer.
-    ///   On native platforms, both methods can reuse staging buffers after their
+    /// * On native platforms, both methods can reuse staging buffers after their
     ///   submissions finish. If no suitable buffer is available, the queue allocates
     ///   one. For more control over reuse, see [`StagingBelt`](crate::util::StagingBelt).
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
         self.inner.write_buffer(&buffer.inner, offset, data);
     }
 
-    /// Prepares to write data to a buffer using temporary upload storage.
+    /// Prepares to write data to a buffer via a mapped staging buffer.
     ///
     /// This operation returns a [`QueueWriteBufferView`], which
     ///
@@ -249,29 +218,12 @@ impl Queue {
         profiling::scope!("Queue::write_buffer_with");
         self.inner
             .validate_write_buffer(&buffer.inner, offset, size)?;
-        #[cfg(wgpu_core)]
-        if size.get() <= INLINE_WRITE_BYTES as u64
-            && self
-                .inner
-                .as_core_opt()
-                .is_some_and(|q| q.wgpu_queue.supports_inline_write(offset, size.get()))
-        {
-            return Some(QueueWriteBufferView {
-                queue: self.clone(),
-                buffer: buffer.clone(),
-                offset,
-                inner: WriteStorage::Inline {
-                    bytes: [0; INLINE_WRITE_BYTES],
-                    len: size.get() as usize,
-                },
-            });
-        }
         let staging_buffer = self.inner.create_staging_buffer(size)?;
         Some(QueueWriteBufferView {
             queue: self.clone(),
             buffer: buffer.clone(),
             offset,
-            inner: WriteStorage::Staged(ManuallyDrop::new(staging_buffer)),
+            inner: ManuallyDrop::new(staging_buffer),
         })
     }
 
