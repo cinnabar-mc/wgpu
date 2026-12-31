@@ -27,6 +27,16 @@ impl BindGroup {
 
 #[cfg(wgpu_core)]
 impl BindGroup {
+    /// Borrows the native bind group if the backend matches and the resource is valid.
+    /// The guard holds the device read lock. Drop it before destroying resources.
+    /// # Safety
+    /// Respect the HAL synchronization and lifetime rules. Do not destroy the handle.
+    pub unsafe fn as_hal<A: hal::Api>(
+        &self,
+    ) -> Option<impl core::ops::Deref<Target = A::BindGroup>> {
+        unsafe { self.as_core()?.as_hal::<A>() }
+    }
+
     /// Create a new bind group of wgpu from a wgpu-core bind group.
     ///
     /// # Arguments

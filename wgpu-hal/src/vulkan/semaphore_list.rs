@@ -51,6 +51,13 @@ pub struct SemaphoreList {
 }
 
 impl SemaphoreList {
+    /// Reset the parallel arrays while retaining spill capacity.
+    pub fn clear(&mut self) {
+        self.semaphores.clear();
+        self.values.clear();
+        self.stage_masks.clear();
+    }
+
     pub fn new(mode: SemaphoreListMode) -> Self {
         Self {
             mode,
@@ -230,6 +237,30 @@ impl SemaphoreList {
 pub enum SemaphoreType {
     Binary(vk::Semaphore),
     Timeline(vk::Semaphore, u64),
+}
+
+#[test]
+fn reused_wait_list_drops_timeline_values_and_stages() {
+    let mut waits = SemaphoreList::new(SemaphoreListMode::Wait);
+    for value in 0..9 {
+        waits.push_wait(
+            SemaphoreType::Timeline(vk::Semaphore::null(), value),
+            vk::PipelineStageFlags::TRANSFER,
+        );
+    }
+    let capacity = waits.semaphores.capacity();
+    waits.clear();
+    waits.push_wait(
+        SemaphoreType::Binary(vk::Semaphore::null()),
+        vk::PipelineStageFlags::TOP_OF_PIPE,
+    );
+    assert_eq!(waits.semaphores.capacity(), capacity);
+    assert_eq!(waits.semaphores.len(), 1);
+    assert!(waits.values.is_empty());
+    assert_eq!(
+        waits.stage_masks.as_slice(),
+        &[vk::PipelineStageFlags::TOP_OF_PIPE]
+    );
 }
 
 #[test]

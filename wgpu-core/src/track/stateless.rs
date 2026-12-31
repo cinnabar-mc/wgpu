@@ -72,6 +72,17 @@ impl<T> StatelessTracker<T> {
         self.resources.clear();
     }
 
+    /// Retain a borrowed resource once across adjacent uses.
+    pub(crate) fn retain(&mut self, resource: &Arc<T>) {
+        if !self
+            .resources
+            .last()
+            .is_some_and(|last| Arc::ptr_eq(last, resource))
+        {
+            self.resources.push(resource.clone());
+        }
+    }
+
     /// Inserts a single resource into the resource tracker.
     ///
     /// Returns a reference to the newly inserted resource.
@@ -89,6 +100,21 @@ impl<'a, T> IntoIterator for &'a StatelessTracker<T> {
     fn into_iter(self) -> Self::IntoIter {
         self.resources.iter()
     }
+}
+
+#[test]
+fn adjacent_references_keep_one_owner_and_clear_releases_it() {
+    let mut tracker = StatelessTracker::new();
+    let a = Arc::new(1);
+    let b = Arc::new(1);
+    tracker.retain(&a);
+    tracker.retain(&a);
+    tracker.retain(&b);
+    assert_eq!(Arc::strong_count(&a), 2);
+    assert_eq!(Arc::strong_count(&b), 2);
+    tracker.clear();
+    assert_eq!(Arc::strong_count(&a), 1);
+    assert_eq!(Arc::strong_count(&b), 1);
 }
 
 #[test]

@@ -1,6 +1,22 @@
 //! Tests of [`wgpu::CommandEncoder`] and related.
 
 #[test]
+fn submit_raw_between_regular_encoders() {
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let mut before = device.create_command_encoder(&Default::default());
+    drop(before.begin_compute_pass(&Default::default()));
+    let mut raw = device.create_command_encoder(&Default::default());
+    // SAFETY: The callback neither accesses resources nor ends recording.
+    unsafe {
+        raw.as_hal_mut::<wgpu_hal::api::Noop, _, _>(|encoder| assert!(encoder.is_some()));
+    }
+    let mut after = device.create_command_encoder(&Default::default());
+    drop(after.begin_compute_pass(&Default::default()));
+    queue.submit([before.finish(), raw.finish(), after.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+}
+
+#[test]
 fn as_hal() {
     // Sanity-test that the raw encoding API isn't completely broken.
 

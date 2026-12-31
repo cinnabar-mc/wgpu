@@ -46,6 +46,23 @@ use crate::{
 };
 use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
+#[derive(Clone, Copy)]
+enum SubmissionMode<'a> {
+    Tracked,
+    Raw(
+        Option<&'a Arc<Texture>>,
+        Option<&'a dyn hal::DynCommandBuffer>,
+    ),
+}
+
+/// A caller-retained recording. Drop the buffer before its pool, then the device.
+#[derive(Debug)]
+pub struct ReusableRawCommandBuffer {
+    buffer: Box<dyn hal::DynCommandBuffer>,
+    _encoder: Box<dyn hal::DynCommandEncoder>,
+    device: Arc<Device>,
+}
+
 pub struct Queue {
     raw: Box<dyn hal::DynQueue>,
     pub(crate) pending_writes: Mutex<PendingWrites>,
@@ -249,7 +266,11 @@ impl Queue {
         life_tracker.handle_mapping(snatch_guard, &mut closures);
         closures.blas_compact_ready = life_tracker.handle_compact_read_back();
 
-        (closures, life_tracker.queue_empty())
+        let last_successful = self
+            .device
+            .last_successful_submission_index
+            .load(Ordering::Acquire);
+        (closures, life_tracker.queue_empty(last_successful))
     }
 }
 
@@ -351,6 +372,20 @@ pub(crate) struct EncoderInFlight {
 }
 
 impl EncoderInFlight {
+    /// Keep the encoder and its resources together through fence retirement.
+    fn from_baked(baked: crate::command::BakedCommands) -> Self {
+        EncoderInFlight {
+            inner: baked.encoder,
+            trackers: baked.trackers,
+            temp_resources: baked.temp_resources,
+            _indirect_draw_validation_resources: baked.indirect_draw_validation_resources,
+            pending_buffers: FastHashMap::default(),
+            pending_textures: FastHashMap::default(),
+            pending_blas_s: FastHashMap::default(),
+            _pending_shader_binding_data: Vec::new(),
+        }
+    }
+
     /// Reset the HAL encoder before releasing the resources it referenced.
     pub(super) fn retire(self) {
         if self.inner.api != crate::command::EncodingApi::InternalUse {
@@ -461,7 +496,8 @@ impl PendingWrites {
 
     pub fn insert_buffer(&mut self, buffer: &Arc<Buffer>) {
         self.dst_buffers
-            .insert(buffer.tracker_index(), buffer.clone());
+            .entry(buffer.tracker_index())
+            .or_insert_with(|| buffer.clone());
     }
 
     pub fn insert_texture(&mut self, texture: &Arc<Texture>) {
@@ -565,19 +601,21 @@ impl PendingWrites {
         Ok(())
     }
 
-    /// Record every transition this batch of writes needs as a single barrier,
+    /// Record the remaining hoisted transitions as a single barrier,
     /// into a command buffer placed ahead of the one holding the batch's
     /// copies.
     ///
-    /// Returns the staging buffers whose transitions were recorded. The caller
-    /// is responsible for keeping them alive until the submission completes.
+    /// Transfer staging ownership to the encoder until submission completes.
     fn record_hoisted_barriers(
         &mut self,
         encoder: &mut EncoderInFlight,
         snatch_guard: &SnatchGuard,
-    ) -> Result<Vec<FlushedStagingBuffer>, DeviceError> {
-        let staging_buffers = mem::take(&mut self.hoisted_staging_buffers);
-        let buffer_barriers = mem::take(&mut self.hoisted_buffer_barriers);
+    ) -> Result<(), DeviceError> {
+        if self.hoisted_staging_buffers.is_empty() && self.hoisted_buffer_barriers.is_empty() {
+            return Ok(());
+        }
+        let mut staging_buffers = mem::take(&mut self.hoisted_staging_buffers);
+        let mut buffer_barriers = mem::take(&mut self.hoisted_buffer_barriers);
 
         let barriers = staging_buffers
             .iter()
@@ -607,7 +645,13 @@ impl PendingWrites {
         }
 
         drop(barriers);
-        Ok(staging_buffers)
+        buffer_barriers.clear();
+        encoder
+            .temp_resources
+            .extend(staging_buffers.drain(..).map(TempResource::StagingBuffer));
+        self.hoisted_staging_buffers = staging_buffers;
+        self.hoisted_buffer_barriers = buffer_barriers;
+        Ok(())
     }
 
     fn pre_submit(
@@ -651,10 +695,7 @@ impl PendingWrites {
                 _pending_shader_binding_data: pending_shader_binding_data,
             };
 
-            let staging_buffers = self.record_hoisted_barriers(&mut encoder, snatch_guard)?;
-            encoder
-                .temp_resources
-                .extend(staging_buffers.into_iter().map(TempResource::StagingBuffer));
+            self.record_hoisted_barriers(&mut encoder, snatch_guard)?;
 
             Ok(Some(encoder))
         } else {
@@ -865,7 +906,8 @@ impl<'a> PendingSubmission<'a> {
         self,
         pending_writes: MutexGuard<'a, PendingWrites>,
     ) -> Result<SubmissionResult<'a>, DeviceError> {
-        self.queue.submit_pending_submission(pending_writes, self)
+        self.queue
+            .submit_pending_submission(pending_writes, self, SubmissionMode::Tracked)
     }
 }
 
@@ -915,9 +957,6 @@ impl Queue {
             return Ok(());
         };
 
-        // Platform validation requires that the staging buffer always be
-        // freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
         let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
 
         let staging_buffer = {
@@ -929,17 +968,13 @@ impl Queue {
         let snatch_guard = self.device.snatchable_lock.read();
         let mut pending_writes = self.pending_writes.lock();
 
-        let result = self.write_staging_buffer_impl(
+        self.record_staged_upload(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            staging_buffer,
             buffer,
             buffer_offset,
-        );
-
-        pending_writes.consume(staging_buffer);
-
-        result
+        )
     }
 
     pub fn write_buffer(
@@ -980,30 +1015,18 @@ impl Queue {
         buffer.check_is_valid()?;
         self.device.check_is_valid()?;
 
-        // At this point, we have taken ownership of the staging_buffer from the
-        // user. Platform validation requires that the staging buffer always
-        // be freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
         let staging_buffer = staging_buffer.flush();
 
         let snatch_guard = self.device.snatchable_lock.read();
         let mut pending_writes = self.pending_writes.lock();
 
-        let result = self.write_staging_buffer_impl(
+        self.record_staged_upload(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            staging_buffer,
             buffer,
             buffer_offset,
-        );
-
-        drop(snatch_guard);
-
-        pending_writes.consume(staging_buffer);
-
-        drop(pending_writes);
-
-        result
+        )
     }
 
     pub fn validate_write_buffer(
@@ -1058,43 +1081,83 @@ impl Queue {
         Ok(())
     }
 
-    fn write_staging_buffer_impl(
+    /// Keep the source alive whether the encoder recorded its barrier or deferred it.
+    fn record_staged_upload(
+        &self,
+        guard: &SnatchGuard,
+        pending: &mut PendingWrites,
+        staging: FlushedStagingBuffer,
+        buffer: Arc<Buffer>,
+        offset: u64,
+    ) -> Result<(), QueueWriteError> {
+        let result = self.record_buffer_upload(guard, pending, &staging, buffer, offset);
+        if result.is_ok() && self.device.backend() == wgt::Backend::Dx12 {
+            pending.consume_temp(TempResource::StagingBuffer(staging));
+        } else {
+            pending.consume(staging);
+        }
+        result
+    }
+
+    /// Validate before advancing global usage, then retain the destination until retirement.
+    fn record_buffer_upload(
         &self,
         snatch_guard: &SnatchGuard,
         pending_writes: &mut PendingWrites,
-        staging_buffer: &FlushedStagingBuffer,
+        staging: &FlushedStagingBuffer,
         buffer: Arc<Buffer>,
         buffer_offset: u64,
     ) -> Result<(), QueueWriteError> {
         self.device.check_is_valid()?;
 
-        let transition = {
-            let mut trackers = self.device.trackers.lock();
-            trackers
-                .buffers
-                .set_single(&buffer, wgt::BufferUses::COPY_DST)
-        };
-
-        let dst_raw = buffer.try_raw(snatch_guard)?;
-
         self.same_device_as(buffer.as_ref())?;
-
-        self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
-
-        let region = hal::BufferCopy {
-            src_offset: 0,
-            dst_offset: buffer_offset,
-            size: staging_buffer.size,
+        let dst_raw = buffer.try_raw(snatch_guard)?;
+        let size = staging.size.get();
+        self.validate_write_buffer_impl(&buffer, buffer_offset, size)?;
+        let transition = self
+            .device
+            .trackers
+            .lock()
+            .buffers
+            .set_single(&buffer, wgt::BufferUses::COPY_DST);
+        // A DX12 upload can transition at the point of use,
+        // without opening a second command buffer for the batch.
+        let dx12 = self.device.backend() == wgt::Backend::Dx12;
+        let transition = if !dx12 {
+            pending_writes.hoist_buffer_barrier(&buffer, transition)
+        } else {
+            transition
         };
-        // The staging buffer's own `MAP_WRITE` -> `COPY_SRC` transition is
-        // hoisted by `PendingWrites::consume`, which our caller invokes.
-        let inline_transition = pending_writes.hoist_buffer_barrier(&buffer, transition);
         let encoder = pending_writes.activate();
+        // SAFETY: The range is validated, both resources are retained, and COPY_DST
+        // transitions between overlapping writes remain in recording order.
         unsafe {
-            if let Some(transition) = inline_transition {
-                encoder.transition_buffers(&[transition.into_hal(&buffer, snatch_guard)]);
+            let dst = transition.map(|t| hal::BufferBarrier {
+                buffer: dst_raw,
+                usage: t.usage,
+            });
+            if dx12 {
+                let src = hal::BufferBarrier {
+                    buffer: staging.raw(),
+                    usage: hal::StateTransition {
+                        from: wgt::BufferUses::MAP_WRITE,
+                        to: wgt::BufferUses::COPY_SRC,
+                    },
+                };
+                if let Some(dst) = dst {
+                    encoder.transition_buffers(&[src, dst]);
+                } else {
+                    encoder.transition_buffers(&[src]);
+                }
+            } else if let Some(dst) = dst {
+                encoder.transition_buffers(&[dst]);
             }
-            encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
+            let region = hal::BufferCopy {
+                src_offset: 0,
+                dst_offset: buffer_offset,
+                size: staging.size,
+            };
+            encoder.copy_buffer_to_buffer(staging.raw(), dst_raw, &[region]);
         }
 
         pending_writes.insert_buffer(&buffer);
@@ -1105,7 +1168,7 @@ impl Queue {
             buffer
                 .initialization_status
                 .write()
-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
+                .drain(buffer_offset..(buffer_offset + size));
         }
 
         Ok(())
@@ -1659,7 +1722,8 @@ impl Queue {
     fn submit_inner(
         &self,
         command_buffers: &[Arc<CommandBuffer>],
-    ) -> Result<SubmissionIndex, Box<(Option<SubmissionIndex>, QueueSubmitError)>> {
+        mode: SubmissionMode<'_>,
+    ) -> Result<Option<SubmissionIndex>, Box<(Option<SubmissionIndex>, QueueSubmitError)>> {
         profiling::scope!("Queue::submit");
         api_log!("Queue::submit");
 
@@ -1677,11 +1741,44 @@ impl Queue {
         let mut callbacks = UserClosures::default();
 
         let res = 'error: {
-            let mut baked_command_buffers = Vec::with_capacity(command_buffers.len());
-
-            if !command_buffers.is_empty() {
+            if let SubmissionMode::Raw(surface, reusable) = mode {
+                if surface.is_some() && command_buffers.is_empty() && reusable.is_none() {
+                    return Ok(None);
+                }
+                if !command_buffers.is_empty() {
+                    submission.executions = self.lock_life().take_encoder_storage();
+                }
+                for buffer in command_buffers {
+                    if !Arc::ptr_eq(&buffer.device, &self.device) {
+                        return Ok(None);
+                    }
+                    let data = match buffer.take_finished() {
+                        Ok(data) => data,
+                        Err(e) => break 'error Err(e.into()),
+                    };
+                    if data.encoder.api != crate::command::EncodingApi::Raw {
+                        return Ok(None);
+                    }
+                    submission
+                        .executions
+                        .push(EncoderInFlight::from_baked(data.into_baked_commands()));
+                }
+                if let Some(texture) = surface {
+                    if !Arc::ptr_eq(&texture.device, &self.device)
+                        || !matches!(
+                            texture.try_inner(&submission.snatch_guard),
+                            Ok(TextureInner::Surface { .. })
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    submission.surface_textures.insert(texture);
+                }
+                lose_device_on_error = true;
+            } else if !command_buffers.is_empty() {
                 profiling::scope!("prepare");
-
+                let mut baked_command_buffers =
+                    SmallVec::<[_; 1]>::with_capacity(command_buffers.len());
                 let mut first_error = None;
 
                 // We are required to invalidate all command buffers in both the success and
@@ -1769,6 +1866,7 @@ impl Queue {
                 //    everything to device loss, just in case.
                 lose_device_on_error = true;
 
+                submission.executions = self.lock_life().take_encoder_storage();
                 // Note: locking the trackers has to be done after the storages
                 let mut trackers = self.device.trackers.lock();
 
@@ -1867,27 +1965,26 @@ impl Queue {
                     }
 
                     // done
-                    submission.executions.push(EncoderInFlight {
-                        inner: baked.encoder,
-                        trackers: baked.trackers,
-                        temp_resources: baked.temp_resources,
-                        _indirect_draw_validation_resources: baked
-                            .indirect_draw_validation_resources,
-                        pending_buffers: FastHashMap::default(),
-                        pending_textures: FastHashMap::default(),
-                        pending_blas_s: FastHashMap::default(),
-                        _pending_shader_binding_data: Vec::new(),
-                    });
+                    submission
+                        .executions
+                        .push(EncoderInFlight::from_baked(baked));
                 }
             }
 
             let pending_writes = self.pending_writes.lock();
 
-            let SubmissionResult { snatch_guard } = match submission.submit(pending_writes) {
-                Ok(result) => result,
-                Err(e) => break 'error Err(e.into()),
-            };
+            let SubmissionResult { snatch_guard } =
+                match self.submit_pending_submission(pending_writes, submission, mode) {
+                    Ok(result) => result,
+                    Err(e) => break 'error Err(e.into()),
+                };
             successfully_submitted = true;
+
+            if matches!(mode, SubmissionMode::Raw(..)) {
+                // Raw callers poll separately to retire encoders and drive callbacks.
+                drop(snatch_guard);
+                break 'error Ok(());
+            }
 
             profiling::scope!("cleanup");
 
@@ -1936,12 +2033,103 @@ impl Queue {
 
         api_log!("Queue::submit returned submit index {submit_index}");
 
-        Ok(submit_index)
+        Ok(Some(submit_index))
     }
 
     pub fn submit(&self, command_buffers: &[Arc<CommandBuffer>]) -> Option<SubmissionIndex> {
-        match self.submit_inner(command_buffers) {
-            Ok(submit_index) => Some(submit_index),
+        self.submit_mode(command_buffers, SubmissionMode::Tracked)
+    }
+
+    /// Submit finished HAL commands without replaying WebGPU tracking or initialization.
+    /// Poll the device periodically to retire encoders and run callbacks.
+    ///
+    /// # Safety
+    /// Keep referenced resources live through completion and restore tracked states.
+    /// The supplied surface must be the only acquired image used, fully initialized
+    /// and transitioned to PRESENT by this batch. Raw AS build tracking is unsupported.
+    pub unsafe fn submit_raw_for_surface(
+        &self,
+        command_buffers: &[Arc<CommandBuffer>],
+        surface_texture: Option<&Arc<Texture>>,
+    ) -> Option<SubmissionIndex> {
+        self.submit_mode(command_buffers, SubmissionMode::Raw(surface_texture, None))
+    }
+
+    /// Records directly on a dedicated Vulkan pool without holding a snatch guard.
+    ///
+    /// # Safety
+    /// The callback must obey HAL recording rules and leave the encoder recording.
+    pub unsafe fn create_reusable_raw_command_buffer<A: hal::Api>(
+        &self,
+        label: Option<&str>,
+        record: impl FnOnce(&mut A::CommandEncoder) -> bool,
+    ) -> Option<ReusableRawCommandBuffer> {
+        #[cfg(not(vulkan))]
+        {
+            let _ = (label, record);
+            None
+        }
+        #[cfg(vulkan)]
+        {
+            use core::any::Any;
+            use hal::{CommandEncoder as _, Device as _};
+
+            if core::any::TypeId::of::<A>() != core::any::TypeId::of::<hal::api::Vulkan>() {
+                return None;
+            }
+            self.device.check_is_valid().ok()?;
+            let device = self
+                .device
+                .raw()
+                .as_any()
+                .downcast_ref::<hal::vulkan::Device>()?;
+            let queue = self.raw().as_any().downcast_ref::<hal::vulkan::Queue>()?;
+            let mut encoder = unsafe {
+                device.create_command_encoder(&hal::CommandEncoderDescriptor { label, queue })
+            }
+            .ok()?;
+            unsafe { encoder.begin_reusable_encoding(label) }.ok()?;
+            let any: &mut dyn Any = &mut encoder;
+            if !record(any.downcast_mut::<A::CommandEncoder>()?) {
+                unsafe { encoder.discard_encoding() };
+                return None;
+            }
+            let buffer = unsafe { encoder.end_encoding() }.ok()?;
+            Some(ReusableRawCommandBuffer {
+                buffer: Box::new(buffer),
+                _encoder: Box::new(encoder),
+                device: self.device.clone(),
+            })
+        }
+    }
+
+    /// Submits a borrowed recording after staged writes.
+    /// Poll the device periodically to retire staged writes and run callbacks.
+    ///
+    /// # Safety
+    /// Uphold the raw submission contract and retain the recording through GPU
+    /// completion of each submission. Synchronize conflicting accesses across executions.
+    pub unsafe fn submit_reusable_raw_for_surface(
+        &self,
+        command_buffer: &ReusableRawCommandBuffer,
+        surface_texture: Option<&Arc<Texture>>,
+    ) -> Option<SubmissionIndex> {
+        if !Arc::ptr_eq(&self.device, &command_buffer.device) {
+            return None;
+        }
+        self.submit_mode(
+            &[],
+            SubmissionMode::Raw(surface_texture, Some(command_buffer.buffer.as_ref())),
+        )
+    }
+
+    fn submit_mode(
+        &self,
+        command_buffers: &[Arc<CommandBuffer>],
+        mode: SubmissionMode<'_>,
+    ) -> Option<SubmissionIndex> {
+        match self.submit_inner(command_buffers, mode) {
+            Ok(submit_index) => submit_index,
             Err(e) => {
                 let (submit_index, e) = *e;
                 self.device
@@ -2007,13 +2195,13 @@ impl Queue {
     /// - Performs a HAL submission of the pending writes command
     ///   encoder and any other command encoders that were added to the
     ///   [`PendingSubmission`].
-    /// - Advances `last_successful_submission_index` and registers the
-    ///   submission with the lifetime tracker.
+    /// - Registers owned encoders before advancing `last_successful_submission_index`.
     /// - Returns a [`SubmissionResult`], which contains the snatch guard.
     fn submit_pending_submission<'a>(
         &self,
         mut pending_writes: MutexGuard<'_, PendingWrites>,
         prepared: PendingSubmission<'a>,
+        mode: SubmissionMode<'_>,
     ) -> Result<SubmissionResult<'a>, DeviceError> {
         let PendingSubmission {
             queue: _,
@@ -2024,56 +2212,60 @@ impl Queue {
             index: submit_index,
         } = prepared;
 
-        let mut written_surfaces = SurfaceTextures::default();
-        for texture in pending_writes.dst_textures.values() {
-            match texture.try_inner(&snatch_guard) {
-                Ok(TextureInner::Native { .. }) => {}
-                Ok(TextureInner::Surface { .. }) => {
-                    surface_textures.insert(texture);
-                    written_surfaces.insert(texture);
+        let tracked = matches!(mode, SubmissionMode::Tracked);
+        let pending_execution = if pending_writes.is_recording || tracked {
+            let mut written_surfaces = SurfaceTextures::default();
+            for texture in pending_writes.dst_textures.values() {
+                match texture.try_inner(&snatch_guard) {
+                    Ok(TextureInner::Native { .. }) => {}
+                    Ok(TextureInner::Surface { .. }) => {
+                        surface_textures.insert(texture);
+                        written_surfaces.insert(texture);
+                    }
+                    // The texture must not have been destroyed when its usage here was
+                    // encoded. If it was destroyed after that, then it was transferred
+                    // to `pending_writes.temp_resources` at the time of destruction, so
+                    // we are still okay to use it.
+                    Err(InvalidOrDestroyedResourceError::DestroyedResource(_)) => {}
+                    Err(InvalidOrDestroyedResourceError::InvalidResource(_)) => {
+                        unreachable!()
+                    }
                 }
-                // The texture must not have been destroyed when its usage here was
-                // encoded. If it was destroyed after that, then it was transferred
-                // to `pending_writes.temp_resources` at the time of destruction, so
-                // we are still okay to use it.
-                Err(InvalidOrDestroyedResourceError::DestroyedResource(_)) => {}
-                Err(InvalidOrDestroyedResourceError::InvalidResource(_)) => {
-                    unreachable!()
+            }
+
+            if !written_surfaces.0.is_empty() {
+                let mut trackers = self.device.trackers.lock();
+                let barriers = trackers
+                    .textures
+                    .present_barriers(&written_surfaces.0, &snatch_guard);
+                if !barriers.is_empty() {
+                    unsafe {
+                        pending_writes
+                            .command_encoder
+                            .transition_textures(&barriers)
+                    };
                 }
             }
-        }
 
-        if !written_surfaces.0.is_empty() {
-            let mut trackers = self.device.trackers.lock();
-            let barriers = trackers
-                .textures
-                .present_barriers(&written_surfaces.0, &snatch_guard);
-            if !barriers.is_empty() {
-                unsafe {
-                    pending_writes
-                        .command_encoder
-                        .transition_textures(&barriers)
-                };
-            }
-        }
-
-        match pending_writes.pre_submit(
-            &self.device.command_allocator,
-            &self.device,
-            self,
-            &snatch_guard,
-        ) {
-            Ok(Some(pending_execution)) => {
-                executions.insert(0, pending_execution);
-            }
-            Ok(None) => {}
-            Err(e) => return Err(e),
-        }
+            pending_writes.pre_submit(
+                &self.device.command_allocator,
+                &self.device,
+                self,
+                &snatch_guard,
+            )?
+        } else {
+            None
+        };
         {
-            let hal_command_buffers = executions
+            let mut hal_command_buffers = pending_execution
                 .iter()
+                .chain(&executions)
                 .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
                 .collect::<SmallVec<[_; 8]>>();
+
+            if let SubmissionMode::Raw(_, Some(buffer)) = mode {
+                hal_command_buffers.push(buffer);
+            }
 
             let mut submit_surface_textures =
                 SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(
@@ -2099,25 +2291,37 @@ impl Queue {
             };
             result.map_err(|e| self.device.handle_hal_error(e))?;
 
-            // Submissions must have strictly increasing indices, so we must hold the
-            // command index guard until we have submitted, to prevent another submission
-            // from claiming the next index and reaching `submit` before we do.
-            drop(pending_writes);
+            if let SubmissionMode::Raw(Some(texture), _) = mode {
+                // The HAL batch already performed this transition. Publish it before
+                // another writer or present can observe the acquired image.
+                texture.initialization_status.write().mips[0].drain(0..1);
+                drop(self.device.trackers.lock().textures.set_single(
+                    texture,
+                    texture.full_range.clone(),
+                    wgt::TextureUses::PRESENT,
+                ));
+            }
+        }
+        drop(pending_writes);
 
-            // Advance the successful submission index.
-            self.device
-                .last_successful_submission_index
-                .fetch_max(submit_index, Ordering::SeqCst);
+        let mut life = (tracked || pending_execution.is_some() || !executions.is_empty())
+            .then(|| self.lock_life());
+        if let Some(life) = &mut life {
+            if let Some(pending) = pending_execution {
+                if executions.is_empty() {
+                    executions = life.take_encoder_storage();
+                }
+                executions.insert(0, pending);
+            }
+            life.track_submission(submit_index, executions);
         }
 
-        // this will register the new submission to the life time tracker
-        self.lock_life().track_submission(submit_index, executions);
-
-        // `device.maintain` relies on being able to prevent new submissions by
-        // using `command_index_guard` while also checking whether there are
-        // no tracked submissions to guarantee no new submissions will happen
-        // after a device is lost. This requires `command_index_guard` to be
-        // held over `self.lock_life()`
+        // Callback registration must see the tracker entry and successful index
+        // together. The command index guard serializes submissions and device teardown.
+        self.device
+            .last_successful_submission_index
+            .fetch_max(submit_index, Ordering::SeqCst);
+        drop(life);
         drop(command_index_guard);
 
         Ok(SubmissionResult { snatch_guard })
@@ -2147,7 +2351,12 @@ impl Queue {
         // for an error case that it is unlikely the caller will be able to handle).
         let _: Result<_, DeviceError> = self.flush_pending_writes();
 
-        self.lock_life().add_work_done_closure(closure)
+        let mut life = self.lock_life();
+        let last_successful = self
+            .device
+            .last_successful_submission_index
+            .load(Ordering::Acquire);
+        life.add_work_done_closure(last_successful, closure)
     }
 
     #[allow(trivial_casts)]

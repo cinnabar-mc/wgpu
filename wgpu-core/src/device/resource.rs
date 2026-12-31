@@ -1153,7 +1153,9 @@ impl Device {
         // submit work to the queue, causing them to fail. To accomplish this, it suffices
         // to hold the same lock while we call `is_valid` that `Queue::allocate_submission`
         // holds while it does the submission.
-        let device_valid = {
+        // A valid device cannot enter the release path. Only synchronize with
+        // in-flight submitters when observing invalidation.
+        let device_valid = self.is_valid() || {
             let _command_indices_guard = self.command_indices.read();
             self.is_valid()
         };

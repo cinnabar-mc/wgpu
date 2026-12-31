@@ -57,6 +57,94 @@ fn device_and_buffers() {
     assert!(done2.load(Relaxed));
 }
 
+#[test]
+fn passive_poll_delivers_work_and_device_loss_callbacks() {
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(AtomicBool::new(false));
+    let work = done.clone();
+    queue.on_submitted_work_done(move || work.store(true, Relaxed));
+    let loss = lost.clone();
+    device.set_device_lost_callback(move |reason, _| {
+        assert_eq!(reason, wgpu::DeviceLostReason::Destroyed);
+        assert!(!loss.swap(true, Relaxed));
+    });
+    device.poll(wgpu::PollType::Poll).unwrap();
+    assert!(done.load(Relaxed));
+    assert!(!lost.load(Relaxed));
+    device.destroy();
+    device.poll(wgpu::PollType::Poll).unwrap();
+    assert!(lost.load(Relaxed));
+    device.poll(wgpu::PollType::Poll).unwrap();
+}
+
+#[test]
+fn hal_guard_keeps_pipeline_layout_alive() {
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let layout = device.create_pipeline_layout(&Default::default());
+    // SAFETY: Only borrow the resource through the guard.
+    let guard = unsafe { layout.as_hal::<wgpu::hal::api::Noop>() }.unwrap();
+    drop(layout);
+    let _raw = &*guard;
+}
+
+#[test]
+fn hal_guard_keeps_compute_pipeline_alive() {
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: None,
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    // SAFETY: Only borrow the resource through the guard.
+    let guard = unsafe { pipeline.as_hal::<wgpu::hal::api::Noop>() }.unwrap();
+    drop(pipeline);
+    let _raw = &*guard;
+}
+
+#[test]
+fn hal_bind_group_rejects_destroyed_buffer() {
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    });
+    // SAFETY: Only inspect presence and release the guard before destroying the buffer.
+    assert!(unsafe { group.as_hal::<wgpu::hal::api::Noop>() }.is_some());
+    buffer.destroy();
+    assert!(unsafe { group.as_hal::<wgpu::hal::api::Noop>() }.is_none());
+}
+
 /// Validated indirect draws do not panic on noop.
 #[test]
 fn draw_indirect_with_indirect_validation() {
@@ -91,6 +179,8 @@ fn draw_indirect_with_indirect_validation() {
         multiview_mask: None,
         cache: None,
     });
+    // SAFETY: The guard is dropped immediately without accessing the handle.
+    assert!(unsafe { pipeline.as_hal::<wgpu::hal::api::Noop>() }.is_some());
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {

@@ -231,16 +231,33 @@ impl super::CommandEncoder {
             }
         })
     }
-}
 
-impl crate::CommandEncoder for super::CommandEncoder {
-    type A = super::Api;
+    /// Begins a recording that may be resubmitted while pending.
+    ///
+    /// # Safety
+    /// The encoder must be closed. Synchronize conflicting resource accesses across submissions.
+    pub unsafe fn begin_reusable_encoding(
+        &mut self,
+        label: crate::Label,
+    ) -> Result<(), crate::DeviceError> {
+        unsafe { self.begin_with_flags(label, vk::CommandBufferUsageFlags::SIMULTANEOUS_USE) }
+    }
 
-    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+    unsafe fn begin_with_flags(
+        &mut self,
+        label: crate::Label,
+        flags: vk::CommandBufferUsageFlags,
+    ) -> Result<(), crate::DeviceError> {
         if self.free.is_empty() {
             let vk_info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
+                .command_buffer_count(
+                    if flags.contains(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT) {
+                        ALLOCATION_GRANULARITY
+                    } else {
+                        1
+                    },
+                );
             let cmd_buf_vec = unsafe {
                 self.device
                     .raw
@@ -266,13 +283,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.rpass_debug_marker_active = false;
         self.end_of_pass_timer_query = None;
 
-        let vk_info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let vk_info = vk::CommandBufferBeginInfo::default().flags(flags);
         unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) }
             .map_err(super::map_host_device_oom_err)?;
         self.active = raw;
 
         Ok(())
+    }
+}
+
+impl crate::CommandEncoder for super::CommandEncoder {
+    type A = super::Api;
+
+    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+        unsafe { self.begin_with_flags(label, vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT) }
     }
 
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {

@@ -38,6 +38,16 @@ impl RenderPipeline {
 
 #[cfg(wgpu_core)]
 impl RenderPipeline {
+    /// Borrows the native render pipeline if the backend matches and the resource is valid.
+    ///
+    /// # Safety
+    /// Respect the HAL synchronization and lifetime rules. Do not destroy the handle.
+    pub unsafe fn as_hal<A: hal::Api>(
+        &self,
+    ) -> Option<impl core::ops::Deref<Target = A::RenderPipeline>> {
+        unsafe { self.as_core()?.as_hal::<A>() }
+    }
+
     /// Create a new render pipeline of wgpu from a wgpu-core render pipeline.
     ///
     /// # Arguments
