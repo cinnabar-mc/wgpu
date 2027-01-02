@@ -261,7 +261,12 @@ impl Surface for NativeSurface {
 
         let mut latency_info =
             vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
-        let mut enable_reflex = device.shared.extension_fns.low_latency2.is_some();
+        static NO_LOW_LATENCY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut enable_reflex = device.shared.extension_fns.low_latency2.is_some()
+            && !*NO_LOW_LATENCY.get_or_init(|| {
+                std::env::var("CINNABAR_NO_VK_LOW_LATENCY")
+                    .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            });
         if enable_reflex {
             // SAFETY: The caller's chain remains valid through swapchain creation.
             match unsafe { reflex::latency_mode_enable(info.p_next) } {
